@@ -65,7 +65,8 @@ class CmdVelControlNode(Node):
         self.path_stale_stop_s = 0.8
         self.path_stale_slow_factor = 3.5
         self.path_stale_stop_factor = 5.0
-        self.max_linear_acc = 0.6   # m/s^2
+        self.max_linear_acc = 0.6   # m/s^2, speeding up
+        self.max_linear_decel = self.robot.max_linear_decel  # m/s^2, slowing down (per robot)
         self.max_angular_acc = 0.8  # rad/s^2
         self.max_angular_speed = self.robot.max_angular_vel  # rad/s
         self.max_forward_speed = self.robot.max_linear_vel  # m/s
@@ -214,19 +215,20 @@ class CmdVelControlNode(Node):
         out = Twist()
         out.linear.y = 0.0
 
-        # Reverse is a predefined planner vocabulary: straight back at fixed speed.
-        # Do not smooth or re-lock it here; just pass it through while stale/paused guards still work.
+        # A reverse is passed through, unsmoothed and turning as it was planned, while the
+        # stale/paused guards above still work.
         if target_cmd.linear.x < 0.0:
             out.linear.x = target_cmd.linear.x
-            out.angular.z = 0.0
+            out.angular.z = float(np.clip(target_cmd.angular.z, -self.max_angular_speed, self.max_angular_speed))
             self.cmd_pub.publish(out)
             self.prev_cmd = out
             return
 
         # Forward/turning commands still get acceleration limiting and robot minimum-speed locks.
-        max_dv = self.max_linear_acc * dt
         # If we just left reverse mode, do not let acceleration limiting leak another reverse command.
         prev_linear_x = 0.0 if self.prev_cmd.linear.x < 0.0 else self.prev_cmd.linear.x
+        slowing = target_cmd.linear.x < prev_linear_x
+        max_dv = (self.max_linear_decel if slowing else self.max_linear_acc) * dt
         out.linear.x = self._clamp_step(target_cmd.linear.x, prev_linear_x, max_dv)
         # Do not acceleration-limit yaw. The planner/control layer already decides the turn rate,
         # and forced rotate-in-place should take effect immediately.
@@ -292,15 +294,14 @@ class CmdVelControlNode(Node):
         raw_vx = float(linear_velocity_vec[0])
         is_backward_segment = raw_vx < -self.reverse_min_vx
         if is_backward_segment:
-            # The planned speed, capped: the planner slows a reverse that is in
-            # collision (planning_node.REVERSE_CAREFUL_SPEED).
+            # The planned speed, capped.
             vx = -min(self.max_reverse_speed, -raw_vx)
         else:
             vx = float(np.clip(raw_vx, 0.0, self.max_forward_speed))
         vy = 0.0
+        # A backing segment keeps its turn: dropping it drives a curved reverse straight, its
+        # rear into whatever the curve went round.
         vyaw = np.clip(angular_velocity_vec[2], -self.max_angular_speed, self.max_angular_speed)
-        if is_backward_segment:
-            vyaw = 0.0
 
         # A turn-in-place rollout does not translate, so its heading_err is the bearing
         # of float noise; steering by it overrides the planner's turn with a full-rate

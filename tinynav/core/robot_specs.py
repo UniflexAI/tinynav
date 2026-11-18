@@ -65,6 +65,11 @@ class RobotConfig:
     #: The slowest turn in place, where the gait needs more than min_angular_vel to
     #: take a step at all (`FREE_GAIT_FLOORS`); 0 is no floor beyond it.
     min_spin_vel: float = 0.0
+    #: How fast cmd_vel_control may slow the robot down (m/s^2). Speeding up stays at
+    #: its 0.6; braking does not have to, and at 0.6 a stop from 0.6 m/s takes a full
+    #: second of travel toward whatever the planner stopped for. The default keeps that
+    #: for a robot nobody has measured braking on.
+    max_linear_decel: float = 0.6
     obstacle: ObstacleConfig = field(default_factory=ObstacleConfig)
 
     @property
@@ -98,6 +103,12 @@ class RobotConfig:
                    float(np.linalg.norm(control[:2] - target)))
 
 
+#: The quadrupeds' braking. A b2 executes a stop commanded as a step (cmd_vel_control's
+#: reverse) at 2.0-2.4 m/s^2 and stays on its feet (rig 018 bags, 2026-10-27); this sits
+#: well under that. go2 has not been measured: same value until it is (pilot's
+#: tools/react/brake.py reads it off a bag).
+QUADRUPED_DECEL = 1.5
+
 GO2_CONFIG = RobotConfig(
     name='go2',
     front_len=0.25, rear_len=0.35, half_width=0.15,
@@ -110,6 +121,7 @@ GO2_CONFIG = RobotConfig(
     # wall turning in place in tight spots; 1.0 is the operator's call. go2w and b2
     # take the same number unmeasured.
     max_angular_vel=1.0,
+    max_linear_decel=QUADRUPED_DECEL,
 )
 
 # The wheeled base was not measured, so it keeps the default.
@@ -117,9 +129,15 @@ GO2W_CONFIG = replace(GO2_CONFIG, name='go2w', min_angular_vel=RobotConfig.min_a
 
 B2_CONFIG = RobotConfig(
     name='b2',
-    front_len=0.44, rear_len=0.44, half_width=0.175,
+    # The body as it is, 1.1 x 0.45 m standing, so the nose and the corners -- what a
+    # turn in place swings -- are where they really are. The hard margin round it is
+    # the obstacle dilation below, not safety_radius: safety_radius also sets the
+    # footprint lattice's pitch (x sqrt(2)), and a coarse lattice lets a thin obstacle
+    # sit between two samples unseen.
+    front_len=0.55, rear_len=0.55, half_width=0.225,
     camera_fwd=0.44, camera_left=0.0,
     safety_radius=0.05,
+    max_linear_decel=QUADRUPED_DECEL,
     # The operator's call, 2026-10-13, as go2's: a 15-degree turn row reaches the chassis
     # as 0.1-0.26 rad/s, and b2 yawed 0.06 rad/s on those (122, round r11, 90s stuck).
     min_angular_vel=0.2,
@@ -133,10 +151,11 @@ B2_CONFIG = RobotConfig(
     # Taller than the default band covers: the operator's call, 2026-09-03. This is
     # the same band upstream ships for b2, adopted now that someone has judged it
     # rather than as a side effect of a merge.
-    obstacle=ObstacleConfig(robot_z_bottom=-0.6, robot_z_top=0.6),
+    # dilation_cells: obstacles grown by 0.15 m, the margin kept clear of the body.
+    obstacle=ObstacleConfig(robot_z_bottom=-0.6, robot_z_top=0.6, dilation_cells=3),
 )
 
-B2W_CONFIG = replace(B2_CONFIG, name='b2w', obstacle=ObstacleConfig())
+B2W_CONFIG = replace(B2_CONFIG, name='b2w', obstacle=ObstacleConfig(dilation_cells=3))
 
 G1_CONFIG = RobotConfig(
     name='g1',
