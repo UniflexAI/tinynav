@@ -1,0 +1,733 @@
+"""SCAN-Planner's B-spline local trajectory: tinynav_scan_bind's plan
+and evaluate, and the planner's way of driving it.
+
+Needs rclpy, so this runs in the device container, and the compiled module, which an
+image built before it does not have.
+"""
+from __future__ import annotations
+
+import time
+import types
+import unittest
+from unittest import mock
+
+import numpy as np
+import rclpy
+from scipy.ndimage import binary_dilation, distance_transform_edt
+
+from nav_msgs.msg import Odometry, Path
+from geometry_msgs.msg import PoseStamped
+
+from tinynav.core import planning_node as pn
+from tinynav.platforms.cmd_vel_control import CmdVelControlNode
+from tinynav.core.robot_specs import ROBOT_CONFIG
+
+try:
+    from tinynav import tinynav_scan_bind as sb
+except ImportError:
+    sb = None
+
+RES, OX, OY = 0.05, -2.0, -3.0
+SHAPE = (200, 120)          # x -2..8, y -3..3
+CIRC_FWD, CIRC_R = ROBOT_CONFIG.circles()
+
+
+def _box(mask, x0, x1, y0, y1):
+    xs = OX + (np.arange(SHAPE[0]) + 0.5) * RES
+    ys = OY + (np.arange(SHAPE[1]) + 0.5) * RES
+    mask[np.ix_((xs >= x0) & (xs <= x1), (ys >= y0) & (ys <= y1))] = True
+    return mask
+
+
+def _corridor():
+    """Walls at y = +-1.4, a box in the middle of the way at x 2..2.6, y -0.3..0.3."""
+    m = np.zeros(SHAPE, bool)
+    _box(m, -2, 8, 1.4, 3)
+    _box(m, -2, 8, -3, -1.4)
+    _box(m, 2.0, 2.6, -0.3, 0.3)
+    return m
+
+
+def _cell():
+    """A closed cell round the robot at the origin: a wall at the nose, x 0.8..1.0, and room to
+    back 0.8 m before the wall behind."""
+    m = np.zeros(SHAPE, bool)
+    _box(m, 0.8, 1.0, -0.8, 0.8)
+    _box(m, -1.6, -1.4, -0.8, 0.8)
+    _box(m, -1.6, 1.0, 0.6, 0.8)
+    _box(m, -1.6, 1.0, -0.8, -0.6)
+    return m
+
+
+#: The relief's tests run on the dilated grid (SCAN_UNDILATED off), where a body pressed into
+#: its clearance has the room they need; undilated, the clearance and the cap are a few cm.
+dilated = mock.patch.multiple(pn, SCAN_UNDILATED=False, SCAN_CIRCLE_MARGIN_M=pn.SCAN_MARGIN_M,
+                              SCAN_FOOT_CLEARANCE_M=0.0)
+
+
+def _pressed():
+    """A wall along the robot's left, x -2..8, its cells starting where the circles of a body at
+    the origin facing +x fall 0.03 m short of radius + margin, and clear of the footprint."""
+    return _box(np.zeros(SHAPE, bool), -2, 8, CIRC_R + pn.SCAN_MARGIN_M - 0.03 + RES / 2, 3)
+
+
+def _sdf(mask):
+    return ((distance_transform_edt(~mask) - distance_transform_edt(mask)) * RES).astype(np.float32)
+
+
+def _plan(mask, start, target, v0=(0.0, 0.0), random_init=False, seed=0, **kw):
+    params = dict(pn.SCAN_PARAMS, **dict(dict(max_vel=0.5), **kw))
+    return sb.plan(_sdf(mask), OX, OY, RES, np.asarray(start, float), np.asarray(v0, float), np.zeros(2),
+                   np.asarray(target, float), np.zeros(2), list(CIRC_FWD), CIRC_R, pn.SCAN_MARGIN_M, params,
+                   random_init, 0, seed)
+
+
+def _body_clear(mask, ctrl, ts, duration):
+    """Least distance (m) of the body's circles beyond their radius along the spline."""
+    t = np.linspace(0.0, duration, 200)
+    p, v, _ = sb.evaluate(ctrl, ts, t)
+    yaw = np.arctan2(v[:, 1], v[:, 0])
+    sdf = _sdf(mask)
+    worst = np.inf
+    for f in CIRC_FWD:
+        c = p + f * np.stack([np.cos(yaw), np.sin(yaw)], axis=1)
+        i = np.clip(((c[:, 0] - OX) / RES).astype(int), 0, SHAPE[0] - 1)
+        j = np.clip(((c[:, 1] - OY) / RES).astype(int), 0, SHAPE[1] - 1)
+        worst = min(worst, float((sdf[i, j] - CIRC_R).min()))
+    return worst
+
+
+@unittest.skipUnless(sb is not None, 'tinynav_scan_bind is not built')
+class PlanTest(unittest.TestCase):
+    def test_it_goes_round_the_box_from_its_state_to_the_target(self):
+        mask = _corridor()
+        out = _plan(mask, [0.0, 0.0], [4.5, 0.0])
+        self.assertTrue(out['ok'], out.get('reason'))
+        p, v, _ = sb.evaluate(out['ctrl'], out['ts'], np.array([0.0, out['duration']]))
+        np.testing.assert_allclose(p[0], [0.0, 0.0], atol=0.05)
+        np.testing.assert_allclose(p[1], [4.5, 0.0], atol=0.1)
+        np.testing.assert_allclose(v[0], [0.0, 0.0], atol=0.05)
+        self.assertGreater(_body_clear(mask, out['ctrl'], out['ts'], out['duration'] * 2 / 3), 0.0)
+        mid = sb.evaluate(out['ctrl'], out['ts'], np.linspace(0, out['duration'], 50))[0]
+        self.assertGreater(np.abs(mid[:, 1]).max(), 0.5, 'it went round, not through')
+
+    def test_it_keeps_to_the_speed_limit(self):
+        out = _plan(np.zeros(SHAPE, bool), [0.0, 0.0], [3.0, 1.0], max_vel=0.3)
+        self.assertTrue(out['ok'], out.get('reason'))
+        _, v, _ = sb.evaluate(out['ctrl'], out['ts'], np.linspace(0, out['duration'], 100))
+        self.assertLess(np.abs(v).max(), 0.3 * (1 + pn.SCAN_PARAMS['feasibility_tolerance']) + 0.05)
+
+    def test_it_starts_from_the_robots_velocity(self):
+        out = _plan(np.zeros(SHAPE, bool), [0.0, 0.0], [3.0, 0.0], v0=(0.3, 0.1))
+        self.assertTrue(out['ok'], out.get('reason'))
+        _, v, _ = sb.evaluate(out['ctrl'], out['ts'], np.array([0.0]))
+        np.testing.assert_allclose(v[0], [0.3, 0.1], atol=0.05)
+
+    def test_a_random_first_guess_also_goes_round(self):
+        mask = _corridor()
+        out = _plan(mask, [0.0, 0.0], [4.5, 0.0], random_init=True, seed=3)
+        self.assertTrue(out['ok'], out.get('reason'))
+        self.assertGreater(_body_clear(mask, out['ctrl'], out['ts'], out['duration'] * 2 / 3), 0.0)
+
+    def _reach(self, mask, start, target):
+        return sb.reach(_sdf(mask), OX, OY, RES, np.asarray(start, float), np.asarray(target, float),
+                        list(CIRC_FWD), CIRC_R, pn.SCAN_MARGIN_M, 100000)
+
+    def test_reach_an_open_target_as_it_is(self):
+        r = self._reach(_corridor(), [0.0, 0.0], [4.5, 0.0])
+        self.assertEqual(r['kind'], 'in map')
+        np.testing.assert_allclose(r['point'], [4.5, 0.0], atol=RES)
+
+    def test_reach_past_an_occupied_target(self):
+        r = self._reach(_corridor(), [0.0, 0.0], [2.3, 0.0])        # in the box at x 2..2.6
+        self.assertEqual(r['kind'], 'in map')
+        self.assertGreater(r['point'][0], 2.6)
+
+    def test_reach_a_walled_in_target_heads_for_the_edge(self):
+        # The target in a closed room; the robot outside it, the room against the grid's top.
+        m = np.zeros(SHAPE, bool)
+        _box(m, 3.0, 3.2, 0.0, 3.0)
+        _box(m, 5.8, 6.0, 0.0, 3.0)
+        _box(m, 3.0, 6.0, 0.0, 0.2)
+        r = self._reach(m, [0.0, 0.0], [4.5, 1.5])
+        self.assertEqual(r['kind'], 'fallback')
+        top = OY + SHAPE[1] * RES
+        # Toward the grid's top edge, and back from it: reach holds the body's circles, facing as
+        # the way heads there (not straight at the edge), on the grid.
+        self.assertGreater(r['point'][1], top - 1.0)
+        self.assertLess(r['point'][1], top - RES)
+
+    def test_reach_nowhere_from_a_closed_box(self):
+        m = np.zeros(SHAPE, bool)
+        for x0, x1, y0, y1 in ((-1.2, -1.0, -1, 1), (1.0, 1.2, -1, 1), (-1.2, 1.2, -1.2, -1.0), (-1.2, 1.2, 1.0, 1.2)):
+            _box(m, x0, x1, y0, y1)
+        self.assertEqual(self._reach(m, [0.0, 0.0], [4.5, 0.0])['kind'], 'none')
+
+    def test_out_of_its_budget_it_fails(self):
+        params = dict(pn.SCAN_PARAMS, max_vel=0.5)
+        out = sb.plan(_sdf(_corridor()), OX, OY, RES, np.zeros(2), np.zeros(2), np.zeros(2), np.array([4.5, 0.0]),
+                      np.zeros(2), list(CIRC_FWD), CIRC_R, pn.SCAN_MARGIN_M, params, False, 0, 0, 1e-3)
+        self.assertFalse(out['ok'])
+        self.assertEqual(out['reason'], 'time budget')
+
+    @dilated
+    def test_reach_from_a_body_pressed_to_a_wall_leaves_along_it(self):
+        # Facing along the wall, short of radius + margin: on the A* way's grid (raised by the cap
+        # near the start, _scan_relief) a way starting out as the robot heads gets off it.
+        sdf = pn.start_relief(_sdf(_pressed()), _sdf(_pressed()), np.array([OX, OY]), RES, np.zeros(2),
+                              np.outer(CIRC_FWD, [1.0, 0.0]), np.inf, 0.2,
+                              float(np.hypot(max(ROBOT_CONFIG.front_len, ROBOT_CONFIG.rear_len),
+                                             ROBOT_CONFIG.half_width)), pn.SCAN_RELIEF_M)[0]
+        r = sb.reach(sdf, OX, OY, RES, np.zeros(2), np.array([3.0, -0.2]), list(CIRC_FWD), CIRC_R,
+                     pn.SCAN_MARGIN_M, 100000, 0.0)
+        self.assertEqual(r['kind'], 'in map')
+
+    def test_the_body_terms_gradient_matches_its_cost(self):
+        sdf = _sdf(_corridor())
+        rng = np.random.default_rng(1)
+        # A way past the box's corner, close enough that the circles feel it.
+        ctrl = np.stack([np.linspace(0.8, 3.6, 12), 0.45 + 0.1 * np.sin(np.linspace(0, 3, 12))], axis=1)
+        ctrl += rng.normal(0, 0.02, ctrl.shape)
+        prm = dict(lambda_body=1.0, body_clear=0.1)
+        args = (sdf, OX, OY, RES)
+        cost, grad = sb.body_cost(*args, ctrl, list(CIRC_FWD), CIRC_R, pn.SCAN_MARGIN_M, prm)
+        self.assertGreater(cost, 0.0)
+        num = np.zeros_like(ctrl)
+        for i in range(3, len(ctrl) - 3):
+            for j in range(2):
+                e = np.zeros_like(ctrl); e[i, j] = 1e-5
+                num[i, j] = (sb.body_cost(*args, ctrl + e, list(CIRC_FWD), CIRC_R, pn.SCAN_MARGIN_M, prm)[0]
+                             - sb.body_cost(*args, ctrl - e, list(CIRC_FWD), CIRC_R, pn.SCAN_MARGIN_M, prm)[0]) / 2e-5
+        np.testing.assert_allclose(grad[3:-3], num[3:-3], rtol=0.05, atol=1e-3)
+
+    def _walker(self, x0=2.0, y0=-1.2, vx=0.0, vy=0.5, r=0.35):
+        times = np.arange(0.0, 3.0 + 1e-9, 0.1)
+        centres = np.stack([x0 + vx * times, y0 + vy * times], axis=1)[None]
+        return times, np.ascontiguousarray(centres), np.full((1, len(times)), r)
+
+    def test_the_movers_terms_gradient_matches_its_cost(self):
+        times, centres, radii = self._walker(x0=1.6, y0=-0.6, vy=0.4)
+        rng = np.random.default_rng(2)
+        ctrl = np.stack([np.linspace(0.0, 3.4, 18), 0.05 * np.sin(np.linspace(0, 3, 18))], axis=1)
+        ctrl += rng.normal(0, 0.02, ctrl.shape)
+        prm = dict(lambda_dyn=1.0, dyn_margin=0.1)
+        f = lambda c: sb.dyn_cost(c, 0.4, list(CIRC_FWD), CIRC_R, prm, times, centres, radii)
+        cost, grad = f(ctrl)
+        self.assertGreater(cost, 0.0)
+        num = np.zeros_like(ctrl)
+        for i in range(3, len(ctrl) - 3):
+            for j in range(2):
+                e = np.zeros_like(ctrl); e[i, j] = 1e-5
+                num[i, j] = (f(ctrl + e)[0] - f(ctrl - e)[0]) / 2e-5
+        np.testing.assert_allclose(grad[3:-3], num[3:-3], rtol=0.05, atol=1e-3)
+
+    def test_it_keeps_off_someone_crossing_in_time(self):
+        sdf = _sdf(np.zeros(SHAPE, bool))
+        base = dict(pn.SCAN_PARAMS, max_vel=0.5)
+
+        def plan(params, walker):
+            out = sb.plan(sdf, OX, OY, RES, np.zeros(2), np.zeros(2), np.zeros(2), np.array([4.0, 0.0]),
+                          np.zeros(2), list(CIRC_FWD), CIRC_R, pn.SCAN_MARGIN_M, params, False, 0, 0, 0.0,
+                          mover_times=walker[0], mover_centres=walker[1], mover_radii=walker[2])
+            self.assertTrue(out['ok'], out.get('reason'))
+            return out
+
+        def least_gap(out, x0, y0):
+            t = np.arange(0.0, min(3.0, out['duration']), 0.05)
+            p, v, _ = sb.evaluate(out['ctrl'], out['ts'], t)
+            yaw = np.arctan2(v[:, 1], v[:, 0])
+            m = np.stack([x0 + 0 * t, y0 + 0.5 * t], axis=1)
+            return min(float(np.hypot(*(p + f * np.stack([np.cos(yaw), np.sin(yaw)], 1) - m).T).min())
+                       for f in CIRC_FWD) - CIRC_R - 0.35
+
+        # Someone walking across the way at 0.5 m/s, on it where the robot is 2 s on.
+        free = plan(dict(base, lambda_dyn=0.0), self._walker())
+        x0 = float(sb.evaluate(free['ctrl'], free['ts'], np.array([2.0]))[0][0, 0]) + 0.3
+        walker = self._walker(x0=x0, y0=-1.0, vy=0.5)
+        without = least_gap(plan(dict(base, lambda_dyn=0.0), walker), x0, -1.0)
+        self.assertLess(without, 0.0, 'without the term it runs into them')
+        # The default weight takes most of the way off them (what is left, the movers' hard
+        # check refuses); a heavier one clears them.
+        self.assertGreater(least_gap(plan(base, walker), x0, -1.0), 0.6 * without)
+        self.assertGreater(least_gap(plan(dict(base, lambda_dyn=3000.0), walker), x0, -1.0), 0.0)
+
+    def test_a_wall_across_the_way_is_a_failure(self):
+        mask = _box(_corridor(), 2.0, 2.6, -3, 3)
+        out = _plan(mask, [0.0, 0.0], [4.5, 0.0])
+        self.assertFalse(out['ok'])
+
+
+@dilated
+class ReliefTest(unittest.TestCase):
+    ORIGIN = np.array([OX, OY])
+
+    def test_a_start_short_of_nothing_keeps_the_grid(self):
+        sdf = _sdf(_corridor())
+        out, raised = pn.start_relief(sdf, sdf, self.ORIGIN, RES, np.zeros(2), np.zeros((1, 2)), 0.3, 0.2, 0.6,
+                                      0.3)
+        self.assertIs(out, sdf)
+        self.assertEqual(raised, 0.0)
+
+    def test_the_raise_is_the_shortfall_near_the_start_and_none_far_off(self):
+        sdf = _sdf(_pressed())
+        pts = np.outer(CIRC_FWD, [1.0, 0.0])
+        need = CIRC_R + pn.SCAN_MARGIN_M
+        out, raised = pn.start_relief(sdf, sdf, self.ORIGIN, RES, np.zeros(2), pts, need, 0.2, 0.6, 0.3)
+        self.assertGreater(raised, 0.0)
+
+        def at(f, x, y):
+            return float(f[int((x - OX) / RES), int((y - OY) / RES)])
+        for x in CIRC_FWD:
+            self.assertGreaterEqual(at(out, x, 0.0), need)          # the start passes
+        self.assertEqual(at(out, 3.0, 0.0), at(sdf, 3.0, 0.0))      # far off, as it was
+
+    def test_the_slack_is_capped(self):
+        sdf = _sdf(_corridor())
+        y = 1.4 - 0.25                          # 0.05 short of 0.3 off the wall at y = 1.4
+        out, raised = pn.start_relief(sdf, sdf, self.ORIGIN, RES, np.zeros(2), np.array([[0.0, y]]), 0.3, 0.06,
+                                      0.6, 0.3)
+        self.assertAlmostEqual(raised, 0.06, places=6)
+
+    def test_past_the_cap_the_start_passes_and_no_deeper(self):
+        # The body's point 0.1 into an obstacle, needing 0.3: short 0.4, past a cap of 0.2.
+        sdf = _sdf(_box(np.zeros(SHAPE, bool), 0.0, 1.0, -1.0, 1.0))
+
+        def at(f, x, y):
+            return float(f[int(np.floor((x - OX) / RES)), int(np.floor((y - OY) / RES))])
+        start = np.array([[0.1, 0.0]])
+        out, raised = pn.start_relief(sdf, sdf, self.ORIGIN, RES, np.zeros(2), start, 0.3, 0.2, 0.6, 0.3)
+        self.assertAlmostEqual(raised, 0.3 - at(sdf, 0.1, 0.0) + pn.SCAN_RELIEF_FLOOR_M, places=6)
+        self.assertGreater(at(out, 0.1, 0.0), 0.3)                  # where it stands passes
+        self.assertGreater(at(out, -0.05, 0.0), 0.3)                # a step back passes
+        self.assertLess(at(out, 0.2, 0.0), 0.3)                     # a step in does not
+
+    def test_an_infinite_need_raises_by_the_cap(self):
+        sdf = _sdf(_pressed())
+        _, raised = pn.start_relief(sdf, sdf, self.ORIGIN, RES, np.zeros(2), np.outer(CIRC_FWD, [1.0, 0.0]),
+                                    np.inf, 0.2, 0.6, 0.3)
+        self.assertEqual(raised, 0.2)
+
+
+
+@unittest.skipUnless(sb is not None, 'tinynav_scan_bind is not built')
+class NodeTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        rclpy.init()
+
+    @classmethod
+    def tearDownClass(cls):
+        rclpy.shutdown()
+
+    def setUp(self):
+        self.n = pn.PlanningNode('scan_test')
+        self.n.origin, self.n.resolution = np.array([OX, OY, 0.0]), RES
+        self.n.unknown_cells = lambda: np.zeros(SHAPE, bool)
+        self.n.dynamic_cells = lambda: np.zeros(SHAPE, bool)   # the masks here are the whole grid
+
+    def tearDown(self):
+        self.n.destroy_node()
+
+    def _body(self, xy, th):
+        return (self.n.origin, RES, np.asarray(xy, float), np.array([np.cos(th), np.sin(th)]),
+                *ROBOT_CONFIG.footprint_from_control())
+
+    def _frame(self, mask, xy, th, target, now):
+        body = self._body(xy, th)
+        # As the frame builds them: the footprint held SCAN_FOOT_CLEARANCE_M off the obstacles.
+        esdf = pn.esdf_off_the_body(mask, (distance_transform_edt(~mask) * RES).astype(np.float32),
+                                    *body) - pn.SCAN_FOOT_CLEARANCE_M
+        behind = mask | self.n.unknown_cells()
+        esdf_back = pn.esdf_off_the_body(behind, (distance_transform_edt(~behind) * RES).astype(np.float32),
+                                         *body) - pn.SCAN_FOOT_CLEARANCE_M
+        flat = np.zeros(SHAPE)
+        checks = (esdf, esdf_back, flat, flat, flat, np.asarray(target, float), False)
+        return self.n._plan_scan(np.array([xy[0], xy[1], 0.0]), th, mask, body, np.asarray(target, float),
+                                 31, now, checks)
+
+    def test_it_plans_round_the_box_and_drives_on_it(self):
+        mask = _corridor()
+        row, p, said, stopped = self._frame(mask, [0.0, 0.0], 0.0, [2.2, 0.0], 100.0)
+        self.assertFalse(stopped, said)
+        self.assertTrue(said.startswith('plan'), said)
+        np.testing.assert_allclose(row[0, 0, :2], [0.0, 0.0], atol=1e-9)
+        self.assertAlmostEqual(pn.heading_of_pose7(row[0, 0]), 0.0, places=6)
+        # A tenth of a second on, where it planned: driven on, not planned again.
+        traj = self.n._scan_traj
+        here = sb.evaluate(traj['ctrl'], traj['ts'], np.array([0.1]))[0][0]
+        _, _, said, _ = self._frame(mask, here, 0.0, [2.2, 0.0], 100.1)
+        self.assertEqual(said, 'commit')
+        self.assertAlmostEqual(self.n._scan_traj['t'], 0.1, places=6)
+
+    def test_standing_sends_the_controller_a_standing_dense_trajectory(self):
+        """Stood still -- arrived, or strict follow's blocked route --, the dense trajectory
+        cmd_vel_control tracks stands too: the last one driven, sent again, would keep it
+        driving that for as long as it stays fresh."""
+        from std_msgs.msg import Header
+        mask = _corridor()
+        self._frame(mask, [0.0, 0.0], 0.0, [2.2, 0.0], 100.0)
+        self.assertIsNotNone(self.n._scan_dense)               # a driving one, before
+        sent = []
+        self.n.dense_pub = type('P', (), {'publish': lambda _s, m: sent.append(m)})()
+        body = self._body([0.3, 0.0], 0.0)
+        T = np.eye(4)
+        T[:3, 3] = [0.3 + ROBOT_CONFIG.camera_fwd, 0.0, 0.0]
+        header = Header()
+        header.stamp.sec = 100
+        self.n._scan_frame(header, T, np.array([0.3, 0.0, 0.0]), mask, body, np.array([2.2, 0.0, 0.0]),
+                           True, 1e3, False, 2, None)
+        (dense,), = [sent]
+        xy = np.array([[q.pose.position.x, q.pose.position.y] for q in dense.poses])
+        np.testing.assert_allclose(xy, [[0.3, 0.0]] * len(xy), atol=1e-9)
+
+    def test_a_corridor_a_little_wider_than_the_body_and_its_clearance_is_planned_through(self):
+        # Walls 0.03 m further off each side than the footprint's clearance: the circles,
+        # 0.31 m off the walls, keep SCAN_CIRCLE_MARGIN_M beyond their radius on the grid.
+        front, rear, half_w = ROBOT_CONFIG.footprint_from_control()
+        y = half_w + pn.SCAN_FOOT_CLEARANCE_M + 0.03 + (0.0 if pn.SCAN_UNDILATED else 0.15)
+        mask = _box(_box(np.zeros(SHAPE, bool), -2, 8, y, 3), -2, 8, -3, -y)
+        _, _, said, stopped = self._frame(mask, [0.0, 0.0], 0.0, [3.0, 0.0], 100.0)
+        self.assertFalse(stopped, said)
+        self.assertTrue(said.startswith('plan'), said)
+
+    def test_its_clock_stands_while_the_controller_turns_first(self):
+        mask = np.zeros(SHAPE, bool)
+        _, _, said, _ = self._frame(mask, [0.0, 0.0], 0.0, [0.0, 2.0], 100.0)   # to the left
+        self.assertTrue(said.startswith('plan'), said)
+        self.n._scan_frozen = (True, time.monotonic())
+        _, _, said, _ = self._frame(mask, [0.0, 0.0], 0.0, [0.0, 2.0], 100.5)
+        self.assertEqual(said, 'commit')
+        self.assertEqual(self.n._scan_traj['t'], 0.0)
+        self.n._scan_frozen = (False, time.monotonic())
+        self._frame(mask, [0.0, 0.0], 0.0, [0.0, 2.0], 100.6)
+        self.assertAlmostEqual(self.n._scan_traj['t'], 0.1, places=6)
+
+    def test_a_turn_in_place_into_a_wall_is_refused(self):
+        # A wall to the left, clear of the body standing, inside what a turn sweeps.
+        front, rear, half_w = ROBOT_CONFIG.footprint_from_control()
+        y = (half_w + float(np.hypot(max(front, rear), half_w))) / 2
+        mask = _box(np.zeros(SHAPE, bool), -2, 8, y, 3)
+        _, _, said, stopped = self._frame(mask, [0.0, 0.0], 0.0, [-1.5, 0.0], 100.0)
+        self.assertNotIn('plan', said)
+
+    def test_walled_in_ahead_it_stands_then_backs_off(self):
+        mask = _cell()
+        _, _, said, stopped = self._frame(mask, [0.0, 0.0], 0.0, [3.0, 0.0], 100.0)
+        self.assertTrue(stopped, said)
+        _, _, said, stopped = self._frame(mask, [0.0, 0.0], 0.0, [3.0, 0.0], 100.0 + pn.SCAN_BACK_AFTER_S)
+        self.assertFalse(stopped, said)
+        self.assertTrue(said.startswith('back off'), said)
+        row, p, said, _ = self._frame(mask, [-0.05, 0.0], 0.0, [3.0, 0.0], 100.3 + pn.SCAN_BACK_AFTER_S)
+        self.assertEqual(said, 'back off')
+        self.assertLess(p[0, 0], 0.0)
+
+
+    def test_a_turn_about_with_no_way_yet_is_checked_too(self):
+        # Setting off away from the nose, the trajectory's heading a turn about: the controller
+        # turns in place to it, and that turn is checked.
+        ctrl = np.array([[0.0, 0.0]] * 3 + [[-0.3, 0.0], [-0.7, 0.0], [-1.0, 0.0]] + [[-1.0, 0.0]] * 2)
+        traj = dict(ctrl=ctrl, ts=1.0, duration=float(len(ctrl) - 3))
+        row, turn, _ = self.n._scan_rows(traj, 0.0, np.zeros(3), 0.0, 31)
+        self.assertGreater(abs(turn), 3.0)
+        # Boxes either side, clear of the body standing, inside what a turn sweeps.
+        front, rear, half_w = ROBOT_CONFIG.footprint_from_control()
+        y = (half_w + float(np.hypot(max(front, rear), half_w))) / 2
+        mask = _box(_box(np.zeros(SHAPE, bool), -0.2, 0.2, y, y + 0.4), -0.2, 0.2, -y - 0.4, -y)
+        body = self._body([0.0, 0.0], 0.0)
+        esdf = pn.esdf_off_the_body(mask, (distance_transform_edt(~mask) * RES).astype(np.float32), *body)
+        flat = np.zeros(SHAPE)
+        refusal, _ = self.n._scan_refusal(row, turn, np.zeros(3), 0.0, esdf, esdf, flat, flat, flat,
+                                          np.array([-2.0, 0.0, 0.0]), False)
+        self.assertEqual(refusal, 'turn collides')
+
+    def test_its_way_run_out_and_no_plan_it_stands(self):
+        mask = np.zeros(SHAPE, bool)
+        self._frame(mask, [0.0, 0.0], 0.0, [2.0, 0.0], 100.0)
+        self.n._scan_traj['t'] = self.n._scan_traj['duration']
+        self.n._scan = types.SimpleNamespace(evaluate=sb.evaluate, reach=sb.reach,
+                                             plan=lambda *a, **k: dict(ok=False, reason='no'))
+        _, _, said, stopped = self._frame(mask, [2.0, 0.0], 0.0, [4.0, 0.0], 103.0)
+        self.assertTrue(stopped, said)
+
+    def test_its_local_target_is_along_the_route(self):
+        route = np.array([[0.0, 0.0], [1.0, 0.0], [1.0, 3.0]])
+        self.n._route_in_world = lambda: route
+        sdf = _sdf(np.zeros(SHAPE, bool))
+        pt, v, end = self.n._scan_local_target(sdf, np.array([0.0, 0.1, 0.0]), np.array([1.0, 3.0, 0.0]))
+        # 3.5 m on would be (1, 2.5), past the grid's edge (y < 2) less SCAN_EDGE_M.
+        np.testing.assert_allclose(pt, [1.0, OY + self.n.grid_shape[1] * RES - pn.SCAN_EDGE_M], atol=RES)
+        np.testing.assert_allclose(v, [0.0, pn.SCAN_PARAMS['max_vel']], atol=1e-6)
+        self.assertFalse(end)
+
+    def test_an_occupied_route_end_is_moved_back_along_it(self):
+        route = np.array([[0.0, 0.0], [1.5, 0.0]])
+        self.n._route_in_world = lambda: route
+        sdf = _sdf(_box(np.zeros(SHAPE, bool), 1.6, 2.0, -0.5, 0.5))
+        pt, v, end = self.n._scan_local_target(sdf, np.zeros(3), np.array([1.5, 0.0, 0.0]))
+        self.assertTrue(end)
+        np.testing.assert_allclose(v, [0.0, 0.0])
+        self.assertLess(pt[0], 1.5)
+        self.assertTrue(self.n._scan_free(sdf, pt, 0.0))
+
+
+    def test_it_backs_off_only_onto_seen_cells_all_the_way(self):
+        mask = _cell()
+        unseen = _box(np.zeros(SHAPE, bool), -1.0, -0.7, -0.6, 0.6)              # never seen, behind
+        self.n.unknown_cells = lambda: unseen
+        self._frame(mask, [0.0, 0.0], 0.0, [3.0, 0.0], 100.0)
+        _, _, said, stopped = self._frame(mask, [0.0, 0.0], 0.0, [3.0, 0.0], 100.0 + pn.SCAN_BACK_AFTER_S)
+        self.assertTrue(stopped, said)
+        self.assertIn('back unseen', said)
+
+
+    def test_the_grid_sits_ahead_of_the_camera(self):
+        self.n._grid_ahead_m = 1.0
+        T = np.eye(4)
+        T[:3, :3] = np.array([[0.0, 0.0, 1.0], [-1.0, 0.0, 0.0], [0.0, -1.0, 0.0]])   # camera z = world x
+        T[:3, 3] = [2.0, 3.0, 0.5]
+        c = self.n._grid_center(T)
+        np.testing.assert_allclose(c[:2], [3.0, 3.0])
+        self.assertAlmostEqual(c[2], 0.5 - self.n.z_grid_drop)
+
+
+    def test_a_local_target_walled_off_gives_way_to_the_route_past_it(self):
+        # A closed box round the route at x 2..5, room for the body inside: the local target,
+        # 3.5 m on at (3.5, 0), is free but walled off; the route past the box is got to round it.
+        route = np.array([[-1.0, 0.0], [7.0, 0.0]])
+        self.n._route_in_world = lambda: route
+        mask = np.zeros(SHAPE, bool)
+        for box in ((2.0, 5.0, 1.0, 1.1), (2.0, 5.0, -1.1, -1.0), (2.0, 2.1, -1.1, 1.1), (4.9, 5.0, -1.1, 1.1)):
+            _box(mask, *box)
+        row, _, said, stopped = self._frame(mask, [0.0, 0.0], 0.0, [7.0, 0.0], 100.0)
+        self.assertFalse(stopped, said)
+        self.assertIn('detour', said)
+        end = sb.evaluate(self.n._scan_traj['ctrl'], self.n._scan_traj['ts'],
+                          np.array([self.n._scan_traj['duration']]))[0][0]
+        self.assertGreater(end[0], 5.0)                            # past the box, on the route
+        self.assertLess(abs(end[1]), 0.2)
+
+    def test_the_mask_shown_is_the_one_planned_on(self):
+        undilated = _box(np.zeros(SHAPE, bool), 1.0, 1.2, -0.1, 0.1)
+        dilated = binary_dilation(undilated, iterations=3)
+        self.n._obstacles_undilated = undilated
+        self.assertIs(self.n._plan_mask(dilated), undilated if pn.SCAN_UNDILATED else dilated)
+
+    def test_the_frame_esdf_is_the_distance_off_the_mask_planned_on(self):
+        from dataclasses import replace
+        grid = np.zeros(SHAPE + (24,))
+        grid[60:64, 40:80, 3:12] = 0.2                     # a wall in the band about z = 0.5
+        T = np.eye(4)
+        T[2, 3] = 0.5
+        self.n.obstacle_config = replace(self.n.obstacle_config, dilation_cells=3)
+        band = pn.obstacle_band(grid.shape[2], self.n.origin, RES, T[2, 3], self.n.obstacle_config)
+        low, high = pn.occupied_columns(grid, *band, self.n.obstacle_config.occ_threshold)
+        cols = types.SimpleNamespace(low=low, high=high, z_lo=band[0], z_hi=band[1])
+        self.n._layer_columns = lambda robot_z=None: cols
+        for undilated in (True, False):
+            with mock.patch.object(pn, 'SCAN_UNDILATED', undilated):
+                _, mask, esdf = self.n.build_obstacle_and_esdf(T)
+                planned = self.n._obstacles_undilated if undilated else mask
+                self.assertEqual(int(mask.sum()) > int(planned.sum()), undilated)
+                np.testing.assert_allclose(esdf, distance_transform_edt(~planned).astype(np.float32) * RES,
+                                           rtol=1e-6)
+
+    def test_pressed_past_the_cap_it_still_gets_off(self):
+        # The nose 0.02 off a wall across its way -- on a b2 0.06 into the side clearance, past
+        # the relief's cap: stood still, it gets off rather than stand for good.
+        front, _, _ = ROBOT_CONFIG.footprint_from_control()
+        mask = _box(np.zeros(SHAPE, bool), front + 0.02, front + 0.42, -0.5, 0.5)
+        for k in range(int(pn.SCAN_BACK_AFTER_S / 0.1) + 2):
+            _, _, said, stopped = self._frame(mask, [0.0, 0.0], 0.0, [3.0, -1.2], 100.0 + 0.1 * k)
+            if not stopped:
+                break
+        self.assertFalse(stopped, said)
+
+    @dilated
+    def test_pressed_to_a_wall_it_stops_then_plans_off_it(self):
+        # Driving, nothing is relieved; stood still, the next frame is.
+        _, _, said, stopped = self._frame(_pressed(), [0.0, 0.0], 0.0, [3.0, -0.2], 100.0)
+        self.assertTrue(stopped, said)
+        _, _, said, stopped = self._frame(_pressed(), [0.0, 0.0], 0.0, [3.0, -0.2], 100.1)
+        self.assertFalse(stopped, said)
+        self.assertTrue(said.startswith('plan'), said)
+
+    @dilated
+    def test_pressed_to_a_wall_it_still_may_not_turn_into_it(self):
+        # Behind it on the wall's side: the turn about sweeps its front corner into the wall.
+        for now in (100.0, 100.1):
+            _, _, said, _ = self._frame(_pressed(), [0.0, 0.0], 0.0, [-3.0, 0.6], now)
+            self.assertFalse(said.startswith('plan'), said)
+
+    @dilated
+    def test_pressed_the_raise_never_grows_frame_to_frame(self):
+        # A frame further in than the last is not raised from where it now stands: the slack
+        # would let it in a little deeper every frame.
+        self._frame(_pressed(), [0.0, 0.0], 0.0, [3.0, -0.2], 100.0)        # stands
+        self._frame(_pressed(), [0.0, 0.0], 0.0, [3.0, -0.2], 100.05)       # relieved
+        first = dict(self.n._scan_raised)
+        self.assertIn('circles', first)
+        self.n._scan_traj = None
+        self._frame(_pressed(), [0.0, 0.04], 0.0, [3.0, -0.2], 100.1)
+        for k, v in self.n._scan_raised.items():
+            self.assertLessEqual(v, first[k] + 1e-9, k)
+        self._frame(np.zeros(SHAPE, bool), [0.0, 0.0], 0.0, [3.0, -0.2], 100.2)
+        self.assertEqual(self.n._scan_raised, {})          # off the wall: a fresh start next time
+
+    @dilated
+    def test_pressed_by_a_person_it_is_not_relieved(self):
+        # The same wall as _pressed, but on the dynamic layer: someone standing there.
+        wall = _pressed()
+        self.n.dynamic_cells = wall.copy
+        for now in (100.0, 100.1):
+            _, _, said, stopped = self._frame(wall, [0.0, 0.0], 0.0, [3.0, -0.2], now)
+            self.assertFalse(said.startswith('plan'), said)
+
+    def test_refused_only_its_turn_about_it_drives_on_to_where_it_can_turn(self):
+        # A box by the rear-left corner inside what a turn about sweeps, walls clear of a full
+        # turn, the target behind.
+        front, rear, half_w = ROBOT_CONFIG.footprint_from_control()
+        reach = float(np.hypot(max(front, rear), half_w))
+        about = reach + 2 * RES
+        k = 0.8 * reach / np.sqrt(2.0)
+        m = np.zeros(SHAPE, bool)
+        _box(m, -2, 8, about + 0.15, 3)
+        _box(m, -2, 8, -3, -about - 0.15)
+        _box(m, -k - 0.2, -k, k, k + 0.2)
+        row, p, said, stopped = self._frame(m, [0.0, 0.0], 0.0, [-3.0, 0.0], 100.0)
+        self.assertFalse(stopped, said)
+        self.assertTrue(said.startswith('turn spot (ahead'), said)
+        self.assertGreater(p[0, 0], 0.0)
+        self.assertGreater(row[0, -1, 0], 0.0)                      # straight on along +x
+        np.testing.assert_allclose(row[0, :, 1], 0.0, atol=1e-9)
+        _, _, said, _ = self._frame(m, [0.05, 0.0], 0.0, [-3.0, 0.0], 100.2)
+        self.assertTrue(said.startswith('turn spot'), said)            # driven on while it passes
+
+    def _bend(self):
+        # From the robot facing +x, a row that sidesteps along +x facing +y: the controller
+        # turns in place at its second pose first.
+        k = np.arange(1, 11)
+        pos = np.c_[np.r_[0.0, 0.05 + 0.0 * k], np.zeros(11)]
+        heads = np.r_[0.0, np.full(10, np.pi / 2)]
+        return pn.pose7_from(pos, heads, 0.0)[None]
+
+    def test_driven_a_sharp_bend_is_a_turn_in_place_first(self):
+        driven = self.n._scan_executed(self._bend(), 0.0)
+        heads = np.unwrap([pn.heading_of_pose7(q) for q in driven[0]])
+        w = min(pn.SCAN_MAX_VYAW, ROBOT_CONFIG.max_angular_vel) * self.n._traj_dt
+        self.assertTrue((np.abs(np.diff(heads)) <= w + 1e-9).all())
+        self.assertAlmostEqual(heads[-1], np.pi / 2, delta=pn.SCAN_HEADING_THRESHOLD)
+        np.testing.assert_allclose(driven[0, 2:, :2], [[0.05, 0.0]] * (driven.shape[1] - 2), atol=1e-9)
+
+    def test_what_the_turn_mid_way_sweeps_refuses_the_rows(self):
+        # A post at the long half's end, facing in between: clear of the body facing +x and
+        # facing +y, inside it on the way -- what the controller's turn in place sweeps.
+        front, rear, _ = ROBOT_CONFIG.footprint_from_control()
+        a, ang = (front, np.pi / 4) if front >= rear else (rear, np.pi + np.pi / 4)
+        c = np.array([0.05, 0.0]) + a * np.array([np.cos(ang), np.sin(ang)])
+        mask = _box(np.zeros(SHAPE, bool), c[0] - 0.05, c[0] + 0.05, c[1] - 0.05, c[1] + 0.05)
+        body = self._body([0.0, 0.0], 0.0)
+        esdf = pn.esdf_off_the_body(mask, (distance_transform_edt(~mask) * RES).astype(np.float32), *body)
+        flat = np.zeros(SHAPE)
+        checks = (esdf, None, flat, flat, flat, np.array([3.0, 0.0]), False)
+        row = self._bend()
+        p = np.zeros((1, 3))
+        as_faced = self.n.score_trajectories(row, p, esdf, flat, flat, flat, checks[5], False)[0][0]
+        self.assertTrue(np.isfinite(as_faced))                              # the rows, as they face
+        refusal, _ = self.n._scan_refusal(row, 0.0, np.zeros(3), 0.0, *checks)
+        self.assertEqual(refusal, 'collides')
+
+    def _passage(self, slack):
+        # Walls along x from 0.6 m, a passage as wide as the body and its side clearance both
+        # sides, plus `slack` (m).
+        w = 2 * (ROBOT_CONFIG.half_width + pn.SCAN_FOOT_CLEARANCE_M) + slack
+        return _box(_box(np.zeros(SHAPE, bool), 0.6, 4.0, w / 2, 3.0), 0.6, 4.0, -3.0, -w / 2)
+
+    @unittest.skipUnless(pn.SCAN_UNDILATED, 'the robot plans on the dilated grid')
+    def test_undilated_a_passage_a_little_wider_than_body_and_clearance_plans_through(self):
+        _, _, said, stopped = self._frame(self._passage(0.04), [0.0, 0.0], 0.0, [3.5, 0.0], 100.0)
+        self.assertTrue(said.startswith('plan'), said)
+
+    @unittest.skipUnless(pn.SCAN_UNDILATED, 'the robot plans on the dilated grid')
+    def test_undilated_a_passage_narrower_than_body_and_clearance_does_not(self):
+        # Whatever it does instead -- stand, or head elsewhere (reach's fallback) --, its body
+        # does not go in.
+        row, _, said, stopped = self._frame(self._passage(-0.06), [0.0, 0.0], 0.0, [3.5, 0.0], 100.0)
+        self.assertLess(row[0, :, 0].max(), 0.6, said)
+
+    def test_a_dead_end_plans_toward_the_grids_edge(self):
+        m = np.zeros(SHAPE, bool)
+        _box(m, 1.5, 1.7, -3.0, 3.0)                                            # wall across, ahead
+        self.n.grid_shape = (SHAPE[0], SHAPE[1], self.n.grid_shape[2])
+        self.n._route_in_world = lambda: np.array([[0.0, 0.0], [3.0, 0.0]])
+        _, _, said, stopped = self._frame(m, [0.0, 0.0], 0.0, [3.0, 0.0], 100.0)
+        self.assertIn('fallback', said)
+
+
+
+@unittest.skipUnless(sb is not None, 'tinynav_scan_bind is not built')
+class TrackTest(unittest.TestCase):
+    """cmd_vel_control's _track_dense: SCAN's closed-loop controller on the dense trajectory."""
+
+    @classmethod
+    def setUpClass(cls):
+        rclpy.init()
+
+    @classmethod
+    def tearDownClass(cls):
+        rclpy.shutdown()
+
+    def setUp(self):
+        self.c = CmdVelControlNode()
+        self.frozen = []
+        self.c.frozen_pub.publish = lambda m: self.frozen.append(m.data)
+
+    def tearDown(self):
+        self.c.destroy_node()
+
+    def _robot(self, x, y, yaw):
+        q = pn.pose7_from(np.array([[x, y]]), [yaw], 0.0)[0]
+        R_ = pn.quat_to_matrix(q[3:])
+        cam = np.array([x, y, 0.0]) + R_ @ ROBOT_CONFIG.cam_offset_3d
+        o = Odometry()
+        o.pose.pose.position.x, o.pose.pose.position.y, o.pose.pose.position.z = map(float, cam)
+        o.pose.pose.orientation.x, o.pose.pose.orientation.y = float(q[3]), float(q[4])
+        o.pose.pose.orientation.z, o.pose.pose.orientation.w = float(q[5]), float(q[6])
+        self.c.pose = o
+
+    def _dense(self, xy, heads):
+        rows = pn.pose7_from(np.asarray(xy, float), heads, 0.0)
+        m = Path()
+        for r in rows:
+            ps = PoseStamped()
+            ps.pose.position.x, ps.pose.position.y = float(r[0]), float(r[1])
+            ps.pose.orientation.x, ps.pose.orientation.y = float(r[3]), float(r[4])
+            ps.pose.orientation.z, ps.pose.orientation.w = float(r[5]), float(r[6])
+            m.poses.append(ps)
+        self.c._on_dense(m)
+
+    def test_on_its_heading_it_drives_along_it(self):
+        self._robot(0.0, 0.0, 0.0)
+        self._dense([[0.03 * k, 0.0] for k in range(31)], [0.0] * 31)            # 0.3 m/s along x
+        cmd = self.c._track_dense(0.1)
+        self.assertAlmostEqual(cmd.linear.x, 0.3 + self.c.scan_kp_pos * 0.03, delta=0.01)   # 0.1 s on
+        self.assertAlmostEqual(cmd.linear.y, 0.0, delta=1e-6)
+        self.assertEqual(self.frozen, [False])
+
+    def test_off_to_one_side_it_steps_across(self):
+        self._robot(0.0, -0.1, 0.0)                                              # 0.1 m right of it
+        self._dense([[0.03 * k, 0.0] for k in range(31)], [0.0] * 31)
+        cmd = self.c._track_dense(0.1)
+        self.assertAlmostEqual(cmd.linear.y, self.c.scan_kp_pos * 0.1, delta=0.01)
+
+    def test_far_off_its_heading_it_turns_in_place_and_says_so(self):
+        self._robot(0.0, 0.0, 0.0)
+        self._dense([[0.0, 0.03 * k] for k in range(31)], [np.pi / 2] * 31)      # off to the left
+        cmd = self.c._track_dense(0.1)
+        self.assertEqual((cmd.linear.x, cmd.linear.y), (0.0, 0.0))
+        self.assertGreater(cmd.angular.z, 0.0)
+        self.assertEqual(self.frozen, [True])
+        self.assertEqual(self.c.exec_time, 0.0)
+
+
+if __name__ == '__main__':
+    unittest.main()

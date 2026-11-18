@@ -6,21 +6,13 @@ import sys
 import os
 from numba import njit
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'tinynav', 'core'))
 from std_msgs.msg import Header
-from math_utils import matrix_to_quat
-from scipy.ndimage import distance_transform_edt
-from planning_node import (run_raycasting_loopy, build_route_fields, score_trajectories_by_ESDF,
-                           select_by_time, carried_row, turn_remainder, admit_reverse,
-                           generate_predefined_trajectory_vocabularies, REVERSE_SPEED,
-                           REVERSE_CAREFUL_SPEED, REVERSE_CAREFUL_M,
+from tinynav.core.math_utils import matrix_to_quat
+from scipy.ndimage import distance_transform_edt, binary_dilation
+from tinynav.core.planning_node import (run_raycasting_loopy, build_route_fields, score_trajectories_by_ESDF,
                            ARRIVE_M, ARRIVE_TICKS, ARRIVE_TICK_S,
-                           generate_rotate_then_go, ROTATE_DEG, ROTATE_THEN_GO_M,
-                           footprint_lattice, footprint_cells, PlanningNode, ROBOT_CONFIG,
-                           reverse_armed, REVERSE_ENTER_M, REVERSE_EXIT_M,
-                           generate_trajectory_library_3d, heading_of_pose7, angle_between,
-                           route_left_at, around_obstacles, route_blocked_ahead)
-from tinynav.tinynav_cpp_bind import run_raycasting_cpp
+                           footprint_lattice, footprint_cells, esdf_off_the_body, PlanningNode, ROBOT_CONFIG,
+                           route_left_at, route_blocked_ahead, REVERSE_SEEN_STEPS)
 
 @njit
 def run_raycasting(depth_image, T_cam_to_world, grid_shape, fx, fy, cx, cy, origin, step, resolution):
@@ -82,6 +74,13 @@ def print_diffs(arr1, arr2, name1, name2):
         print(f"  Difference:   {diff[idx]:.8f}")
         print("-" * 20)
 
+def test_planning_node_is_imported_by_its_package_name():
+    """numba caches a module's functions in __pycache__ under its import name: imported here as a
+    top-level `planning_node`, its cache made `tinynav.core.planning_node` fail to load elsewhere."""
+    assert 'planning_node' not in sys.modules
+    assert 'tinynav.core.planning_node' in sys.modules
+
+
 def test_run_raycasting_comparison():
     # Test parameters
     grid_shape = (100, 20, 100)
@@ -129,32 +128,44 @@ def test_run_raycasting_comparison():
     print(f"Avg execution time: {avg_loopy_time_ms:.2f} ms")
     print(f"Result sum: {np.sum(loopy_occupancy_grid)}")
 
-    # --- C++ (pybind11) version ---
-    print("\n--- Benchmarking C++ (pybind11) ---")
-    cpp_timings = []
-    for _ in range(num_runs):
-        start_time = time.perf_counter()
-        cpp_occupancy_grid_flat = run_raycasting_cpp(depth_image, T_cam_to_world, list(grid_shape), fx, fy, cx, cy, origin, step, resolution)
-        end_time = time.perf_counter()
-        cpp_timings.append(end_time - start_time)
-    cpp_occupancy_grid = cpp_occupancy_grid_flat.reshape(grid_shape)
-    avg_cpp_time_ms = (sum(cpp_timings) / num_runs) * 1000
-    print(f"Avg execution time: {avg_cpp_time_ms:.2f} ms")
-    print(f"Result sum: {np.sum(cpp_occupancy_grid)}")
-
     # --- Verification ---
     print("\n--- Verifying Results ---")
     vectorized_vs_loopy = np.allclose(py_occupancy_grid, loopy_occupancy_grid, atol=1e-5)
-    vectorized_vs_cpp = np.allclose(py_occupancy_grid, cpp_occupancy_grid, atol=1e-5)
 
-    if vectorized_vs_loopy and vectorized_vs_cpp:
-        print("Success! All implementations produce consistent results.")
+    if vectorized_vs_loopy:
+        print("Success! Both implementations produce consistent results.")
     else:
-        if not vectorized_vs_loopy:
-            print_diffs(py_occupancy_grid, loopy_occupancy_grid, "Vectorized", "Loopy")
-        if not vectorized_vs_cpp:
-            print_diffs(py_occupancy_grid, cpp_occupancy_grid, "Vectorized", "C++")
+        print_diffs(py_occupancy_grid, loopy_occupancy_grid, "Vectorized", "Loopy")
         assert False, "Implementations do not match."
+
+
+def _wall_and_one_stray_pixel(strong_hits):
+    """A wall 1 m ahead filling the view, one pixel of it read 0.5 m behind it, where
+    no other ray reaches to clear it."""
+    depth = np.full((64, 64), 1.0, dtype=np.float32)
+    depth[5, 5] = 1.5
+    T = np.eye(4)
+    grid = run_raycasting_loopy(depth, T, (40, 40, 40), 320.0, 320.0, 32.0, 32.0,
+                                np.array([-1.0, -1.0, 0.0]), 1, 0.05, strong_hits=strong_hits, strong_clip=0.3)
+    return grid[:, :, 20], grid[:, :, 21:]
+
+
+def test_a_surface_seen_squarely_is_confirmed_by_one_frame():
+    wall, _ = _wall_and_one_stray_pixel(strong_hits=8)
+    assert wall.max() == 0.3
+    # -0.2 is the grid's most-free value; one such frame takes it past occ_threshold
+    assert -0.2 * 0.99 + wall.max() > 0.05
+
+
+def test_but_a_stray_pixel_keeps_the_frame_clip():
+    _, stray = _wall_and_one_stray_pixel(strong_hits=8)
+    assert stray.max() == 0.1
+
+
+def test_strong_hits_off_is_the_plain_clip():
+    wall, _ = _wall_and_one_stray_pixel(strong_hits=0)
+    assert wall.max() == 0.1
+
 
 def test_build_route_fields_no_route():
     path_dist_map, remaining_map, _, has_route = build_route_fields(
@@ -311,7 +322,7 @@ def _span_map(config, relaxed_cell, relaxed=0.3):
 
 
 def test_min_span_map_relaxes_only_the_cells_it_covers():
-    from planning_node import build_obstacle_map
+    from tinynav.core.planning_node import build_obstacle_map
     from tinynav.core.robot_specs import ObstacleConfig
     config = ObstacleConfig()
     grid, origin = _riser_grid(0.15, config)
@@ -326,7 +337,7 @@ def test_min_span_map_relaxes_only_the_cells_it_covers():
 
 
 def test_min_span_map_still_blocks_taller_verticals():
-    from planning_node import build_obstacle_map
+    from tinynav.core.planning_node import build_obstacle_map
     from tinynav.core.robot_specs import ObstacleConfig
     config = ObstacleConfig()
     grid, origin = _riser_grid(0.35, config)   # above the relaxed threshold
@@ -337,7 +348,7 @@ def test_min_span_map_still_blocks_taller_verticals():
 def test_min_span_map_relaxes_steps_above_the_ground_band():
     """Mid-climb the next riser starts above robot_z_bottom + ground_band_m; a relaxed
     cell must still read it as a step, not as a floating obstacle."""
-    from planning_node import build_obstacle_map
+    from tinynav.core.planning_node import build_obstacle_map
     from tinynav.core.robot_specs import ObstacleConfig
     config = ObstacleConfig()
     resolution = 0.05
@@ -353,7 +364,7 @@ def test_min_span_map_relaxes_steps_above_the_ground_band():
 
 
 def test_no_min_span_map_is_the_strict_default():
-    from planning_node import build_obstacle_map
+    from tinynav.core.planning_node import build_obstacle_map
     from tinynav.core.robot_specs import ObstacleConfig
     config = ObstacleConfig()
     grid, origin = _riser_grid(0.15, config)
@@ -368,7 +379,7 @@ def test_no_min_span_map_is_the_strict_default():
 def _publish_path_recorder():
     """A PlanningNode with only what publish_selected_path touches, via __new__ so none of
     __init__'s model/map loading runs."""
-    from planning_node import PlanningNode
+    from tinynav.core.planning_node import PlanningNode
     node = PlanningNode.__new__(PlanningNode)
     sent = []
     node.path_pub = type('P', (), {'publish': lambda _s, m: sent.append(m)})()
@@ -386,7 +397,7 @@ def test_published_path_keeps_every_tenth_pose():
     # cmd_vel_control derives speed and turn rate from this Path as
     # planner_dt * path_pose_stride * step_idx; publishing at another stride scales
     # both by that ratio, so the number is part of the interface, not a display choice.
-    from planning_node import PlanningNode
+    from tinynav.core.planning_node import PlanningNode
     node, sent = _publish_path_recorder()
     trajs = _straight_traj(31)
     node.publish_selected_path(trajs, [0], Header())
@@ -581,90 +592,6 @@ def test_the_lattice_covers_every_robot_the_repo_ships():
             f'footprint {fl+rl:.2f}x{2*hw:.2f} leaves a {worst:.3f} m gap')
 
 
-# --- the all-collision escape ---------------------------------------------------
-class _EscapeNode:
-    """Just the two methods the escape decision is built from, on a real b2
-    footprint. `_footprint_hits` is the shipped one -- bound off PlanningNode so a
-    change to the lattice or to the sampling reaches this test."""
-
-    def __init__(self, obstacle_xy=None, resolution=0.05, origin=(-2.0, -2.0)):
-        self.resolution = resolution
-        self.origin = np.array(origin)
-        n = 120
-        self.mask = np.zeros((n, n), dtype=bool)
-        if obstacle_xy is not None:
-            xi = int((obstacle_xy[0] - origin[0]) / resolution)
-            yi = int((obstacle_xy[1] - origin[1]) / resolution)
-            self.mask[xi, yi] = True
-
-    def camera_to_robot_center(self, T):
-        return np.array([0.0, 0.0, 0.0])
-
-
-def _hits_at(obstacle_xy):
-    """The shipped `_footprint_hits`, for a robot at the origin facing +x."""
-    from planning_node import PlanningNode
-    node = _EscapeNode(obstacle_xy)
-    # body +z forward, so the rotation puts world +x under the body's forward axis
-    T = np.eye(4)
-    T[:3, :3] = np.array([[0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
-    return PlanningNode._footprint_hits(node, T, node.mask)
-
-
-def test_a_cell_under_the_body_is_reported_as_a_body_hit():
-    """It is what says the standing-still row itself collides: a row that never
-    leaves the current pose can only be inf if a footprint sample is already on an
-    obstacle cell. Sampled through the shipped lattice, so a cell has to land on a
-    sample -- exactly the condition the scorer uses."""
-    off_fwd, off_lat = footprint_lattice(0.25, 0.35, 0.15, 0.1)   # the go2 default
-    on_sample = (float(off_fwd[3]), float(off_lat[3]))
-    hits, n = _hits_at(on_sample)
-    assert hits, f'a cell on sample {on_sample} was not seen'
-    assert n == len(off_fwd)
-
-
-def test_a_cell_beyond_the_footprint_is_not_a_body_hit():
-    """The paired normal path: standing on clear ground reports no body hits, so
-    the all-collision branch is not where an open-ground stall lands."""
-    hits, _ = _hits_at((1.50, 0.0))        # 1.1 m past the nose
-    assert hits == [], f'a cell 1.5 m away was read as under the robot: {hits}'
-
-
-def test_the_report_names_where_the_hits_are():
-    """Scattered singles are odometry-drift phantoms; a blob is a real obstacle.
-    The offsets are the only way to tell, so they have to be in the line."""
-    from planning_node import PlanningNode
-    off_fwd, off_lat = footprint_lattice(0.25, 0.35, 0.15, 0.1)
-    hits, n = _hits_at((float(off_fwd[3]), float(off_lat[3])))
-    line = PlanningNode._hits_report(hits, n)
-    assert 'body_hits=%d/%d' % (len(hits), n) in line
-    assert '(' in line and ',' in line, f'no offsets in the report: {line}'
-    assert PlanningNode._hits_report([], n) == 'body_hits=0/%d' % n
-
-
-def _sync_callback_src():
-    src = open(os.path.join(os.path.dirname(__file__), '..', 'tinynav', 'core',
-                            'planning_node.py')).read()
-    return next(n for n in ast.walk(ast.parse(src)) if isinstance(n, ast.FunctionDef)
-                and n.name == 'sync_callback')
-
-
-def test_the_all_collision_branch_publishes_nothing():
-    """Reaching it means the standing-still row is inf too, so a footprint sample
-    is already on an obstacle cell and every trajectory is inf whichever way it
-    points. There is no direction in the scores, so an escape there would be
-    blind -- and a reverse row published from it was dead code."""
-    fn = _sync_callback_src()
-    allcoll = next(n for n in ast.walk(fn) if isinstance(n, ast.If)
-                   and isinstance(n.test, ast.Call)
-                   and getattr(n.test.func, 'id', None) == 'all')
-    calls = {getattr(c.func, 'attr', None) for c in ast.walk(allcoll)
-             if isinstance(c, ast.Call)}
-    assert 'publish_selected_path' not in calls, (
-        'the all-collision branch publishes a path again -- from scores that '
-        'cannot tell one direction from another')
-
-
 class _Grid:
     """Just the attributes `score_trajectories` reads off the node."""
 
@@ -717,9 +644,38 @@ def test_the_pose_it_starts_from_does_not_veto_backing_out_of_it():
     is every candidate\'s -- so it used to make the reverse row inf as well, and the
     scores carried no direction at the one moment they had to."""
     nose, _ = _edge_samples()
-    standing, reverse = _score_rows(nose, back_step=_RES)
+    # Two cells: a sample on a cell boundary can stay in its cell for one cell.
+    standing, reverse = _score_rows(nose, back_step=2 * _RES)
     assert standing == float('inf'), 'standing on the obstacle is still a collision'
     assert reverse < float('inf'), 'backing off it was refused for the pose it backs off'
+
+
+def test_a_reverse_row_is_held_to_where_the_camera_has_been():
+    """ESDF_back marks the cells behind as unknown: standing still is scored on the
+    map, which is clear, and only the reverse row is refused."""
+    path_dist, remaining, route_heading = _flat_fields(_SHAPE)
+    q = matrix_to_quat(np.array([[0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]))
+    here = [0.0, 0.0, 0.0, q[0], q[1], q[2], q[3]]
+    rows = np.array([[list(here) for _ in range(31)],
+                     [[-0.03 * k] + here[1:] for k in range(31)]])  # the reverse vocabulary
+    params = np.array([[0.0, 0.0], [-0.3, 0.0]])
+    rear_held = -(0.03 * REVERSE_SEEN_STEPS + ROBOT_CONFIG.rear_len)
+    clear = np.full(_SHAPE, 3.0, dtype=np.float32)
+    unknown = np.zeros(_SHAPE, dtype=bool)
+    unknown[:_cell((rear_held + 0.1, 0.0))[0], :] = True   # unseen where the rear gets to
+    back = distance_transform_edt(~unknown).astype(np.float32) * _RES
+    grid = _Grid(_ORIGIN, _RES)
+    args = (rows, params, clear, path_dist, remaining, route_heading, np.zeros(3), False)
+    scores = grid.score_trajectories(*args)[0]
+    assert scores[1] < float('inf'), 'on the map alone the reverse row is clear'
+    scores = grid.score_trajectories(*args, ESDF_back=back)[0]
+    assert scores[0] < float('inf') and scores[1] == float('inf'), scores
+    # Only the row's first REVERSE_SEEN_STEPS are held to it; the next plan asks again.
+    unknown[:] = False
+    unknown[:_cell((rear_held - 0.2, 0.0))[0], :] = True   # ... and only past it
+    back = distance_transform_edt(~unknown).astype(np.float32) * _RES
+    scores = grid.score_trajectories(*args, ESDF_back=back)[0]
+    assert scores[1] < float('inf'), 'the unseen cells are past what is held to it'
 
 
 def test_but_a_blocked_rear_still_refuses_the_reverse_row():
@@ -730,112 +686,6 @@ def test_but_a_blocked_rear_still_refuses_the_reverse_row():
     standing, reverse = _score_rows(behind, back_step=_RES)
     assert standing < float('inf'), 'nothing is touching the robot where it stands'
     assert reverse == float('inf'), 'reverse drove into the obstacle behind it'
-
-
-def _steps_to(metres, res):
-    """Every reading the forward scan can report out to `metres`, as it computes
-    them -- `step * res`, which is where the float lands."""
-    return [step * res for step in range(int(round(metres / res)) + 1)]
-
-
-def test_the_reverse_gate_fires_at_the_distance_it_is_written_for():
-    """`front_clearance` counts grid steps, so it never lands exactly on a threshold
-    in metres: 6 * 0.05 is 0.30000000000000004. Compared against 0.30 the gate was
-    shut at its own number -- 720 frames of `front_clr=0.30 should_reverse=False` on
-    122 on 2026-09-16, the robot stationary in front of something 0.30 m away."""
-    for res in (0.05, 0.1):
-        for d in _steps_to(REVERSE_ENTER_M, res):
-            assert reverse_armed(d, res), \
-                f'{d:.2f} m ahead at res {res} did not arm reverse'
-
-
-def test_but_a_reading_a_step_further_out_does_not():
-    """The other half. The slack is under one step, so it admits the reading nearest
-    the threshold and no further one -- otherwise it is just a wider threshold that
-    nobody chose."""
-    for res in (0.05, 0.1):
-        beyond = int(round(REVERSE_ENTER_M / res)) + 1
-        for step in range(beyond, beyond + 20):
-            d = step * res
-            assert not reverse_armed(d, res), \
-                f'{d:.2f} m ahead at res {res} armed reverse'
-
-
-def test_a_clear_corridor_does_not_arm_reverse_however_blocked_the_rollouts_are():
-    """Arming is the clearance reading alone, never "no forward row is clear"."""
-    assert not reverse_armed(3.0, 0.05)
-
-
-def _lattice_speeds(v_allow, floor):
-    _, params = generate_trajectory_library_3d(
-        max_linear_vel=v_allow, min_linear_vel=floor)
-    return sorted({round(float(vx), 9) for vx, _ in params})
-
-
-def test_the_lattice_offers_no_speed_between_a_standstill_and_the_floor():
-    """Sampling from 0 put three of seven speeds under the floor at v_allow 0.20 --
-    0, 0.033, 0.067 -- and the cost minimum sat on 0.033, which cmd_vel_control reads
-    as a stop. 122 stood still for five minutes while `n_fwd_ok` counted 73 ways
-    forward, most of a speed it would never execute."""
-    for v_allow in (0.2, 0.43, 0.6, 1.0):
-        floor = 0.2
-        for vx in _lattice_speeds(v_allow, floor):
-            assert vx == 0.0 or vx >= min(floor, v_allow) - 1e-9, \
-                f'v_allow {v_allow} offered {vx}, under the floor and over a standstill'
-
-
-# Camera convention, body +Z forward and level: identity would point +Z straight up.
-_LEVEL_Q = np.array([-0.5, 0.5, -0.5, 0.5])
-
-
-def test_the_lattice_turns_only_at_rates_the_chassis_executes():
-    """One standstill row and no turn in place; every turn at least min_angular_vel."""
-    for v_allow in (0.2, 0.6):
-        _, params = generate_trajectory_library_3d(
-            max_linear_vel=v_allow, min_linear_vel=0.2, max_angular_vel=0.75,
-            max_lat_acc=0.5, min_angular_vel=0.2)
-        assert sum(1 for vx, w in params if vx == 0.0) == 1
-        assert all(w == 0.0 or abs(w) >= 0.2 for _, w in params)
-
-
-def test_every_turn_in_place_drives_on_after_it():
-    trajs, params, durations = generate_rotate_then_go(
-        np.zeros(3), _LEVEL_Q, np.deg2rad(ROTATE_DEG), 0.75, 0.2, ROTATE_THEN_GO_M, 0.1, 70)
-    start = heading_of_pose7(np.concatenate([np.zeros(3), _LEVEL_Q]))
-    for traj, dur, deg in zip(trajs, durations, ROTATE_DEG):
-        assert abs(np.linalg.norm(traj[-1, :2]) - ROTATE_THEN_GO_M) < 1e-6
-        turned = np.rad2deg(angle_between(heading_of_pose7(traj[-1]), start))
-        assert abs(turned - min(abs(deg), 360 - abs(deg))) < 1e-6
-        assert dur <= 69 * 0.1
-
-
-def test_and_the_top_speed_is_still_offered():
-    """The floor must not eat the ceiling: whatever the clearance schedule allows has
-    to still be in the lattice, or the robot never reaches it."""
-    for v_allow in (0.2, 0.43, 0.6):
-        assert max(_lattice_speeds(v_allow, 0.2)) == round(v_allow, 9)
-
-
-def test_reverse_stays_engaged_until_the_corridor_opens_past_the_exit():
-    """Upstream's hysteresis, lost in merge `3a69dbc`. Without the band the gate
-    flips on a single grid step and the robot chatters in and out of reverse."""
-    res = 0.05
-    # Against the EFFECTIVE thresholds: `reverse_armed` carries a half-cell of slack,
-    # and at res 0.05 that slack is 0.025 against a 0.05 band -- pick a reading the
-    # band actually holds, or this pins the slack rather than the hysteresis.
-    lo, hi = REVERSE_ENTER_M + res / 2, REVERSE_EXIT_M + res / 2
-    assert hi > lo, f'the exit {REVERSE_EXIT_M} leaves no band above the entry'
-    between = (lo + hi) / 2
-    assert not reverse_armed(between, res, engaged=False), \
-        f'{between:.3f} m armed reverse from disengaged'
-    assert reverse_armed(between, res, engaged=True), \
-        f'{between:.3f} m dropped reverse while engaged'
-
-
-def test_but_the_band_still_ends():
-    """The counter-case: hysteresis that never releases is just a latch."""
-    assert not reverse_armed(REVERSE_EXIT_M + 5 * 0.05, 0.05, engaged=True)
-    assert reverse_armed(REVERSE_ENTER_M / 2, 0.05, engaged=False)
 
 
 def test_footprint_cells_cover_the_body_along_its_heading():
@@ -849,10 +699,7 @@ def test_footprint_cells_cover_the_body_along_its_heading():
     assert under.sum() == 12 * 6
 
 
-# --- turn-in-place penalty ------------------------------------------------------
-
-
-# --- the time cost ---------------------------------------------------------------
+# --- arrival, as map_node fires it -----------------------------------------------
 
 def test_the_time_cost_arrives_where_map_node_does():
     src = open(os.path.join(os.path.dirname(__file__), '..', 'tinynav', 'core', 'map_node.py')).read()
@@ -893,128 +740,9 @@ def test_the_time_cost_arrives_on_the_tick_map_node_does():
         assert first is not None and abs(arrive_t - first * dt) < 1e-9, heading
 
 
-def test_standing_still_is_banned_while_another_row_is_open():
-    """A standstill, a slow turn and a forward row, none of them arriving."""
-    vx, yaw = np.array([0.0, 0.0, 0.3]), np.array([0.0, 0.11, 0.0])
-    rem = np.array([1.0, 1.0, 0.1])
-    pick = select_by_time(vx, yaw, np.zeros(3), np.full(3, np.inf), rem, np.zeros(3),
-                          np.zeros(3), np.zeros(3), rem, False, True, False, 0.5, 0.75, 0.5, 3.0)
-    assert pick == 2
-
-
-def test_but_inside_the_arrival_radius_standing_is_waiting():
-    """Every row arrives on the same tick there; the least motion is standing."""
-    vx, yaw = np.array([0.0, 0.0, 0.3]), np.array([0.0, 0.11, 0.0])
-    one = np.full(3, 1.0)
-    pick = select_by_time(vx, yaw, np.zeros(3), one, np.zeros(3), np.zeros(3), np.zeros(3),
-                          np.zeros(3), np.zeros(3), True, True, False, 0.5, 0.75, 0.5, 3.0)
-    assert pick == 0
-
-
-# --- carrying a choice forward -------------------------------------------------------
-
-def _pick(vx, yaw, t_end, **kw):
-    n = len(vx)
-    z = np.zeros(n)
-    return select_by_time(np.array(vx), np.array(yaw), z, np.full(n, np.inf), z, z, z, z, z,
-                          False, False, False, 0.5, 0.75, 0.5, np.array(t_end), **kw)
-
-
-def test_a_mirror_tie_keeps_the_last_direction():
-    """Left and right equally fast and equally much motion: the side turned last wins,
-    whichever of the two is a hair faster."""
-    assert _pick([0.2, 0.2], [0.3, -0.3], [1.0, 1.01], last_yaw=-0.3) == 1
-    assert _pick([0.2, 0.2], [0.3, -0.3], [1.01, 1.0], last_yaw=0.3) == 0
-
-
-def test_a_blocked_route_picks_the_standstill_row_over_a_faster_one():
-    assert _pick([0.0, 0.2, 0.2], [0.0, 0.0, 0.75], [1.0, 0.5, 0.5], stand_still=True) == 0
-
-
-def test_the_carried_row_wins_a_tie_but_not_a_race():
-    assert _pick([0.0, 0.2, 0.2], [0.0, 0.0, 0.75], [1.0, 1.0, 1.1], carry=2) == 2
-    assert _pick([0.0, 0.2, 0.2], [0.0, 0.0, 0.75], [1.0, 1.0, 1.5], carry=2) == 1
-
-
-def test_a_lattice_row_is_carried_as_itself_whatever_the_speed_cap():
-    params = np.array([[0.2, 0.0], [0.4, 0.214], [0.6, 0.214], [0.6, -0.214], [-0.15, 0.0],
-                       [0.8, 0.3], [0.2, 0.75]])
-    is_turn = np.array([False, False, False, False, False, False, True])
-    assert carried_row(params, is_turn, 0.55, 0.214) == 2
-    assert carried_row(params, is_turn, 0.8, 0.214) == 2    # the turn before the speed
-    assert carried_row(params, is_turn, 0.55, -0.214) == 3
-    assert carried_row(params, is_turn, -0.15, 0.0) == 4
-    assert carried_row(params, is_turn, -0.15, 0.3) == -1   # never the other way round
-    assert carried_row(params, is_turn, 0.2, 0.75) == 5     # never a turn in place
-
-
-def test_a_turn_in_place_carries_as_its_remainder():
-    """A 45 deg turn, 3 steps in: the remainder, as a delta, turns the rest of the
-    way to the same heading."""
-    d = np.deg2rad(45.0)
-    traj, _, _ = generate_rotate_then_go(np.zeros(3), _LEVEL_Q, np.array([d]), 0.75, 0.2, 0.5, 0.1, 60)
-    goal = heading_of_pose7(traj[0, -1])
-    rem = turn_remainder(traj[0, 2, 3:], goal, 0.075)
-    assert np.isclose(abs(rem), d - 3 * 0.075, atol=1e-6)
-    rest, _, _ = generate_rotate_then_go(np.zeros(3), traj[0, 2, 3:], np.array([rem]), 0.75, 0.2, 0.5, 0.1, 60)
-    assert np.isclose(angle_between(heading_of_pose7(rest[0, -1]), goal), 0.0, atol=1e-6)
-    assert turn_remainder(traj[0, -1, 3:], goal, 0.075) is None
-
-
-# --- reversing ---------------------------------------------------------------------
-
-def test_armed_the_careful_reverse_opens_only_when_the_full_one_is_blocked():
-    params = np.array([[0.4, 0.0], [-REVERSE_SPEED, 0.0], [-REVERSE_CAREFUL_SPEED, 0.0]])
-    inf = np.inf
-    assert list(admit_reverse([0.0, 0.0, inf], params, True)) == [0.0, 0.0, inf]
-    assert list(admit_reverse([inf, inf, inf], params, True)) == [inf, inf, 0.0]
-    assert list(admit_reverse([0.0, inf, 0.0], params, False)) == [0.0, inf, inf]
-
-
-def test_the_careful_reverse_stops_after_its_length():
-    trajs, params = generate_predefined_trajectory_vocabularies(init_q=_LEVEL_Q)
-    careful = trajs[np.flatnonzero(np.isclose(params[:, 0], -REVERSE_CAREFUL_SPEED))[0]]
-    full = trajs[np.flatnonzero(np.isclose(params[:, 0], -REVERSE_SPEED))[0]]
-    assert np.isclose(np.linalg.norm(careful[-1, :2]), REVERSE_CAREFUL_M)
-    assert np.linalg.norm(full[-1, :2]) > 2 * REVERSE_CAREFUL_M
-
-
-
 def test_the_route_left_at_a_point_is_from_its_nearest_route_point():
     route = np.c_[np.arange(0.0, 8.0, 0.05), np.zeros(160)]
     assert abs(route_left_at(route, [3.01, 0.2]) - 4.95) < 1e-6
-
-
-def _walled(wall_to_y):
-    """3 m x 3 m at 0.05 m, a wall at x = 1.5 from y = 0 up to `wall_to_y`: the cells
-    0.25 m clear of it."""
-    occ = np.zeros((60, 60), dtype=bool)
-    occ[30, :int(wall_to_y / 0.05)] = True
-    return distance_transform_edt(~occ) * 0.05 >= 0.25
-
-
-def _around(free, ends, target):
-    """Every row facing +x: (straight, its bearing error, the distance and error back)."""
-    to = target - ends
-    straight = np.linalg.norm(to, axis=1)
-    err = np.abs(np.arctan2(to[:, 1], to[:, 0]))
-    return (straight, err) + around_obstacles(ends, np.zeros(len(ends)), straight, err,
-                                              np.zeros(len(ends)), target, free, np.zeros(2),
-                                              0.05, 0.25)
-
-
-def test_a_row_behind_a_wall_from_the_target_goes_round_it():
-    ends = np.array([[1.0, 0.5], [2.0, 1.5]])         # behind the wall; on the target's side
-    straight, err, d, e = _around(_walled(2.0), ends, np.array([2.0, 0.5]))
-    assert d[0] > straight[0] + 2.0                   # up round the wall's end and back
-    assert err[0] == 0.0 and e[0] > 1.0               # faces the wall, not the way round
-    assert d[1] == straight[1] and e[1] == err[1]
-
-
-def test_a_target_walled_off_leaves_every_row_its_straight_distance():
-    ends = np.array([[1.0, 0.5], [1.0, 2.6]])
-    straight, err, d, e = _around(_walled(3.0), ends, np.array([2.0, 0.5]))  # the wall spans the grid
-    assert np.allclose(d, straight) and np.allclose(e, err)
 
 
 def _blocked_with_box_at(x, y):
@@ -1038,3 +766,289 @@ def test_an_obstacle_beside_behind_or_past_the_stop_pose_does_not():
     assert not _blocked_with_box_at(0.6, 2.5)         # behind the robot
     assert not _blocked_with_box_at(4.0, 2.5)         # past the stop pose
 
+
+def test_what_the_body_stands_on_does_not_veto_moving_off_it():
+    """An obstacle under the rear corner: every row starts on it, so every row was inf
+    and the robot could not leave. Off the body, a row moving away is clear, and one
+    carrying the corner further into the obstacle still collides."""
+    fl, rl, hw = 0.55, 0.55, 0.225
+    mask = np.zeros(_SHAPE, dtype=bool)
+    for x in np.arange(-0.9, -0.45, _RES):           # a block behind the rear-right corner
+        for y in np.arange(-0.6, -0.15, _RES):
+            mask[_cell((x, y))] = True
+    esdf = distance_transform_edt(~mask).astype(np.float32) * _RES
+    off = esdf_off_the_body(mask, esdf, np.append(_ORIGIN, 0.0), _RES, (0.0, 0.0), (1.0, 0.0),
+                            fl, rl, hw)
+    q = matrix_to_quat(np.array([[0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]))
+
+    def row(dx):
+        return [[dx * k, 0.0, 0.0, *q] for k in range(6)]
+    path_dist, remaining, route_heading = _flat_fields(_SHAPE)
+
+    def scores(e):
+        return score_trajectories_by_ESDF(np.array([row(0.0), row(0.1), row(-0.1)]), e,
+                                          path_dist, remaining, route_heading,
+                                          np.append(_ORIGIN, 0.0), _RES, 0.05, fl, rl, hw)[0]
+    assert all(s == float('inf') for s in scores(esdf)), 'the corner is on the obstacle'
+    still, away, deeper = scores(off)
+    assert still < float('inf') and away < float('inf')
+    assert deeper == float('inf'), 'backing further into it is still a collision'
+
+
+def test_the_body_off_nothing_leaves_the_map_as_it_is():
+    mask = np.zeros(_SHAPE, dtype=bool)
+    mask[_cell((1.5, 0.0))] = True
+    esdf = distance_transform_edt(~mask).astype(np.float32) * _RES
+    assert esdf_off_the_body(mask, esdf, np.append(_ORIGIN, 0.0), _RES, (0.0, 0.0), (1.0, 0.0),
+                             0.55, 0.55, 0.225) is esdf
+
+
+# --- the obstacle map by column: ScanGrid.columns against the 3D grid it reduces ------
+
+def _obstacles_3d(occupancy_grid, origin, resolution, robot_z, config, min_span_map=None):
+    """build_obstacle_map as it reads the 3D grid directly: the reference the column
+    path has to match cell for cell."""
+    h, w, z_dim = occupancy_grid.shape
+    z_world = origin[2] + (np.arange(z_dim) + 0.5) * resolution
+    z_rel = z_world - robot_z
+    z_mask = (z_rel >= config.robot_z_bottom) & (z_rel <= config.robot_z_top)
+    obstacle = np.zeros((h, w), dtype=bool)
+    if np.any(z_mask):
+        band_occ = occupancy_grid[:, :, z_mask] > config.occ_threshold
+        has_occ = np.any(band_occ, axis=2)
+        n_z = band_occ.shape[2]
+        z_rel_band = z_rel[z_mask]
+        z_idx = np.arange(n_z, dtype=np.float32)
+        occ_high = np.where(band_occ, z_idx[np.newaxis, np.newaxis, :], -1).max(axis=2)
+        occ_low = np.where(band_occ, z_idx[np.newaxis, np.newaxis, :], n_z).min(axis=2)
+        z_span = (occ_high - occ_low) * resolution
+        low_z_rel = z_rel_band[np.clip(occ_low, 0, n_z - 1).astype(np.int64)]
+        near_ground = low_z_rel <= config.robot_z_bottom + config.ground_band_m
+        min_span = config.min_wall_span_m if min_span_map is None else min_span_map
+        relaxed = False if min_span_map is None else min_span_map > config.min_wall_span_m
+        span_ok = np.where(near_ground | relaxed, z_span >= min_span, z_span >= resolution)
+        obstacle = has_occ & span_ok
+    if config.dilation_cells > 0 and np.any(obstacle):
+        obstacle = binary_dilation(obstacle, iterations=config.dilation_cells)
+    return obstacle
+
+
+def _random_scan_grids(shape, frames, seed):
+    """A ScanGrid after each of `frames` random frames: walls hit again and again, people
+    on the dynamic layer, stray hits and passes, rolls, the body's columns cleared, and
+    jumps in travel and time that fire the backstop and lapse the dynamic voxels."""
+    import copy
+    from tinynav.core.scan_grid import ScanGrid, Touched
+    from tinynav.core.occupancy_layers import MOVER, PARKABLE
+    rng = np.random.default_rng(seed)
+    G = ScanGrid(shape, 0.05)
+    nx, ny, nz = shape
+    walls = [(rng.integers(nx), rng.integers(ny), rng.integers(nz), rng.integers(1, nz))
+             for _ in range(12)]
+    T = np.eye(4)
+    T[:3, 3] = [-1.0, -1.0, 0.5]
+    K = np.array([[60.0, 0.0, 32.0], [0.0, 60.0, 24.0], [0.0, 0.0, 1.0]])
+    depth = np.full((48, 64), np.nan, np.float32)
+    now, travel = 100.0, 0.0
+    for _ in range(frames):
+        rows = {}
+        for (i, j, k0, n) in walls:
+            if rng.random() < 0.7:
+                for k in range(k0, min(nz, k0 + n)):
+                    rows[(i, j, k)] = (rng.integers(1, 4), rng.integers(0, 3), 0, 0)
+        for _ in range(rng.integers(0, 80)):
+            v = (rng.integers(nx), rng.integers(ny), rng.integers(nz))
+            h = rng.integers(0, 3)
+            group = rng.choice([0, MOVER, PARKABLE])
+            rows[v] = (h, h + rng.integers(0, 3), h if group == MOVER else 0,
+                       h if group == PARKABLE else 0)
+        rows = {v: r for v, r in rows.items() if r[0] + r[1] > 0}
+        idx = np.array(list(rows), np.int32).reshape(-1, 3)
+        cols = np.array(list(rows.values()), np.int32).reshape(-1, 4)
+        touched = Touched(idx, cols[:, 0], np.maximum(cols[:, 0], cols[:, 1]), cols[:, 2], cols[:, 3])
+        now += rng.choice([0.1, 0.1, 0.1, 2.0, 4.0])
+        travel += rng.choice([0.0, 0.05, 0.3, 8.0])
+        G.update(touched, depth, T, K, np.zeros(3), now, rng.random(nz) < 0.15,
+                 have_mask=bool(rng.random() < 0.6), travel=travel)
+        if rng.random() < 0.2:
+            G.roll(rng.integers(-3, 4, size=3))
+        if rng.random() < 0.2:
+            under = np.zeros(shape[:2], bool)
+            i, j = rng.integers(nx - 3), rng.integers(ny - 3)
+            under[i:i + 3, j:j + 3] = True
+            G.clear_under(under)
+        yield copy.deepcopy(G)
+
+
+def test_the_column_path_matches_the_3d_grid_cell_for_cell():
+    import copy
+    from dataclasses import replace
+    from tinynav.core.planning_node import build_obstacle_map, obstacle_band, obstacles_from_columns
+    from tinynav.core.robot_specs import ObstacleConfig
+    shape, res = (24, 20, 16), 0.05
+    origin = np.array([0.3, -0.4, -0.25])
+    rng = np.random.default_rng(7)
+    configs = [ObstacleConfig(), ObstacleConfig(robot_z_bottom=-0.6, robot_z_top=0.6, dilation_cells=3),
+               ObstacleConfig(min_wall_span_m=0.15, ground_band_m=0.1),
+               ObstacleConfig(occ_threshold=-0.1)]                  # unknown reads occupied
+    seen = {'obstacle': 0, 'unknown': 0, 'dynamic': 0, 'backstop': 0}
+    for n, G in enumerate(_random_scan_grids(shape, 160, seed=3)):
+        # Each on its own copy, so the column pass applies the backstop on its own.
+        F = copy.deepcopy(G)
+        fused = F.fused()
+        for robot_z in (0.25, 0.0, -0.4, 0.61, 1.5, rng.uniform(-0.5, 0.8)):
+            for config in configs:
+                min_span_map = None
+                if n % 3 == 1:
+                    min_span_map = np.where(rng.random(shape[:2]) < 0.3, 0.3, config.min_wall_span_m)
+                band = obstacle_band(shape[2], origin, res, robot_z, config)
+                C = copy.deepcopy(G)
+                cols = C.columns(*band, config.occ_threshold)
+                for name in ('L', 'known', 'settled'):
+                    np.testing.assert_array_equal(getattr(C, name), getattr(F, name))
+                seen['backstop'] += int((C.known != G.known).any())
+                want = _obstacles_3d(fused, origin, res, robot_z, config, min_span_map)
+                got = obstacles_from_columns(cols.low, cols.high, cols.z_lo, cols.z_hi, origin, res,
+                                             robot_z, config, min_span_map)
+                np.testing.assert_array_equal(got, want)
+                np.testing.assert_array_equal(
+                    build_obstacle_map(fused, origin, res, robot_z, config, min_span_map), want)
+                undilated = replace(config, dilation_cells=0)
+                np.testing.assert_array_equal(
+                    obstacles_from_columns(cols.low, cols.high, cols.z_lo, cols.z_hi, origin, res,
+                                           robot_z, undilated, min_span_map),
+                    _obstacles_3d(fused, origin, res, robot_z, undilated, min_span_map))
+                unknown = ~np.any(fused != 0.0, axis=2)        # fused is tri-state
+                np.testing.assert_array_equal(~cols.known, unknown)
+                np.testing.assert_array_equal(cols.dynamic, F.dynamic().any(axis=2))
+                seen['obstacle'] += int(want.any())
+                seen['unknown'] += int(unknown.any() and not unknown.all())
+                seen['dynamic'] += int(cols.dynamic.any())
+    assert all(v > 0 for v in seen.values()), seen
+
+
+def test_build_obstacle_map_on_a_float_grid_is_the_3d_rule():
+    """A raycast grid (run_raycasting_loopy's, which tools build on) holds any value in
+    [-0.2, 0.2], not three."""
+    from tinynav.core.planning_node import build_obstacle_map
+    from tinynav.core.robot_specs import ObstacleConfig
+    rng = np.random.default_rng(11)
+    origin = np.array([0.0, 0.0, -0.3])
+    for k in range(60):
+        grid = np.clip(rng.normal(0.0, 0.08, (30, 26, 20)), -0.2, 0.2)
+        grid[rng.random(grid.shape) < 0.5] *= 0.1
+        config = ObstacleConfig(dilation_cells=k % 3, occ_threshold=rng.choice([0.05, 0.1, -0.01]))
+        min_span_map = None if k % 2 else np.where(rng.random((30, 26)) < 0.3, 0.3, config.min_wall_span_m)
+        robot_z = rng.uniform(-0.5, 1.5)
+        np.testing.assert_array_equal(
+            build_obstacle_map(grid, origin, 0.05, robot_z, config, min_span_map),
+            _obstacles_3d(grid, origin, 0.05, robot_z, config, min_span_map))
+
+
+# --- edt: OpenCV's exact transform in scipy's place -----------------------------------
+
+def test_edt_is_scipys_to_float32_rounding():
+    from tinynav.core.planning_node import edt
+    rng = np.random.default_rng(5)
+    masks = [np.ones((110, 110), bool), np.zeros((110, 110), bool), np.ones((1, 7), bool),
+             np.ones((9, 4), bool), np.ones((120, 80), bool), np.zeros((3, 3), bool)]
+    for shape in ((110, 110), (200, 120), (100, 80), (1, 9), (9, 1)):
+        for p in (0.5, 0.02, 0.001):
+            masks.append(rng.random(shape) > p)
+        one = np.ones(shape, bool)
+        one[rng.integers(shape[0]), rng.integers(shape[1])] = False
+        masks.append(one)
+    for mask in masks:
+        got = edt(mask)
+        assert got.dtype == np.float32 and got.shape == mask.shape
+        want = distance_transform_edt(mask).astype(np.float32)
+        if mask.all():
+            np.testing.assert_array_equal(got, want)       # no False cell: scipy's own answer
+        else:
+            np.testing.assert_array_max_ulp(got, want, maxulp=1)
+
+
+# --- which depth frame is planned: the newest ready one ------------------------
+
+def _inputs(masks=None):
+    """A PlanningNode with only what the input callbacks and _take_ready touch."""
+    import threading
+    from types import SimpleNamespace
+    node = PlanningNode.__new__(PlanningNode)
+    node._inputs = threading.Condition()
+    node._pending, node._poses, node._masks = {}, {}, masks
+
+    def msg(ns):
+        return SimpleNamespace(ns=ns, header=SimpleNamespace(
+            stamp=SimpleNamespace(sec=ns // 1_000_000_000, nanosec=ns % 1_000_000_000)))
+
+    def take():
+        with node._inputs:
+            got = node._take_ready()
+        return None if got is None else (got[0].ns, got[1].ns)
+    return node, msg, take
+
+
+def test_the_newest_ready_frame_is_taken_and_older_ones_dropped():
+    node, msg, take = _inputs()
+    for ns in (100, 200):
+        node._on_pose(msg(ns))
+        node._on_depth(msg(ns))
+    assert take() == (200, 200)
+    assert node._pending == {}
+
+
+def test_a_frame_waits_for_its_pose_instead_of_being_replaced():
+    # A frame whose pose is still on its way must not be pushed out by the next frame,
+    # or every frame can be pushed out the same way.
+    node, msg, take = _inputs()
+    node._on_depth(msg(100))
+    node._on_depth(msg(200))
+    assert take() is None
+    node._on_pose(msg(100))
+    assert take() == (100, 100)
+    node._on_pose(msg(200))
+    assert take() == (200, 200)
+
+
+def test_a_frame_waits_for_its_mask_while_the_detector_runs():
+    from tinynav.core.occupancy_layers import DetectionMasks
+    from tinynav.core.planning_node import MASK_WAIT_NS
+    masks = DetectionMasks(['person'], [])
+    mask = np.zeros((4, 4), np.uint8)
+    masks.add_classes(0, {})
+    masks.add_mask(0, mask)                                    # the detector is running
+    node, msg, take = _inputs(masks)
+    s = 400_000_000                                            # well past MASK_MATCH_NS
+    node._on_pose(msg(s))
+    node._on_depth(msg(s))
+    assert take() is None                                      # its mask is not here yet
+    masks.add_classes(s, {})
+    masks.add_mask(s, mask)
+    assert take() == (s, s)
+    # A mask that never comes is waited for MASK_WAIT_NS of pose stamps, no longer.
+    t = s + 80_000_000
+    node._on_pose(msg(t))
+    node._on_depth(msg(t))
+    assert take() is None
+    node._on_pose(msg(t + MASK_WAIT_NS + 1))
+    assert take() == (t, t)
+
+
+def test_a_silent_detector_is_not_waited_for():
+    from tinynav.core.occupancy_layers import DetectionMasks
+    node, msg, take = _inputs(DetectionMasks(['person'], []))
+    node._on_pose(msg(100))
+    node._on_depth(msg(100))
+    assert take() == (100, 100)
+
+
+def test_the_planning_thread_plans_what_the_callbacks_file():
+    import threading
+    node, msg, _ = _inputs()
+    planned = threading.Event()
+    node.sync_callback = lambda d, o: planned.set()
+    threading.Thread(target=node.plan_forever, daemon=True).start()
+    node._on_pose(msg(100))
+    node._on_depth(msg(100))
+    assert planned.wait(5.0)

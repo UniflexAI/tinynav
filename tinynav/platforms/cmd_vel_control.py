@@ -19,6 +19,13 @@ logger = logging.getLogger(__name__)
 #: This rig's learned yaw bias, `rad_per_m` (left positive), carried from one nav goal's
 #: process to the next.
 YAW_BIAS_PATH = '/tinynav/tinynav_db/calib/yaw_bias.json'
+#: closed_loop_controller's yaw gain, the heading error (rad) past which it turns in place with
+#: the trajectory's clock stood, and its yaw-rate limit (rad/s, at most the robot's) -- SCAN
+#: advanced_param.xml. planning_node holds a trajectory to the turns these make
+#: (_scan_executed), so they are here once.
+SCAN_KP_YAW = 1.5
+SCAN_HEADING_THRESHOLD = 0.8
+SCAN_MAX_VYAW = 1.0
 
 
 def read_yaw_bias(path):
@@ -47,6 +54,20 @@ class CmdVelControlNode(Node):
         self.cmd_pub = self.create_publisher(Twist, '/cmd_vel', 10)
         self.pose_sub = self.create_subscription(Odometry, '/slam/odometry', self.pose_callback, 10)
         self.create_subscription(Path, '/planning/trajectory_path', self.path_callback, 10)
+        # The planner's SCAN trajectory, every planner_dt, tracked as SCAN-Planner's
+        # closed-loop controller does (_track_dense) while it is fresh; the 1 s path otherwise.
+        self.create_subscription(Path, '/planning/trajectory_dense', self._on_dense, 10)
+        self.frozen_pub = self.create_publisher(Bool, '/planning/execution_frozen', 10)
+        self.dense = None            # (positions (S, 2), headings (S,), monotonic s received)
+        self.exec_time = 0.0         # s along it
+        #: closed_loop_controller's gains and limits (SCAN advanced_param.xml): the position gain,
+        #: the yaw ones above, the forward and lateral speed limits (m/s; the robot's), and how
+        #: near the end (m) it stops.
+        self.scan_kp_pos, self.scan_kp_yaw = 0.8, SCAN_KP_YAW
+        self.scan_heading_threshold = SCAN_HEADING_THRESHOLD
+        self.scan_max_vx, self.scan_max_vy = self.robot.traj_max_vel, self.robot.max_lateral_vel
+        self.scan_max_vyaw = min(SCAN_MAX_VYAW, self.robot.max_angular_vel)
+        self.scan_finish_dist = 0.15
         self.T_robot_to_camera = np.array([
             [0, -1, 0, 0],
             [0, 0, -1, 0],
@@ -141,6 +162,64 @@ class CmdVelControlNode(Node):
     def pose_callback(self, msg):
         self.pose = msg
 
+    def _on_dense(self, msg):
+        if not msg.poses:
+            return
+        xy = np.array([[q.pose.position.x, q.pose.position.y] for q in msg.poses])
+        heads = []
+        for q in msg.poses:
+            o = q.pose.orientation
+            fwd = R.from_quat([o.x, o.y, o.z, o.w]).as_matrix()[:, 2]
+            heads.append(float(np.arctan2(fwd[1], fwd[0])))
+        self.dense = (xy, np.array(heads), time.monotonic())
+        self.exec_time = 0.0
+
+    def _track_dense(self, dt):
+        """closed_loop_controller.cpp's cmdCallback on the dense trajectory: the heading toward
+        the pose's (where the trajectory will be SCAN_LOOK_S on); off by more than
+        scan_heading_threshold, a turn in place with the clock stood and said so; else the
+        trajectory's velocity plus scan_kp_pos times the position error, in the body frame as
+        forward and lateral speed, with the yaw command."""
+        xy, heads, _ = self.dense
+        q, t = self.pose.pose.pose.orientation, self.pose.pose.pose.position
+        centre = (np.array([t.x, t.y, t.z])
+                  - R.from_quat([q.x, q.y, q.z, q.w]).as_matrix() @ self.robot.cam_offset_3d)[:2]
+        yaw = self._heading()
+        span = (len(xy) - 1) * self.planner_dt
+
+        def at(t):
+            u = np.clip(t / self.planner_dt, 0.0, len(xy) - 1)
+            k = min(int(u), len(xy) - 2) if len(xy) > 1 else 0
+            if len(xy) == 1:
+                return xy[0], np.zeros(2), heads[0]
+            a = u - k
+            return (1 - a) * xy[k] + a * xy[k + 1], (xy[k + 1] - xy[k]) / self.planner_dt, heads[k]
+
+        _, _, yaw_des = at(min(self.exec_time, span))
+        yaw_err = float(np.arctan2(np.sin(yaw_des - yaw), np.cos(yaw_des - yaw)))
+        vyaw = float(np.clip(self.scan_kp_yaw * yaw_err, -self.scan_max_vyaw, self.scan_max_vyaw))
+        cmd = Twist()
+        frozen = abs(yaw_err) > self.scan_heading_threshold
+        self.frozen_pub.publish(Bool(data=frozen))
+        if frozen:
+            cmd.angular.z = vyaw
+            return cmd
+        self.exec_time = min(span, self.exec_time + dt)
+        pos_des, vel_des, _ = at(self.exec_time)
+        err = pos_des - centre
+        v = vel_des + self.scan_kp_pos * err
+        n = float(np.hypot(*v))
+        cap = max(self.scan_max_vx, self.scan_max_vy)
+        if n > cap:
+            v = v * cap / n
+        c, sn = np.cos(yaw), np.sin(yaw)
+        cmd.linear.x = float(np.clip(c * v[0] + sn * v[1], -self.scan_max_vx, self.scan_max_vx))
+        cmd.linear.y = float(np.clip(-sn * v[0] + c * v[1], -self.scan_max_vy, self.scan_max_vy))
+        cmd.angular.z = vyaw
+        if self.exec_time >= span and float(np.hypot(*err)) < self.scan_finish_dist:
+            cmd = Twist()
+        return cmd
+
     @staticmethod
     def _snap(limited: float, requested: float, min_exec: float, engage: float) -> float:
         """The chassis cannot execute speeds below `min_exec`, so an acceleration-limited
@@ -202,6 +281,11 @@ class CmdVelControlNode(Node):
         age = float('inf') if self.last_path_update_time is None else (now - self.last_path_update_time)
         stale_slow_s = max(self.path_stale_slow_s, self.path_period_ema * self.path_stale_slow_factor)
         stale_stop_s = max(self.path_stale_stop_s, self.path_period_ema * self.path_stale_stop_factor)
+        if self.dense is not None and now - self.dense[2] < stale_stop_s and self.pose is not None:
+            out = self._track_dense(dt)
+            self.cmd_pub.publish(out)
+            self.prev_cmd = out
+            return
         target_cmd = Twist()
         target_cmd.linear.x = self.latest_cmd.linear.x
         target_cmd.angular.z = self.latest_cmd.angular.z

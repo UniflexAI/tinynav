@@ -7,7 +7,6 @@ find_package(Ceres REQUIRED)
 
 pybind11_add_module(tinynav_cpp_bind
     cpp_bind_definitions.cpp
-    raycast.cpp
     pose_graph_solver.cpp
     bundle_adjustment.cpp
 )

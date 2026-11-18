@@ -5,11 +5,9 @@ path, so "how fast is safe here?" can borrow "how fast did the operator drive
 through here?". The operator naturally slows in tight / cluttered / descending /
 sharply-turning spots and opens up in clear corridors — so a single capture-speed
 prior subsumes the would-be narrow-passage, down-slope and curvature priors
-(they all show up as a slower capture speed). At nav time this prior becomes the
-open-space TARGET of the planner's clearance-scaled speed schedule (see
-planning_node._open_target_speed): the online clearance only scales speed *down*
-from the operator's speed, so two governors compose — "how fast the operator went
-here" (the ceiling) and "how much room is ahead right now" (the reduction).
+(they all show up as a slower capture speed). At nav time map_node rides its carrot
+and stop pose on this prior (times the gain) and publishes it on /planning/speed_cap;
+the planner plans its own speed and does not read it.
 
 Pure numpy; no ROS. Rides on `poses.npy` (timestamp -> 4x4) which build_map saves,
 using the timestamps to recover speed. Shared lookup scaffolding lives in path_prior.
@@ -103,7 +101,7 @@ def bake(map_path: str, force: bool = False) -> str:
 
     The counterpart of `path_climb.bake`, with the same contract: rebake when the
     labels are older than the poses, and never raise for an unusable map -- no speed
-    prior means planning falls back to vx_max, which is the fail-safe."""
+    prior means the carrot rides map_node's fallback speed, which is the fail-safe."""
     out_path = os.path.join(map_path, 'path_speed.npy')
     if not force and not is_stale(map_path, 'path_speed.npy'):
         return 'path_speed.npy: already baked'

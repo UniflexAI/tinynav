@@ -7,7 +7,7 @@ import cv2
 import fufpy
 from tinynav.core.func import lru_cache_numpy
 
-@njit(cache=True)
+@njit(cache=True, nogil=True)
 def rotvec_to_matrix(rv):
     """Convert a rotation vector to a rotation matrix using Rodrigues' formula."""
     theta = np.linalg.norm(rv)
@@ -25,7 +25,7 @@ def rotvec_to_matrix(rv):
     ])
     return R
 
-@njit(cache=True)
+@njit(cache=True, nogil=True)
 def quat_to_matrix(q):
     """Convert a quaternion [x, y, z, w] to a rotation matrix."""
     x, y, z, w = q
@@ -50,7 +50,7 @@ def quat_to_matrix(q):
     R[2, 2] = 1 - 2 * (xx + yy)
     return R
 
-@njit(cache=True)
+@njit(cache=True, nogil=True)
 def matrix_to_quat(R):
     """Convert a rotation matrix to a quaternion [x, y, z, w]."""
     m00, m01, m02 = R[0, 0], R[0, 1], R[0, 2]
@@ -189,7 +189,7 @@ def pose_msg2np(msg: PoseStamped):
     T[:3, 3] = np.array([position.x, position.y, position.z]).ravel()
     return T
 
-@njit(cache=True)
+@njit(cache=True, nogil=True)
 def depth_to_cloud(depth, K, step=10, max_dist=1e9):
     h, w = depth.shape
 
@@ -212,7 +212,7 @@ def depth_to_cloud(depth, K, step=10, max_dist=1e9):
     # convert typed list → ndarray
     return np.array(pts)
 
-@njit(cache=True)
+@njit(cache=True, nogil=True)
 def process_keypoints(kpts_prev, kpts_curr, idx_valid, depth, K):
     points_3d = np.empty((len(kpts_prev), 3), dtype=np.float32)
     points_2d = np.empty((len(kpts_prev), 2), dtype=np.float32)

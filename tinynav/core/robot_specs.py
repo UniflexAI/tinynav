@@ -55,8 +55,7 @@ class RobotConfig:
     camera_fwd: float
     camera_left: float
     safety_radius: float = 0.1
-    # Bounds used to constrain trajectory-library velocity sampling and to clamp
-    # the final published cmd_vel. Placeholder values, same for every robot until
+    # Bounds used to clamp the final published cmd_vel. Placeholder values, same for every robot until
     # real per-platform min/max linear & angular speeds are measured.
     min_linear_vel: float = 0.1
     max_linear_vel: float = 1.0
@@ -70,6 +69,22 @@ class RobotConfig:
     #: second of travel toward whatever the planner stopped for. The default keeps that
     #: for a robot nobody has measured braking on.
     max_linear_decel: float = 0.6
+    #: The local trajectory's limits (SCAN's, and the controller tracking it):
+    #: its speed and acceleration (m/s, m/s^2), and the sideways speed (m/s) the controller
+    #: may command to hold it. Measured on no robot yet: the operator's call, 2026-11-11.
+    traj_max_vel: float = 0.6
+    traj_max_acc: float = 0.6
+    max_lateral_vel: float = 0.3
+    #: SCAN's clearance (m) at the body's sides off the obstacles as they are, in place of
+    #: the obstacle dilation and its margin; None plans on the dilated grid.
+    scan_side_clearance: float | None = None
+    #: planning_node's local_grid_m / local_grid_ahead_m defaults: the local grid's side
+    #: (m), and how far ahead of the camera along its heading its centre sits (m).
+    local_grid_m: float = 5.0
+    local_grid_ahead_m: float = 0.0
+    #: How many equal circles stand in for the footprint where a check is against
+    #: points rather than a grid (the movers' forecasts): more is a tighter cover.
+    body_circles: int = 2
     obstacle: ObstacleConfig = field(default_factory=ObstacleConfig)
 
     @property
@@ -80,6 +95,14 @@ class RobotConfig:
     def footprint_from_control(self):
         """Returns (front_len, rear_len, half_w) relative to control center."""
         return self.front_len, self.rear_len, self.half_width
+
+    def circles(self):
+        """(forward offsets (n,), radius) of body_circles equal circles along the long
+        axis whose union covers the footprint rectangle: each covers an equal length of
+        it, the radius reaching that slice's corners."""
+        n = self.body_circles
+        seg = (self.front_len + self.rear_len) / n
+        return -self.rear_len + seg * (np.arange(n) + 0.5), float(np.hypot(seg / 2.0, self.half_width))
 
     @property
     def arrival_radius(self):
@@ -153,6 +176,16 @@ B2_CONFIG = RobotConfig(
     # rather than as a side effect of a merge.
     # dilation_cells: obstacles grown by 0.15 m, the margin kept clear of the body.
     obstacle=ObstacleConfig(robot_z_bottom=-0.6, robot_z_top=0.6, dilation_cells=3),
+    # Two circles stand 0.13 m proud of the body's sides, wider than the 0.15 m the
+    # obstacles are grown by: passing someone in a corridor did not fit (ir-sim popup1m).
+    body_circles=4,
+    # 3.5 m ahead of the camera and 2.0 m behind: turning about, the 1.1 m body needs
+    # what is behind it on the grid, and 1.5 m behind was too little to start the turn.
+    local_grid_m=5.5,
+    local_grid_ahead_m=0.75,
+    # The operator's call, 2026-11-12. On the dilated grid SCAN needed a 0.93 m passage, and
+    # it stood and paced at a 0.63 m one on the rig; 0.08 m at the sides is 0.61 m.
+    scan_side_clearance=0.08,
 )
 
 B2W_CONFIG = replace(B2_CONFIG, name='b2w', obstacle=ObstacleConfig(dilation_cells=3))

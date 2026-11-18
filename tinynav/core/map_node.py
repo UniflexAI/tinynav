@@ -190,12 +190,9 @@ _ARRIVE_TICKS = int(os.environ.get('TINYNAV_ARRIVE_TICKS', '1'))
 # the speed actually driven: the capture-speed prior times the gain, which is what this
 # node publishes on /planning/speed_cap.
 _LOOKAHEAD_S = 5.0
-# No prior (off-path, or a map with no path_speed.npy): planning falls back to vx_max for
-# the speed, so the carrot falls back to the same number.
+# No prior (off-path, or a map with no path_speed.npy): the speed the carrot rides.
 _NO_CAP_SPEED_MPS = 0.6
-# Bounds on the resulting distance. These are planning's [vx_min, vx_hard_max] x
-# _LOOKAHEAD_S -- the span of speeds it can actually command -- expressed as metres so
-# this node needs none of planning's parameters to stay consistent with it.
+# Bounds on the resulting distance (m): 0.2 to 1.0 m/s x _LOOKAHEAD_S.
 _LOOKAHEAD_MIN_M = 1.0
 _LOOKAHEAD_MAX_M = 5.0
 # The stop pose: the near end of the stretch strict follow checks for an obstacle on the
@@ -213,10 +210,10 @@ _SPEED_GAIN_TTL_S = 3.0
 
 def _driven_speed(speed_cap_mps: float, gain: float) -> float:
     """The speed a lookahead rides. `speed_cap_mps` is the raw capture-speed prior:
-    +inf (or NaN) means off-path or no prior, the same sentinel planning treats as "no
-    data". `gain` is the one published on /planning/speed_cap with it: a horizon is a
-    TIME, so it has to ride the speed actually driven, not the raw prior. It is applied
-    on the prior branch only -- the no-prior fallback is planning's ungained vx_max."""
+    +inf (or NaN) means off-path or no prior. `gain` is the one published on
+    /planning/speed_cap with it: a horizon is a TIME, so it has to ride the speed actually
+    driven, not the raw prior. It is applied
+    on the prior branch only -- the no-prior fallback is not gained."""
     return speed_cap_mps * gain if np.isfinite(speed_cap_mps) else _NO_CAP_SPEED_MPS
 
 
@@ -287,7 +284,8 @@ class MapNode(Node):
         self.relocation_pub = self.create_publisher(Odometry, '/map/relocalization', 10)
         self.current_pose_in_map_pub = self.create_publisher(Odometry, "/mapping/current_pose_in_map", 10)
         # Capture-speed prior: the operator's local speed (path_speed.npy) at the
-        # robot's pose-in-map. planning_node caps peak forward speed by it.
+        # robot's pose-in-map, times the gain: what the carrot and the stop pose ride. The
+        # planner does not read it.
         self.speed_cap_pub = self.create_publisher(Float32, "/planning/speed_cap", 10)
         self._speed_gain = None
         self._speed_gain_ns = None
@@ -415,8 +413,8 @@ class MapNode(Node):
         """Load this map's capture-path priors — speed and climb. One method so a node
         that swaps maps at runtime refreshes both in one call.
 
-        Never raises: a bad or missing prior degrades to "no data" (planning falls back
-        to vx_max for speed, and to its strict span filter everywhere for climb), which
+        Never raises: a bad or missing prior degrades to "no data" (the carrot rides
+        _NO_CAP_SPEED_MPS, and planning keeps its strict span filter everywhere), which
         is the safe direction and must not stop nav."""
         speed_path = f"{tinynav_map_path}/path_speed.npy"
         try:
@@ -894,8 +892,7 @@ class MapNode(Node):
         pose_in_map = np.linalg.inv(self.T_from_map_to_odom) @ self.latest_odom_pose
         self.current_pose_in_map_pub.publish(np2msg(pose_in_map, self.get_clock().now().to_msg(), "world", "map"))
         # Capture speed (m/s) near the robot, times the gain; +inf when off-path/unknown
-        # (speed_cap's own "no cap" sentinel) -> planning's isfinite guard treats it as
-        # no data and falls back to vx_max, so it goes out ungained.
+        # (speed_cap's own "no cap" sentinel) -> no data, so it goes out ungained.
         cap = self.speed_index.speed_cap(pose_in_map[:3, 3]) if self.speed_index else float('inf')
         gain = self.speed_gain()
         self.speed_cap_pub.publish(Float32(data=float(cap * gain)))

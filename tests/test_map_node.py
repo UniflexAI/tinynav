@@ -70,7 +70,7 @@ def test_lookahead_rides_the_capture_speed():
     """
     from tinynav.core.map_node import lookahead_distance_m, _LOOKAHEAD_S
 
-    # Constant horizon across the speeds planning can command ([vx_min, vx_hard_max]).
+    # Constant horizon across the speeds the carrot rides (0.2 to 1.0 m/s).
     for cap in (0.2, 0.5, 0.6, 1.0):
         assert abs(lookahead_distance_m(cap, gain=1.0) / cap - _LOOKAHEAD_S) < 1e-6
 
@@ -82,7 +82,7 @@ def test_lookahead_rides_the_capture_speed():
     assert lookahead_distance_m(0.01, gain=1.0) == 1.0
 
     # Off-path / no path_speed.npy: +inf is speed_cap's "no data" sentinel, and the
-    # fallback matches planning's own (vx_max = 0.6).
+    # fallback is _NO_CAP_SPEED_MPS (0.6).
     assert abs(lookahead_distance_m(float("inf"), gain=1.0) - 3.0) < 1e-6
     assert abs(lookahead_distance_m(float("nan"), gain=1.0) - 3.0) < 1e-6
 
@@ -99,7 +99,7 @@ def test_lookahead_rides_the_gained_speed():
             horizon_s = lookahead_distance_m(cap, gain=gain) / driven
             assert abs(horizon_s - _LOOKAHEAD_S) < 1e-6, (cap, gain, horizon_s)
 
-    # The no-prior fallback is planning's vx_max, which the gain does not touch, so it
+    # The no-prior fallback is _NO_CAP_SPEED_MPS, which the gain does not touch, so it
     # must stay put as the gain moves.
     for gain in (1.0, 1.5, 3.0):
         assert abs(lookahead_distance_m(float("inf"), gain=gain)
