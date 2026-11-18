@@ -19,3 +19,12 @@ target_link_libraries(tinynav_cpp_bind PRIVATE ceres Eigen3::Eigen)
 target_compile_features(tinynav_cpp_bind PRIVATE cxx_std_17)
 
 install(TARGETS tinynav_cpp_bind DESTINATION .)
+
+# SCAN-Planner's B-spline local trajectory: Eigen only.
+pybind11_add_module(tinynav_scan_bind scan_planner.cpp)
+target_include_directories(tinynav_scan_bind PRIVATE ${EIGEN3_INCLUDE_DIR})
+target_link_libraries(tinynav_scan_bind PRIVATE Eigen3::Eigen)
+target_compile_features(tinynav_scan_bind PRIVATE cxx_std_17)
+target_compile_options(tinynav_scan_bind PRIVATE -O3)
+
+install(TARGETS tinynav_scan_bind DESTINATION .)
