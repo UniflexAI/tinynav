@@ -26,6 +26,9 @@ YAW_BIAS_PATH = '/tinynav/tinynav_db/calib/yaw_bias.json'
 SCAN_KP_YAW = 1.5
 SCAN_HEADING_THRESHOLD = 0.8
 SCAN_MAX_VYAW = 1.0
+#: How fast (rad/s^2) the SCAN controller's turn may spin up, a reversal counted from zero;
+#: easing off is not limited, so it never turns past the heading it converges on.
+SCAN_SPIN_ACC = 2.0
 #: The VIO is judged against the chassis's leg odometry (/unitree/odometry) over this window
 #: (s): what each says the body turned and moved. Walking and turning on a B2 the two agree
 #: to 6.9 deg and about 0.2 m at most, the VIO's own jumps aside (5 bags, 2026-11-19).
@@ -409,6 +412,23 @@ class CmdVelControlNode(Node):
         cmd.linear.x = cmd.linear.y = 0.0
         return cmd
 
+    def _gentle(self, cmd, dt):
+        """The SCAN controller's `cmd`, as the chassis gets it: the turn spins up at
+        SCAN_SPIN_ACC (a reversal from zero) and eases off at once; the faster it turns the
+        less it steps sideways, not at all at scan_max_vyaw; forward and sideways speed
+        change at max_linear_acc speeding up and max_linear_decel slowing down. From
+        `prev_cmd`, what was sent last."""
+        prev, out = self.prev_cmd, Twist()
+        w, pw = cmd.angular.z, prev.angular.z
+        spun = abs(pw) if w * pw > 0.0 else 0.0
+        out.angular.z = float(np.sign(w) * min(abs(w), spun + SCAN_SPIN_ACC * dt))
+        side = max(0.0, 1.0 - abs(out.angular.z) / self.scan_max_vyaw)
+        for axis, v in (('x', cmd.linear.x), ('y', cmd.linear.y * side)):
+            p = getattr(prev.linear, axis)
+            rate = self.max_linear_decel if abs(v) < abs(p) or v * p < 0.0 else self.max_linear_acc
+            setattr(out.linear, axis, float(p + np.clip(v - p, -rate * dt, rate * dt)))
+        return out
+
     def cmd_timer_callback(self):
         now = time.monotonic()
         dt = max(1e-3, now - self.last_cmd_pub_time)
@@ -425,7 +445,7 @@ class CmdVelControlNode(Node):
             return
 
         if not self._vio_trusted(now):
-            out = self._dead_reckon(now, dt)
+            out = self._gentle(self._dead_reckon(now, dt), dt)
             self.cmd_pub.publish(out)
             self.prev_cmd = out
             return
@@ -435,7 +455,7 @@ class CmdVelControlNode(Node):
         stale_slow_s = max(self.path_stale_slow_s, self.path_period_ema * self.path_stale_slow_factor)
         stale_stop_s = self._stale_stop_s()
         if self.dense is not None and now - self.dense[2] < stale_stop_s and self.pose is not None:
-            out = self._track_dense(dt)
+            out = self._gentle(self._track_dense(dt), dt)
             self.cmd_pub.publish(out)
             self.prev_cmd = out
             return

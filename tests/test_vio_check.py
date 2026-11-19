@@ -1,5 +1,6 @@
 """cmd_vel_control's VioCheck: the VIO's motion against the leg odometry's, and the
-controller driving on the legs while the two disagree.
+controller driving on the legs while the two disagree; and `_gentle`, what the chassis gets
+of the SCAN controller's command.
 
 Needs rclpy, so this runs in the device container.
 """
@@ -14,8 +15,8 @@ from geometry_msgs.msg import Twist
 
 from tests import test_scan
 
-from tinynav.platforms.cmd_vel_control import (CmdVelControlNode, DEAD_RECKON_MOVE_S, VioCheck,
-                                               VIO_RECOVER_S, VIO_WINDOW_S)
+from tinynav.platforms.cmd_vel_control import (CmdVelControlNode, DEAD_RECKON_MOVE_S, SCAN_SPIN_ACC,
+                                               VioCheck, VIO_RECOVER_S, VIO_WINDOW_S)
 
 
 def _feed(check, t0, t1, vio, leg, vio_hz=20.0, leg_hz=50.0):
@@ -127,6 +128,7 @@ class DrivesOnTheLegsTest(unittest.TestCase):
         self.c.frozen_pub.publish = lambda m: None
         self.sent: list[Twist] = []
         self.c.cmd_pub.publish = self.sent.append
+        self.c._gentle = lambda cmd, dt: cmd          # the controller's own command (GentleTest)
         self.c._nav_active = True
         self.c._paused = False
         test_scan.TrackTest._robot(self, 0.0, 0.0, 0.0)
@@ -191,6 +193,76 @@ class DrivesOnTheLegsTest(unittest.TestCase):
         self._jump()
         cmd = self._tick()
         self.assertEqual((cmd.linear.x, cmd.linear.y, cmd.angular.z), (0.0, 0.0, 0.0))
+
+
+def _twist(vx=0.0, vy=0.0, w=0.0):
+    t = Twist()
+    t.linear.x, t.linear.y, t.angular.z = float(vx), float(vy), float(w)
+    return t
+
+
+class GentleTest(unittest.TestCase):
+    """`_gentle` from what was sent last (`prev_cmd`), one 1/12 s tick."""
+
+    DT = 1.0 / 12.0
+
+    @classmethod
+    def setUpClass(cls):
+        rclpy.init()
+
+    @classmethod
+    def tearDownClass(cls):
+        rclpy.shutdown()
+
+    def setUp(self):
+        self.c = CmdVelControlNode()
+
+    def tearDown(self):
+        self.c.destroy_node()
+
+    def _from(self, prev, cmd):
+        self.c.prev_cmd = prev
+        return self.c._gentle(cmd, self.DT)
+
+    def test_a_turn_spins_up(self):
+        self.assertAlmostEqual(self._from(_twist(), _twist(w=-1.0)).angular.z, -SCAN_SPIN_ACC * self.DT)
+
+    def test_a_turn_eases_off_at_once(self):
+        self.assertAlmostEqual(self._from(_twist(w=1.0), _twist(w=0.2)).angular.z, 0.2)
+
+    def test_a_reversal_starts_from_zero(self):
+        self.assertAlmostEqual(self._from(_twist(w=1.0), _twist(w=-1.0)).angular.z, -SCAN_SPIN_ACC * self.DT)
+
+    def test_turning_flat_out_it_does_not_step_sideways(self):
+        self.assertEqual(self._from(_twist(w=1.0), _twist(vy=0.3, w=1.0)).linear.y, 0.0)
+
+    def test_turning_half_as_fast_it_steps_half_as_far_sideways(self):
+        out = self._from(_twist(vy=0.15, w=0.5), _twist(vy=0.3, w=0.5))
+        self.assertAlmostEqual(out.linear.y, 0.15)
+
+    def test_speed_builds_at_max_linear_acc(self):
+        out = self._from(_twist(), _twist(vx=0.6, vy=-0.3))
+        self.assertAlmostEqual(out.linear.x, self.c.max_linear_acc * self.DT)
+        self.assertAlmostEqual(out.linear.y, -self.c.max_linear_acc * self.DT)
+
+    def test_it_slows_at_max_linear_decel(self):
+        out = self._from(_twist(vx=0.6), _twist())
+        self.assertAlmostEqual(out.linear.x, 0.6 - self.c.max_linear_decel * self.DT)
+
+    def test_the_timer_sends_it(self):
+        sent = []
+        self.c.cmd_pub.publish = sent.append
+        self.c.frozen_pub.publish = lambda m: None
+        self.c._nav_active, self.c._paused = True, False
+        test_scan.TrackTest._robot(self, 0.0, 0.0, 0.0)
+        test_scan.TrackTest._dense(self, [[0.0, 0.03 * k] for k in range(31)], [np.pi / 2] * 31)
+        self.c.last_cmd_pub_time = time.monotonic() - self.DT
+        self.c.cmd_timer_callback()
+        self.assertAlmostEqual(sent[-1].angular.z, SCAN_SPIN_ACC * self.DT, delta=0.01)
+
+    def test_held_steady_it_is_what_was_asked(self):
+        out = self._from(_twist(vx=0.4, w=0.3), _twist(vx=0.4, w=0.3))
+        self.assertEqual((out.linear.x, out.angular.z), (0.4, 0.3))
 
 
 if __name__ == '__main__':
