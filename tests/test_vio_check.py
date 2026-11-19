@@ -12,6 +12,7 @@ import unittest
 import numpy as np
 import rclpy
 from geometry_msgs.msg import Twist
+from std_msgs.msg import Bool
 
 from tests import test_scan
 
@@ -43,6 +44,15 @@ class VioCheckTest(unittest.TestCase):
         _feed(c, 0.0, 2.0, lambda t: (5.0 - 0.5 * t, 1.0, np.pi), lambda t: (0.5 * t, 0.0, 0.0))
         self.assertTrue(c.judge(2.0))
 
+    def test_legs_lagging_the_vio_are_measured_over_the_same_span(self):
+        # 0.22 s behind at 1.2 rad/s: 15 deg of turn the VIO has seen and the legs not yet.
+        c = VioCheck()
+        for t in np.arange(0.0, 2.0, 0.05):
+            c.vio(t, 0.0, 0.0, 1.2 * t)
+        for t in np.arange(0.0, 1.75, 0.02):
+            c.leg(t, 0.0, 0.0, 1.2 * t)
+        self.assertTrue(c.judge(2.0))
+
     def test_a_vio_spinning_faster_than_the_body_is_not(self):
         # The fall of 2026-11-19: the VIO said 140 deg/s while the body was told 57.
         c = VioCheck()
@@ -70,13 +80,14 @@ class VioCheckTest(unittest.TestCase):
             c.vio(t, 0.0, 0.0, 3.0 * t)
         self.assertTrue(c.judge(2.0))
 
-    def test_stale_leg_odometry_is_no_reference(self):
+    def test_stale_leg_odometry_keeps_the_verdict(self):
         c = VioCheck()
         _feed(c, 0.0, 1.0, _spin(np.radians(140)), _spin(1.0))
         self.assertFalse(c.judge(1.0))
         for t in np.arange(1.0, 2.0, 0.05):
             c.vio(t, 0.0, 0.0, 3.0 * t)
-        self.assertTrue(c.judge(2.0))
+        self.assertFalse(c.judge(2.0))
+        self.assertIsNone(c.dead_reckoned(2.0))
 
 
 class DeadReckonTest(unittest.TestCase):
@@ -85,7 +96,7 @@ class DeadReckonTest(unittest.TestCase):
         c = VioCheck()
         _feed(c, 0.0, 2.0, _spin(1.0), _spin(1.0))
         c.judge(2.0)
-        self.assertIsNone(c.dead_reckoned())
+        self.assertIsNone(c.dead_reckoned(2.0))
 
     def test_past_a_jump_it_is_where_the_vio_would_have_been(self):
         # The VIO's frame faces +y where the legs' faces +x: walking 0.5 m/s, the VIO jumps
@@ -97,7 +108,7 @@ class DeadReckonTest(unittest.TestCase):
         self.assertFalse(c.judge(1.1))
         _feed(c, 1.1, 1.6, vio, leg)
         c.judge(1.6)
-        x, y, yaw = c.dead_reckoned()
+        x, y, yaw = c.dead_reckoned(1.6)
         t = c._leg[-1][0]
         np.testing.assert_allclose([x, y, yaw], [2.0, 1.0 + 0.5 * t, np.pi / 2], atol=1e-6)
 
@@ -105,10 +116,9 @@ class DeadReckonTest(unittest.TestCase):
         c = VioCheck()
         _feed(c, 0.0, 1.0, _spin(np.radians(140)), _spin(1.0, yaw0=0.5))
         self.assertFalse(c.judge(1.0))
-        anchor_vio_yaw = c._anchor[0][2]
-        _, _, yaw = c.dead_reckoned()
-        legs_turned = c._leg[-1][3] - c._anchor[1][2]
-        self.assertAlmostEqual(yaw, anchor_vio_yaw + legs_turned, places=6)
+        _, (_, _, anchor_vio_yaw), (_, _, anchor_leg_yaw) = c._anchor
+        _, _, yaw = c.dead_reckoned(1.0)
+        self.assertAlmostEqual(yaw, anchor_vio_yaw + c._leg[-1][3] - anchor_leg_yaw, places=6)
 
 
 class DrivesOnTheLegsTest(unittest.TestCase):
@@ -132,10 +142,19 @@ class DrivesOnTheLegsTest(unittest.TestCase):
         self.c._nav_active = True
         self.c._paused = False
         test_scan.TrackTest._robot(self, 0.0, 0.0, 0.0)
-        test_scan.TrackTest._dense(self, [[0.0, 0.03 * k] for k in range(31)], [np.pi / 2] * 31)
+        self._plan([[0.0, 0.03 * k] for k in range(31)], [np.pi / 2] * 31)       # turn in place
 
     def tearDown(self):
         self.c.destroy_node()
+
+    def _plan(self, xy, heads, ago=0.5):
+        """A dense trajectory, received `ago` s back: before the VIO's last right moment."""
+        test_scan.TrackTest._dense(self, xy, heads)
+        d = self.c.dense[:2] + (time.monotonic() - ago,)
+        self.c.dense, self.c._denses = d, self.c._denses[:-1] + [d]
+
+    def _along_x(self, y=0.0, ago=0.5):
+        self._plan([[0.03 * k, y] for k in range(31)], [0.0] * 31, ago)       # 0.3 m/s
 
     def _tick(self):
         self.c.last_cmd_pub_time = time.monotonic() - 1.0 / 12.0
@@ -148,9 +167,6 @@ class DrivesOnTheLegsTest(unittest.TestCase):
         now = time.monotonic()
         _feed(self.c.vio_check, now - 1.0, now,
               lambda t: (0.0, dy if t > now - 0.15 else 0.0, 0.0), _spin(0.0))
-
-    def _along_x(self):
-        test_scan.TrackTest._dense(self, [[0.03 * k, 0.0] for k in range(31)], [0.0] * 31)   # 0.3 m/s
 
     def test_it_turns_while_they_agree(self):
         now = time.monotonic()
@@ -171,6 +187,15 @@ class DrivesOnTheLegsTest(unittest.TestCase):
         self.assertGreater(cmd.linear.x, 0.25)
         self.assertAlmostEqual(cmd.linear.y, 0.0, delta=0.02)    # the VIO's 0.6 m is not chased
 
+    def test_it_holds_the_trajectory_planned_before_the_vio_went_wrong(self):
+        self._along_x()
+        held = self.c.dense
+        self._jump()
+        self._along_x(y=0.6, ago=0.05)                            # planned from the jumped pose
+        cmd = self._tick()
+        self.assertIs(self.c.dense, held)
+        self.assertAlmostEqual(cmd.linear.y, 0.0, delta=0.02)
+
     def test_past_its_budget_it_moves_no_further(self):
         self._along_x()
         self._jump()
@@ -188,11 +213,36 @@ class DrivesOnTheLegsTest(unittest.TestCase):
         self.assertIs(self.c.dense, held)
 
     def test_with_no_fresh_trajectory_it_stops(self):
-        xy, heads, _ = self.c.dense
-        self.c.dense = (xy, heads, time.monotonic() - 10.0)
+        self._along_x(ago=10.0)
         self._jump()
         cmd = self._tick()
         self.assertEqual((cmd.linear.x, cmd.linear.y, cmd.angular.z), (0.0, 0.0, 0.0))
+
+    def test_nav_stopping_drops_what_it_held(self):
+        self._along_x()
+        self._jump()
+        self._tick()
+        self.c._on_nav_active(Bool(data=False))
+        self.c._on_nav_active(Bool(data=True))
+        cmd = self._tick()
+        self.assertFalse(self.c.vio_check.trusted)
+        self.assertEqual((cmd.linear.x, cmd.linear.y, cmd.angular.z), (0.0, 0.0, 0.0))
+
+    def test_legs_going_stale_stop_it(self):
+        self._along_x()
+        self._jump()
+        self._tick()
+        self.c.vio_check._leg = [(s[0] - 1.0,) + s[1:] for s in self.c.vio_check._leg]
+        cmd = self._tick()
+        self.assertEqual((cmd.linear.x, cmd.linear.y, cmd.angular.z), (0.0, 0.0, 0.0))
+
+    def test_it_judges_and_trims_while_nav_is_off(self):
+        self.c._nav_active = False
+        now = time.monotonic()
+        _feed(self.c.vio_check, now - 5.0, now, _spin(0.0), _spin(0.0))
+        self.c.cmd_timer_callback()
+        self.assertEqual(self.sent, [])
+        self.assertLess(len(self.c.vio_check._vio), 3 * VIO_WINDOW_S * 20 + 2)
 
 
 def _twist(vx=0.0, vy=0.0, w=0.0):
@@ -216,6 +266,7 @@ class GentleTest(unittest.TestCase):
 
     def setUp(self):
         self.c = CmdVelControlNode()
+        self.spin_floor = max(self.c.min_effective_spin_speed, SCAN_SPIN_ACC * self.DT)
 
     def tearDown(self):
         self.c.destroy_node()
@@ -224,14 +275,21 @@ class GentleTest(unittest.TestCase):
         self.c.prev_cmd = prev
         return self.c._gentle(cmd, self.DT)
 
+    def test_a_turn_starts_at_the_chassis_floor(self):
+        self.assertAlmostEqual(self._from(_twist(), _twist(w=-1.0)).angular.z, -self.spin_floor)
+
     def test_a_turn_spins_up(self):
-        self.assertAlmostEqual(self._from(_twist(), _twist(w=-1.0)).angular.z, -SCAN_SPIN_ACC * self.DT)
+        self.assertAlmostEqual(self._from(_twist(w=0.5), _twist(w=1.0)).angular.z,
+                               0.5 + SCAN_SPIN_ACC * self.DT)
 
     def test_a_turn_eases_off_at_once(self):
         self.assertAlmostEqual(self._from(_twist(w=1.0), _twist(w=0.2)).angular.z, 0.2)
 
     def test_a_reversal_starts_from_zero(self):
-        self.assertAlmostEqual(self._from(_twist(w=1.0), _twist(w=-1.0)).angular.z, -SCAN_SPIN_ACC * self.DT)
+        self.assertAlmostEqual(self._from(_twist(w=1.0), _twist(w=-1.0)).angular.z, -self.spin_floor)
+
+    def test_a_request_under_the_floor_is_sent_as_asked(self):
+        self.assertAlmostEqual(self._from(_twist(), _twist(w=0.05)).angular.z, 0.05)
 
     def test_turning_flat_out_it_does_not_step_sideways(self):
         self.assertEqual(self._from(_twist(w=1.0), _twist(vy=0.3, w=1.0)).linear.y, 0.0)
@@ -241,13 +299,23 @@ class GentleTest(unittest.TestCase):
         self.assertAlmostEqual(out.linear.y, 0.15)
 
     def test_speed_builds_at_max_linear_acc(self):
-        out = self._from(_twist(), _twist(vx=0.6, vy=-0.3))
-        self.assertAlmostEqual(out.linear.x, self.c.max_linear_acc * self.DT)
-        self.assertAlmostEqual(out.linear.y, -self.c.max_linear_acc * self.DT)
+        out = self._from(_twist(vx=0.3, vy=-0.1), _twist(vx=0.6, vy=-0.3))
+        self.assertAlmostEqual(out.linear.x, 0.3 + self.c.max_linear_acc * self.DT)
+        self.assertAlmostEqual(out.linear.y, -0.1 - self.c.max_linear_acc * self.DT)
 
-    def test_it_slows_at_max_linear_decel(self):
-        out = self._from(_twist(vx=0.6), _twist())
-        self.assertAlmostEqual(out.linear.x, 0.6 - self.c.max_linear_decel * self.DT)
+    def test_from_rest_forward_starts_at_the_chassis_floor(self):
+        out = self._from(_twist(), _twist(vx=0.6, vy=0.3))
+        self.assertAlmostEqual(out.linear.x, max(self.c.min_effective_linear_speed,
+                                                 self.c.max_linear_acc * self.DT))
+        self.assertAlmostEqual(out.linear.y, self.c.max_linear_acc * self.DT)
+
+    def test_it_slows_at_once(self):
+        self.assertEqual(self._from(_twist(vx=0.6), _twist(vx=0.2)).linear.x, 0.2)
+        self.assertEqual(self._from(_twist(vx=0.6, vy=0.2), _twist()).linear.y, 0.0)
+
+    def test_a_sideways_reversal_builds_from_zero(self):
+        out = self._from(_twist(vy=0.1), _twist(vy=-0.3))
+        self.assertAlmostEqual(out.linear.y, -self.c.max_linear_acc * self.DT)
 
     def test_the_timer_sends_it(self):
         sent = []
@@ -258,7 +326,7 @@ class GentleTest(unittest.TestCase):
         test_scan.TrackTest._dense(self, [[0.0, 0.03 * k] for k in range(31)], [np.pi / 2] * 31)
         self.c.last_cmd_pub_time = time.monotonic() - self.DT
         self.c.cmd_timer_callback()
-        self.assertAlmostEqual(sent[-1].angular.z, SCAN_SPIN_ACC * self.DT, delta=0.01)
+        self.assertAlmostEqual(sent[-1].angular.z, self.spin_floor, delta=0.01)
 
     def test_held_steady_it_is_what_was_asked(self):
         out = self._from(_twist(vx=0.4, w=0.3), _twist(vx=0.4, w=0.3))
