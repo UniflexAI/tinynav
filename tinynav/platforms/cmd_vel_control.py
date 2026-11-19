@@ -26,6 +26,74 @@ YAW_BIAS_PATH = '/tinynav/tinynav_db/calib/yaw_bias.json'
 SCAN_KP_YAW = 1.5
 SCAN_HEADING_THRESHOLD = 0.8
 SCAN_MAX_VYAW = 1.0
+#: The VIO is judged against the chassis's leg odometry (/unitree/odometry) over this window
+#: (s): what each says the body turned and moved. Walking and turning on a B2 the two agree
+#: to 6.9 deg and about 0.2 m at most, the VIO's own jumps aside (5 bags, 2026-11-19).
+VIO_WINDOW_S = 0.3
+VIO_YAW_TOL = np.deg2rad(12.0)
+VIO_STEP_TOL = 0.25
+#: How long (s) the two must agree again before the VIO is driven on.
+VIO_RECOVER_S = 1.0
+#: Leg odometry older than this (s) is no reference: the check stands aside.
+LEG_STALE_S = 0.3
+
+
+class VioCheck:
+    """Whether the VIO can be driven on: its motion over VIO_WINDOW_S against the leg
+    odometry's. The VIO can diverge while still saying it tracks; the legs and the
+    chassis IMU do not see what the camera sees, so over a fraction of a second they are
+    the reference. Without leg odometry (a chassis that has none, a driver down) it says
+    nothing and the VIO is trusted, as with no check at all.
+
+    Poses are the control centre in each source's own frame, (x, y, yaw) in m and rad,
+    stamped with one clock (the receiving node's monotonic one)."""
+
+    def __init__(self):
+        self._vio, self._leg = [], []
+        self.trusted = True
+        self._agree_since = None
+        #: (yaw rad, step m) by which the last judged window disagreed, or None.
+        self.disagreement = None
+
+    def vio(self, t, x, y, yaw):
+        self._vio.append((t, x, y, yaw))
+
+    def leg(self, t, x, y, yaw):
+        self._leg.append((t, x, y, yaw))
+
+    def judge(self, now):
+        """`trusted` after the window ending `now` is judged."""
+        keep = now - 3 * VIO_WINDOW_S
+        self._vio = [s for s in self._vio if s[0] >= keep]
+        self._leg = [s for s in self._leg if s[0] >= keep]
+        if not self._leg or now - self._leg[-1][0] > LEG_STALE_S:
+            self.trusted, self._agree_since = True, None
+            return True
+        before = [s for s in self._vio if s[0] <= now - VIO_WINDOW_S]
+        leg = np.array(self._leg)
+        if not before or before[-1][0] < leg[0, 0]:
+            return self.trusted
+        a, b = np.array(before[-1]), np.array(self._vio[-1])
+        ts = [a[0], min(b[0], leg[-1, 0])]
+        if ts[1] - ts[0] < 0.5 * VIO_WINDOW_S:
+            return self.trusted
+        lyaw = np.interp(ts, leg[:, 0], np.unwrap(leg[:, 3]))
+        lx, ly = np.interp(ts, leg[:, 0], leg[:, 1]), np.interp(ts, leg[:, 0], leg[:, 2])
+        vio_turn = float(np.arctan2(np.sin(b[3] - a[3]), np.cos(b[3] - a[3])))
+        yaw_diff = abs(vio_turn - float(lyaw[1] - lyaw[0]))
+
+        def body(dx, dy, yaw):
+            return np.array([np.cos(yaw) * dx + np.sin(yaw) * dy, -np.sin(yaw) * dx + np.cos(yaw) * dy])
+        step_diff = float(np.linalg.norm(body(b[1] - a[1], b[2] - a[2], a[3])
+                                         - body(lx[1] - lx[0], ly[1] - ly[0], lyaw[0])))
+        if yaw_diff > VIO_YAW_TOL or step_diff > VIO_STEP_TOL:
+            self.disagreement = (yaw_diff, step_diff)
+            self.trusted, self._agree_since = False, None
+        elif not self.trusted:
+            self._agree_since = now if self._agree_since is None else self._agree_since
+            if now - self._agree_since >= VIO_RECOVER_S:
+                self.trusted, self._agree_since = True, None
+        return self.trusted
 
 
 def read_yaw_bias(path):
@@ -58,7 +126,9 @@ class CmdVelControlNode(Node):
         # closed-loop controller does (_track_dense) while it is fresh; the 1 s path otherwise.
         self.create_subscription(Path, '/planning/trajectory_dense', self._on_dense, 10)
         self.frozen_pub = self.create_publisher(Bool, '/planning/execution_frozen', 10)
-        self.dense = None            # (positions (S, 2), headings (S,), monotonic s received)
+        self.vio_check = VioCheck()
+        self.create_subscription(Odometry, '/unitree/odometry', self._on_leg_odom, 10)
+        self.dense = None           # (positions (S, 2), headings (S,), monotonic s received)
         self.exec_time = 0.0         # s along it
         #: closed_loop_controller's gains and limits (SCAN advanced_param.xml): the position gain,
         #: the yaw ones above, the forward and lateral speed limits (m/s; the robot's), and how
@@ -161,6 +231,19 @@ class CmdVelControlNode(Node):
 
     def pose_callback(self, msg):
         self.pose = msg
+        self.vio_check.vio(time.monotonic(), *self._centre(), self._heading())
+
+    def _on_leg_odom(self, msg):
+        """The chassis's leg odometry: base frame x forward, at the control centre."""
+        p, q = msg.pose.pose.position, msg.pose.pose.orientation
+        fwd = R.from_quat([q.x, q.y, q.z, q.w]).as_matrix()[:, 0]
+        self.vio_check.leg(time.monotonic(), p.x, p.y, float(np.arctan2(fwd[1], fwd[0])))
+
+    def _centre(self):
+        """The control centre in odom (x, y): the camera's pose less its offset."""
+        q, t = self.pose.pose.pose.orientation, self.pose.pose.pose.position
+        return (np.array([t.x, t.y, t.z])
+                - R.from_quat([q.x, q.y, q.z, q.w]).as_matrix() @ self.robot.cam_offset_3d)[:2]
 
     def _on_dense(self, msg):
         if not msg.poses:
@@ -181,9 +264,7 @@ class CmdVelControlNode(Node):
         trajectory's velocity plus scan_kp_pos times the position error, in the body frame as
         forward and lateral speed, with the yaw command."""
         xy, heads, _ = self.dense
-        q, t = self.pose.pose.pose.orientation, self.pose.pose.pose.position
-        centre = (np.array([t.x, t.y, t.z])
-                  - R.from_quat([q.x, q.y, q.z, q.w]).as_matrix() @ self.robot.cam_offset_3d)[:2]
+        centre = self._centre()
         yaw = self._heading()
         span = (len(xy) - 1) * self.planner_dt
 
@@ -262,6 +343,18 @@ class CmdVelControlNode(Node):
                 self.logger.info(f'yaw bias {np.degrees(self._yaw_bias):+.2f} deg/m')
                 write_yaw_bias(YAW_BIAS_PATH, self._yaw_bias)
 
+    def _vio_trusted(self, now):
+        """VioCheck's verdict for this tick, logged where it changes."""
+        was = self.vio_check.trusted
+        trusted = self.vio_check.judge(now)
+        if was and not trusted:
+            yaw, step = self.vio_check.disagreement
+            self.logger.warning(f'[vio] off the leg odometry by {np.degrees(yaw):.1f} deg / {step:.2f} m '
+                                f'over {VIO_WINDOW_S}s: not driving on it')
+        elif trusted and not was:
+            self.logger.info('[vio] driving on it again')
+        return trusted
+
     def cmd_timer_callback(self):
         now = time.monotonic()
         dt = max(1e-3, now - self.last_cmd_pub_time)
@@ -273,6 +366,11 @@ class CmdVelControlNode(Node):
             return
 
         if self._paused:
+            self.cmd_pub.publish(Twist())
+            self.prev_cmd = Twist()
+            return
+
+        if not self._vio_trusted(now):
             self.cmd_pub.publish(Twist())
             self.prev_cmd = Twist()
             return
