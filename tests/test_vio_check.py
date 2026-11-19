@@ -1,5 +1,5 @@
 """cmd_vel_control's VioCheck: the VIO's motion against the leg odometry's, and the
-controller standing still while the two disagree.
+controller driving on the legs while the two disagree.
 
 Needs rclpy, so this runs in the device container.
 """
@@ -12,8 +12,10 @@ import numpy as np
 import rclpy
 from geometry_msgs.msg import Twist
 
-from tinynav.platforms.cmd_vel_control import (CmdVelControlNode, VioCheck, VIO_RECOVER_S,
-                                               VIO_WINDOW_S)
+from tests import test_scan
+
+from tinynav.platforms.cmd_vel_control import (CmdVelControlNode, DEAD_RECKON_MOVE_S, VioCheck,
+                                               VIO_RECOVER_S, VIO_WINDOW_S)
 
 
 def _feed(check, t0, t1, vio, leg, vio_hz=20.0, leg_hz=50.0):
@@ -76,9 +78,41 @@ class VioCheckTest(unittest.TestCase):
         self.assertTrue(c.judge(2.0))
 
 
-class StandsStillTest(unittest.TestCase):
-    """The node: told to turn in place on a dense trajectory, it sends a stop instead
-    while the VIO is off the leg odometry."""
+class DeadReckonTest(unittest.TestCase):
+
+    def test_trusted_there_is_none(self):
+        c = VioCheck()
+        _feed(c, 0.0, 2.0, _spin(1.0), _spin(1.0))
+        c.judge(2.0)
+        self.assertIsNone(c.dead_reckoned())
+
+    def test_past_a_jump_it_is_where_the_vio_would_have_been(self):
+        # The VIO's frame faces +y where the legs' faces +x: walking 0.5 m/s, the VIO jumps
+        # 0.6 m sideways at 1 s. Dead reckoned, the robot is on the VIO's path without it.
+        c = VioCheck()
+        vio = lambda t: (2.0, 1.0 + 0.5 * t, np.pi / 2) if t < 1.0 else (2.6, 1.0 + 0.5 * t, np.pi / 2)
+        leg = lambda t: (0.5 * t, 0.0, 0.0)
+        _feed(c, 0.0, 1.1, vio, leg)
+        self.assertFalse(c.judge(1.1))
+        _feed(c, 1.1, 1.6, vio, leg)
+        c.judge(1.6)
+        x, y, yaw = c.dead_reckoned()
+        t = c._leg[-1][0]
+        np.testing.assert_allclose([x, y, yaw], [2.0, 1.0 + 0.5 * t, np.pi / 2], atol=1e-6)
+
+    def test_turning_it_turns_as_the_legs_do(self):
+        c = VioCheck()
+        _feed(c, 0.0, 1.0, _spin(np.radians(140)), _spin(1.0, yaw0=0.5))
+        self.assertFalse(c.judge(1.0))
+        anchor_vio_yaw = c._anchor[0][2]
+        _, _, yaw = c.dead_reckoned()
+        legs_turned = c._leg[-1][3] - c._anchor[1][2]
+        self.assertAlmostEqual(yaw, anchor_vio_yaw + legs_turned, places=6)
+
+
+class DrivesOnTheLegsTest(unittest.TestCase):
+    """The node, while the VIO is off the leg odometry: the dense trajectory it had, tracked
+    on the legs for DEAD_RECKON_MOVE_S and then turned to only; a stop when it had none."""
 
     @classmethod
     def setUpClass(cls):
@@ -89,15 +123,14 @@ class StandsStillTest(unittest.TestCase):
         rclpy.shutdown()
 
     def setUp(self):
-        from tests.test_scan import TrackTest
         self.c = CmdVelControlNode()
         self.c.frozen_pub.publish = lambda m: None
         self.sent: list[Twist] = []
         self.c.cmd_pub.publish = self.sent.append
         self.c._nav_active = True
         self.c._paused = False
-        TrackTest._robot(self, 0.0, 0.0, 0.0)
-        TrackTest._dense(self, [[0.0, 0.03 * k] for k in range(31)], [np.pi / 2] * 31)
+        test_scan.TrackTest._robot(self, 0.0, 0.0, 0.0)
+        test_scan.TrackTest._dense(self, [[0.0, 0.03 * k] for k in range(31)], [np.pi / 2] * 31)
 
     def tearDown(self):
         self.c.destroy_node()
@@ -107,14 +140,55 @@ class StandsStillTest(unittest.TestCase):
         self.c.cmd_timer_callback()
         return self.sent[-1]
 
+    def _jump(self, dy=0.6):
+        """The VIO jumps `dy` sideways 0.15 s ago; the legs stand at the origin."""
+        test_scan.TrackTest._robot(self, 0.0, dy, 0.0)
+        now = time.monotonic()
+        _feed(self.c.vio_check, now - 1.0, now,
+              lambda t: (0.0, dy if t > now - 0.15 else 0.0, 0.0), _spin(0.0))
+
+    def _along_x(self):
+        test_scan.TrackTest._dense(self, [[0.03 * k, 0.0] for k in range(31)], [0.0] * 31)   # 0.3 m/s
+
     def test_it_turns_while_they_agree(self):
         now = time.monotonic()
         _feed(self.c.vio_check, now - 1.0, now, _spin(0.0), _spin(0.0))
         self.assertGreater(self._tick().angular.z, 0.5)
 
-    def test_it_stops_while_they_do_not(self):
-        now = time.monotonic()
-        _feed(self.c.vio_check, now - 1.0, now, _spin(2.4), _spin(1.0))
+    def test_it_finishes_the_turn_in_place_on_the_legs(self):
+        self._jump()
+        cmd = self._tick()
+        self.assertFalse(self.c.vio_check.trusted)
+        self.assertEqual((cmd.linear.x, cmd.linear.y), (0.0, 0.0))
+        self.assertGreater(cmd.angular.z, 0.5)
+
+    def test_it_drives_on_where_the_legs_say_not_the_vio(self):
+        self._along_x()
+        self._jump()
+        cmd = self._tick()
+        self.assertGreater(cmd.linear.x, 0.25)
+        self.assertAlmostEqual(cmd.linear.y, 0.0, delta=0.02)    # the VIO's 0.6 m is not chased
+
+    def test_past_its_budget_it_moves_no_further(self):
+        self._along_x()
+        self._jump()
+        self._tick()
+        self.c.vio_check.untrusted_since -= DEAD_RECKON_MOVE_S
+        cmd = self._tick()
+        self.assertEqual((cmd.linear.x, cmd.linear.y), (0.0, 0.0))
+
+    def test_a_trajectory_planned_meanwhile_is_not_driven(self):
+        self._along_x()
+        self._jump()
+        self._tick()
+        held = self.c.dense
+        test_scan.TrackTest._dense(self, [[0.0, -0.03 * k] for k in range(31)], [-np.pi / 2] * 31)
+        self.assertIs(self.c.dense, held)
+
+    def test_with_no_fresh_trajectory_it_stops(self):
+        xy, heads, _ = self.c.dense
+        self.c.dense = (xy, heads, time.monotonic() - 10.0)
+        self._jump()
         cmd = self._tick()
         self.assertEqual((cmd.linear.x, cmd.linear.y, cmd.angular.z), (0.0, 0.0, 0.0))
 

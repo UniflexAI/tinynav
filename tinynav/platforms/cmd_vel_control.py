@@ -36,6 +36,15 @@ VIO_STEP_TOL = 0.25
 VIO_RECOVER_S = 1.0
 #: Leg odometry older than this (s) is no reference: the check stands aside.
 LEG_STALE_S = 0.3
+#: While the VIO is not trusted the controller drives on the leg odometry: the trajectory
+#: it had goes on this long (s), then it only turns to the heading it was at, and stops.
+DEAD_RECKON_MOVE_S = 1.0
+
+
+def _to_body(dx, dy, yaw):
+    """The world step (dx, dy) in the frame of a body at heading `yaw`."""
+    c, s = np.cos(yaw), np.sin(yaw)
+    return c * dx + s * dy, -s * dx + c * dy
 
 
 class VioCheck:
@@ -54,6 +63,11 @@ class VioCheck:
         self._agree_since = None
         #: (yaw rad, step m) by which the last judged window disagreed, or None.
         self.disagreement = None
+        #: While not trusted: (VIO pose, leg pose) at the start of the window that first
+        #: disagreed -- the last moment the VIO is taken to have been right.
+        self._anchor = None
+        #: When the VIO stopped being trusted (the judging clock), or None.
+        self.untrusted_since = None
 
     def vio(self, t, x, y, yaw):
         self._vio.append((t, x, y, yaw))
@@ -67,7 +81,7 @@ class VioCheck:
         self._vio = [s for s in self._vio if s[0] >= keep]
         self._leg = [s for s in self._leg if s[0] >= keep]
         if not self._leg or now - self._leg[-1][0] > LEG_STALE_S:
-            self.trusted, self._agree_since = True, None
+            self._trust()
             return True
         before = [s for s in self._vio if s[0] <= now - VIO_WINDOW_S]
         leg = np.array(self._leg)
@@ -81,19 +95,35 @@ class VioCheck:
         lx, ly = np.interp(ts, leg[:, 0], leg[:, 1]), np.interp(ts, leg[:, 0], leg[:, 2])
         vio_turn = float(np.arctan2(np.sin(b[3] - a[3]), np.cos(b[3] - a[3])))
         yaw_diff = abs(vio_turn - float(lyaw[1] - lyaw[0]))
-
-        def body(dx, dy, yaw):
-            return np.array([np.cos(yaw) * dx + np.sin(yaw) * dy, -np.sin(yaw) * dx + np.cos(yaw) * dy])
-        step_diff = float(np.linalg.norm(body(b[1] - a[1], b[2] - a[2], a[3])
-                                         - body(lx[1] - lx[0], ly[1] - ly[0], lyaw[0])))
+        step_diff = float(np.hypot(*np.subtract(_to_body(b[1] - a[1], b[2] - a[2], a[3]),
+                                                _to_body(lx[1] - lx[0], ly[1] - ly[0], lyaw[0]))))
         if yaw_diff > VIO_YAW_TOL or step_diff > VIO_STEP_TOL:
             self.disagreement = (yaw_diff, step_diff)
+            if self.trusted:
+                self._anchor = (tuple(a[1:]), (lx[0], ly[0], float(lyaw[0])))
+                self.untrusted_since = now
             self.trusted, self._agree_since = False, None
         elif not self.trusted:
             self._agree_since = now if self._agree_since is None else self._agree_since
             if now - self._agree_since >= VIO_RECOVER_S:
-                self.trusted, self._agree_since = True, None
+                self._trust()
         return self.trusted
+
+    def _trust(self):
+        self.trusted, self._agree_since = True, None
+        self._anchor = self.untrusted_since = None
+
+    def dead_reckoned(self):
+        """(x, y, yaw) of the control centre in the VIO's frame while it is not trusted:
+        the anchor's VIO pose moved by what the legs did since. None while trusted."""
+        if self._anchor is None:
+            return None
+        (vx, vy, vyaw), (lx, ly, lyaw) = self._anchor
+        _, x, y, yaw = self._leg[-1]
+        bx, by = _to_body(x - lx, y - ly, lyaw)
+        c, s = np.cos(vyaw), np.sin(vyaw)
+        heading = vyaw + yaw - lyaw
+        return vx + c * bx - s * by, vy + s * bx + c * by, float(np.arctan2(np.sin(heading), np.cos(heading)))
 
 
 def read_yaw_bias(path):
@@ -127,6 +157,8 @@ class CmdVelControlNode(Node):
         self.create_subscription(Path, '/planning/trajectory_dense', self._on_dense, 10)
         self.frozen_pub = self.create_publisher(Bool, '/planning/execution_frozen', 10)
         self.vio_check = VioCheck()
+        #: A dense trajectory was fresh where the VIO stopped being trusted (`_dead_reckon`).
+        self._held = False
         self.create_subscription(Odometry, '/unitree/odometry', self._on_leg_odom, 10)
         self.dense = None           # (positions (S, 2), headings (S,), monotonic s received)
         self.exec_time = 0.0         # s along it
@@ -246,7 +278,8 @@ class CmdVelControlNode(Node):
                 - R.from_quat([q.x, q.y, q.z, q.w]).as_matrix() @ self.robot.cam_offset_3d)[:2]
 
     def _on_dense(self, msg):
-        if not msg.poses:
+        # Planned from the VIO's pose: while that is not trusted, the one held is driven.
+        if not msg.poses or not self.vio_check.trusted:
             return
         xy = np.array([[q.pose.position.x, q.pose.position.y] for q in msg.poses])
         heads = []
@@ -257,15 +290,18 @@ class CmdVelControlNode(Node):
         self.dense = (xy, np.array(heads), time.monotonic())
         self.exec_time = 0.0
 
-    def _track_dense(self, dt):
+    def _track_dense(self, dt, pose=None):
         """closed_loop_controller.cpp's cmdCallback on the dense trajectory: the heading toward
         the pose's (where the trajectory will be SCAN_LOOK_S on); off by more than
         scan_heading_threshold, a turn in place with the clock stood and said so; else the
         trajectory's velocity plus scan_kp_pos times the position error, in the body frame as
-        forward and lateral speed, with the yaw command."""
+        forward and lateral speed, with the yaw command. The robot is at `pose` (x, y, yaw of
+        the control centre, odom) when given, else where the VIO says."""
         xy, heads, _ = self.dense
-        centre = self._centre()
-        yaw = self._heading()
+        if pose is None:
+            centre, yaw = self._centre(), self._heading()
+        else:
+            centre, yaw = np.array(pose[:2]), pose[2]
         span = (len(xy) - 1) * self.planner_dt
 
         def at(t):
@@ -343,17 +379,35 @@ class CmdVelControlNode(Node):
                 self.logger.info(f'yaw bias {np.degrees(self._yaw_bias):+.2f} deg/m')
                 write_yaw_bias(YAW_BIAS_PATH, self._yaw_bias)
 
+    def _stale_stop_s(self):
+        return max(self.path_stale_stop_s, self.path_period_ema * self.path_stale_stop_factor)
+
     def _vio_trusted(self, now):
-        """VioCheck's verdict for this tick, logged where it changes."""
+        """VioCheck's verdict for this tick, logged where it changes. Where it stops trusting,
+        a dense trajectory still fresh is held for `_dead_reckon`."""
         was = self.vio_check.trusted
         trusted = self.vio_check.judge(now)
         if was and not trusted:
+            self._held = self.dense is not None and now - self.dense[2] < self._stale_stop_s()
             yaw, step = self.vio_check.disagreement
             self.logger.warning(f'[vio] off the leg odometry by {np.degrees(yaw):.1f} deg / {step:.2f} m '
-                                f'over {VIO_WINDOW_S}s: not driving on it')
+                                f'over {VIO_WINDOW_S}s: ' + ('driving on the legs' if self._held else 'stopping'))
         elif trusted and not was:
             self.logger.info('[vio] driving on it again')
         return trusted
+
+    def _dead_reckon(self, now, dt):
+        """The command while the VIO is not trusted: the dense trajectory held, tracked on the
+        leg odometry -- DEAD_RECKON_MOVE_S of it, then only the turn to its heading there. A
+        stop when none was held: the 1 s path is planned from the VIO's pose."""
+        pose = self.vio_check.dead_reckoned()
+        if not self._held or pose is None:
+            return Twist()
+        if now - self.vio_check.untrusted_since < DEAD_RECKON_MOVE_S:
+            return self._track_dense(dt, pose)
+        cmd = self._track_dense(0.0, pose)
+        cmd.linear.x = cmd.linear.y = 0.0
+        return cmd
 
     def cmd_timer_callback(self):
         now = time.monotonic()
@@ -371,14 +425,15 @@ class CmdVelControlNode(Node):
             return
 
         if not self._vio_trusted(now):
-            self.cmd_pub.publish(Twist())
-            self.prev_cmd = Twist()
+            out = self._dead_reckon(now, dt)
+            self.cmd_pub.publish(out)
+            self.prev_cmd = out
             return
 
         # Stale-path protection: slow down, then stop if planner has not refreshed.
         age = float('inf') if self.last_path_update_time is None else (now - self.last_path_update_time)
         stale_slow_s = max(self.path_stale_slow_s, self.path_period_ema * self.path_stale_slow_factor)
-        stale_stop_s = max(self.path_stale_stop_s, self.path_period_ema * self.path_stale_stop_factor)
+        stale_stop_s = self._stale_stop_s()
         if self.dense is not None and now - self.dense[2] < stale_stop_s and self.pose is not None:
             out = self._track_dense(dt)
             self.cmd_pub.publish(out)
