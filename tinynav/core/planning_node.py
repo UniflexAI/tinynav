@@ -1,16 +1,21 @@
-"""Occupancy-grid + ESDF + trajectory-library planner.
+"""Occupancy grid + ESDF + SCAN-Planner local trajectory.
 
-The planner builds a rolling 3D occupancy grid from depth, derives a 2D
-obstacle map + ESDF, samples a trajectory library, and selects the trajectory
-that minimizes a cost of clearance + route adherence/progress (+ smoothness,
-+ goal heading for turn-in-place candidates), subject to a hard collision filter
-and a reverse gate. With no route available it falls back to distance-to-goal.
+Each depth frame is cast into a rolling 3D grid (scan_grid's per-voxel vote plus a dynamic
+layer fed by the detector masks), reduced per column to a 2D obstacle map and its ESDF.
+SCAN-Planner's B-spline (tinynav_scan_bind) is planned toward a local target along
+map_node's global route -- toward the target itself without one -- and held to the
+footprint on the ESDF, backing to cells the camera has seen, and the tracked movers'
+forecasts before it is published.
 """
 
 
-import heapq
-import json
 import array
+import os
+import sys
+import threading
+import time
+import traceback
+import json
 from functools import partial
 import rclpy
 from rclpy.node import Node
@@ -18,36 +23,52 @@ from tf2_ros import Buffer, TransformListener
 from sensor_msgs.msg import Image, CameraInfo
 from nav_msgs.msg import Path, Odometry, OccupancyGrid
 from cv_bridge import CvBridge
+import cv2
 import numpy as np
-from scipy.ndimage import distance_transform_edt, binary_dilation
+from scipy.ndimage import distance_transform_edt, binary_dilation, label
 from dataclasses import replace
 from numba import njit
 import rclpy
-import message_filters
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, HistoryPolicy, ReliabilityPolicy
 from sensor_msgs.msg import Image, CameraInfo, PointCloud
 from nav_msgs.msg import Path, Odometry, OccupancyGrid
 from geometry_msgs.msg import PoseStamped
-from std_msgs.msg import Bool, Header, Float32, String
+from std_msgs.msg import Bool, Float32, Header, String
 from cv_bridge import CvBridge
+# Unnamed, always: a named codetiming Timer also keeps every timing in a class-level list
+# for the life of the process -- ~200 a second here, never read.
 from codetiming import Timer
-from tinynav.core.math_utils import rotvec_to_matrix, quat_to_matrix, matrix_to_quat, msg2np, wrap_angle
+from tinynav.core.math_utils import quat_to_matrix, matrix_to_quat, msg2np
+from tinynav.core.mover_classes import mover_class_names, parkable_class_names, spec as class_spec
+from tinynav.core.mover_tracker import forecast
+from tinynav.core.movers_msg import MOVERS_TOPIC, decode as decode_movers
+from tinynav.core.occupancy_layers import (DETECTOR_SILENT_NS, FLOOR_SLAB_M, LOST_HOLD_S, MASK_WAIT_NS,
+                                           DetectionMasks)
+from tinynav.core.scan_grid import ScanGrid
 from tinynav.core.robot_specs import (ROBOT_CONFIG, ObstacleConfig, FLOOR_CLEARANCE_M,
-                                      footprint_scale_label, footprint_scale_valid,
+                                      circles_over, footprint_scale_label, footprint_scale_valid,
                                       rig_footprint, FOOTPRINT_SCALE_DIRECTIONS,
                                       FOOTPRINT_SCALE_TOPIC, FOOTPRINT_SCALE_IN_USE_TOPIC,
                                       FOOTPRINT_TOPIC)
+from tinynav.platforms.cmd_vel_control import SCAN_HEADING_THRESHOLD, SCAN_KP_YAW, SCAN_MAX_VYAW
 
 # === Helper functions ===
-@njit(cache=True)
-def run_raycasting_loopy(depth_image, T_cam_to_world, grid_shape, fx, fy, cx, cy, origin, step, resolution, filter_ground = False):
+@njit(cache=True, nogil=True)
+def run_raycasting_loopy(depth_image, T_cam_to_world, grid_shape, fx, fy, cx, cy, origin, step, resolution, filter_ground = False,
+                         strong_hits=0, strong_clip=0.1):
     """
     A "C-style" version of run_raycasting that uses explicit loops instead of
     NumPy vector operations, designed for optimal Numba performance.
     Reference: https://numba.readthedocs.io/en/stable/user/performance-tips.html#loops
+
+    Each voxel's value is clipped to +-0.1, except that one at least `strong_hits`
+    rays end in (0 = never) is clipped to `strong_clip` above: a surface seen squarely
+    rather than a stray pixel. The count is of sampled pixels, so it scales with
+    1 / step**2.
     """
     occupancy_grid = np.zeros(grid_shape)
+    hits = np.zeros(grid_shape, dtype=np.int32)
     depth_height, depth_width = depth_image.shape
 
     grid_shape_x, grid_shape_y, grid_shape_z = grid_shape
@@ -117,22 +138,57 @@ def run_raycasting_loopy(depth_image, T_cam_to_world, grid_shape, fx, fy, cx, cy
                     pass
                 else:
                     occupancy_grid[end_voxel_x, end_voxel_y, end_voxel_z] += 0.2
+                    hits[end_voxel_x, end_voxel_y, end_voxel_z] += 1
 
     # Explicit clipping loop
     for i in range(grid_shape_x):
         for j in range(grid_shape_y):
             for k in range(grid_shape_z):
+                upper = strong_clip if strong_hits > 0 and hits[i, j, k] >= strong_hits else 0.1
                 if occupancy_grid[i, j, k] < -0.1:
                     occupancy_grid[i, j, k] = -0.1
-                elif occupancy_grid[i, j, k] > 0.1:
-                    occupancy_grid[i, j, k] = 0.1
+                elif occupancy_grid[i, j, k] > upper:
+                    occupancy_grid[i, j, k] = upper
 
     return occupancy_grid
 
 
 def build_obstacle_map(occupancy_grid, origin, resolution, robot_z, config=None,
                        climb_region=None, step_m=0.3):
+    """obstacles_from_columns on a 3D occupancy grid: its band about robot_z
+    (obstacle_band) reduced to columns (occupied_columns) first."""
+    config = config or ObstacleConfig()
+    z_lo, z_hi = obstacle_band(occupancy_grid.shape[2], origin, resolution, robot_z, config)
+    low, high = occupied_columns(occupancy_grid, z_lo, z_hi, config.occ_threshold)
+    return obstacles_from_columns(low, high, z_lo, z_hi, origin, resolution, robot_z, config,
+                                  climb_region, step_m)
+
+
+def obstacle_band(z_dim, origin, resolution, robot_z, config):
+    """(z_lo, z_hi): the grid z indices [z_lo, z_hi) whose voxel centres lie within
+    [robot_z_bottom, robot_z_top] of robot_z, bounds inclusive; (0, 0) when none do. One
+    range, since a voxel's height rises with its index."""
+    z_rel = origin[2] + (np.arange(z_dim) + 0.5) * resolution - robot_z
+    inside = np.flatnonzero((z_rel >= config.robot_z_bottom) & (z_rel <= config.robot_z_top))
+    return (int(inside[0]), int(inside[-1]) + 1) if len(inside) else (0, 0)
+
+
+def occupied_columns(occupancy_grid, z_lo, z_hi, occ_threshold):
+    """(low, high) (h, w) int: each column's lowest and highest grid z index in
+    [z_lo, z_hi) whose voxel reads above `occ_threshold`, z_hi and z_lo - 1 where none
+    does -- the summary ScanGrid.columns gives without the 3D grid."""
+    occ = occupancy_grid[:, :, z_lo:z_hi] > occ_threshold
+    z = np.arange(z_lo, z_hi)
+    return (np.where(occ, z, z_hi).min(axis=2, initial=z_hi),
+            np.where(occ, z, z_lo - 1).max(axis=2, initial=z_lo - 1))
+
+
+def obstacles_from_columns(low, high, z_lo, z_hi, origin, resolution, robot_z, config=None,
+                           climb_region=None, step_m=0.3):
     """Obstacle = cells where occupied voxels span >= min_wall_span_m in z.
+    `low` / `high` are each cell's lowest and highest occupied grid z index in the band
+    [z_lo, z_hi) (obstacle_band), z_hi and z_lo - 1 where it has none (occupied_columns,
+    ScanGrid.columns).
     The span filter only applies to cells whose lowest occupied voxel sits near
     the ground (within ground_band_m of robot_z_bottom): walls have large z-span
     while stair risers / ground bumps have small span. Cells whose occupancy
@@ -143,20 +199,15 @@ def build_obstacle_map(occupancy_grid, origin, resolution, robot_z, config=None,
     `climb_region`: optional (h,w) bool of cells on stairs or a ramp, where an obstacle is
     occupancy `step_m` above the ground the cell itself shows (docs/gotchas.md in pilot)."""
     config = config or ObstacleConfig()
-    h, w, z_dim = occupancy_grid.shape
-    z_world = origin[2] + (np.arange(z_dim) + 0.5) * resolution
-    z_rel = z_world - robot_z
-    z_mask = (z_rel >= config.robot_z_bottom) & (z_rel <= config.robot_z_top)
-
-    obstacle = np.zeros((h, w), dtype=bool)
-    if np.any(z_mask):
-        band_occ = occupancy_grid[:, :, z_mask] > config.occ_threshold
-        has_occ = np.any(band_occ, axis=2)
-        n_z = band_occ.shape[2]
-        z_rel_band = z_rel[z_mask]
-        z_idx = np.arange(n_z, dtype=np.float32)
-        occ_high = np.where(band_occ, z_idx[np.newaxis, np.newaxis, :], -1).max(axis=2)
-        occ_low = np.where(band_occ, z_idx[np.newaxis, np.newaxis, :], n_z).min(axis=2)
+    obstacle = np.zeros(np.shape(low), dtype=bool)
+    if z_hi > z_lo:
+        has_occ = high >= z_lo
+        n_z = z_hi - z_lo
+        z_rel_band = origin[2] + (np.arange(z_lo, z_hi) + 0.5) * resolution - robot_z
+        # float32, the precision min_wall_span_m was tuned at: a span equal to it is
+        # decided by the rounding.
+        occ_high = (high - z_lo).astype(np.float32)
+        occ_low = (low - z_lo).astype(np.float32)
         z_span = (occ_high - occ_low) * resolution
         # relative height of the lowest occupied voxel in each cell
         low_z_rel = z_rel_band[np.clip(occ_low, 0, n_z - 1).astype(np.int64)]
@@ -179,123 +230,9 @@ def build_obstacle_map(occupancy_grid, origin, resolution, robot_z, config=None,
     return obstacle
 
 
-@njit(cache=True)
-def generate_trajectory_library_3d(
-    num_samples=15, duration=3.0, dt=0.1,
-    init_p=np.zeros(3), init_q=np.array([0, 0, 0, 1]),
-    max_linear_vel=0.5, max_angular_vel=np.pi / 3,
-    max_lat_acc=1e9, min_linear_vel=0.0, turn_slowdown=0.0, min_angular_vel=0.0,
-):
-    """Regular sampled lattice (forward-only), plus one standstill row.
-
-    No turn-in-place rows: turning is generate_rotate_then_go's, which only offers a
-    turn that ends in a way forward. No row turns slower than `min_angular_vel`
-    either, the least the chassis executes: cmd_vel_control raises any slower turn
-    to it, so such a row would be scored as a curve the robot does not drive.
-
-    `max_lat_acc` caps vx*omega, so the same steering that is fine at a crawl is not
-    offered at speed. It binds only above max_lat_acc/max_angular_vel; below that the
-    omega range is unchanged, and at a standstill it does not bind at all.
-
-    `turn_slowdown` takes speed off a row in proportion to how hard it turns:
-    `vx * (1 - turn_slowdown * |omega| / max_angular_vel)`, never under the floor. A
-    row that turns at the full rate drives at `1 - turn_slowdown` of its speed. The
-    standstill rows are left alone, and so is a row already at the floor.
-    """
-    num_steps = int(duration / dt) + 1
-
-    vx_max = max_linear_vel
-    n_vx = max(3, int(num_samples / 2))
-    n_omega = num_samples
-    # Forward speeds the robot will actually hold, plus the standstill rows.
-    # Sampling from 0 offered a creep band under the floor -- at vx_max 0.20 the
-    # speeds were 0, 0.033, 0.067, ... and the cost minimum sat on 0.033, which
-    # cmd_vel_control reads as a stop while `n_fwd_ok` counted it a way forward.
-    # vx=0 stays for the standstill row.
-    vx_lo = min_linear_vel if min_linear_vel < vx_max else vx_max
-    vx_samples = np.empty(n_vx)
-    vx_samples[0] = 0.0
-    vx_samples[1:] = np.linspace(vx_lo, vx_max, n_vx - 1)
-
-    num_samples = n_vx * n_omega
-
-    trajectories = np.empty((num_samples, num_steps, 7))
-    params = np.empty((num_samples, 2))
-
-    k = -1
-    for i_vx in range(n_vx):
-        vx = vx_samples[i_vx]
-        # Per-speed omega range: the lattice stays rectangular (n_vx * n_omega rows),
-        # only the span of each row's omega shrinks as vx rises.
-        omega_lim = max_angular_vel
-        if vx > 1e-6 and max_lat_acc / vx < omega_lim:
-            omega_lim = max_lat_acc / vx
-        omega_y_samples = np.linspace(-omega_lim, omega_lim, n_omega)
-        for i_omega in range(n_omega):
-            omega_y = omega_y_samples[i_omega]
-            if abs(omega_y) > 1e-9 and (vx < 1e-6 or abs(omega_y) < min_angular_vel):
-                continue
-            k += 1
-            vx = vx_samples[i_vx]
-            if vx > 1e-6 and turn_slowdown > 0.0:
-                vx = max(vx_lo, vx * (1.0 - turn_slowdown * abs(omega_y) / max_angular_vel))
-            p = init_p.copy()
-            q = quat_to_matrix(init_q)
-            traj = np.empty((num_steps, 7))
-            for i in range(num_steps):
-                dq = rotvec_to_matrix(np.array([0.0, omega_y * dt, 0.0]))
-                q = q @ dq
-                v_world = q @ np.array([0.0, 0.0, vx])
-                p += v_world * dt
-                traj[i, :3] = p
-                traj[i, 3:] = matrix_to_quat(q)
-            #hack
-            for i in range(num_steps):
-                traj[i, 2] = traj[0, 2]
-            trajectories[k] = traj
-            params[k, 0] = vx
-            params[k, 1] = omega_y
-    return trajectories[:k + 1], params[:k + 1]
-
-
-#: Turns rotate-then-go offers: every 15 deg either way, 180 once.
-ROTATE_DEG = np.array([d for d in range(-165, 181, 15) if d != 0], dtype=np.float64)
-#: How far a turn in place has to be able to drive afterwards for it to be offered.
-ROTATE_THEN_GO_M = 0.5
-
-
-@njit(cache=True)
-def generate_rotate_then_go(init_p, init_q, deltas_rad, turn_rate, go_speed, go_m, dt, num_steps):
-    """Per delta: turn in place by it at `turn_rate`, then straight ahead `go_m` at
-    `go_speed`, then hold. Returns (trajectories, params, durations); params are
-    (go_speed, signed turn_rate) in the lattice's omega convention, durations the
-    seconds the motion takes before the hold."""
-    n = len(deltas_rad)
-    trajectories = np.empty((n, num_steps, 7))
-    params = np.empty((n, 2))
-    durations = np.empty(n)
-    for k in range(n):
-        d = deltas_rad[k]
-        sign = 1.0 if d > 0.0 else -1.0
-        p = init_p.copy()
-        q = quat_to_matrix(init_q)
-        turned, gone = 0.0, 0.0
-        for i in range(num_steps):
-            step = min(turn_rate * dt, abs(d) - turned)
-            if step > 1e-9:
-                q = q @ rotvec_to_matrix(np.array([0.0, sign * step, 0.0]))
-                turned += step
-            elif gone < go_m:
-                ds = min(go_speed * dt, go_m - gone)
-                p += q @ np.array([0.0, 0.0, ds])
-                gone += ds
-            trajectories[k, i, :3] = p
-            trajectories[k, i, 3:] = matrix_to_quat(q)
-            trajectories[k, i, 2] = init_p[2]
-        params[k, 0] = go_speed
-        params[k, 1] = sign * turn_rate
-        durations[k] = abs(d) / turn_rate + go_m / go_speed
-    return trajectories, params, durations
+#: A level camera looking along world +x (z forward, x right, y down): the orientation a
+#: trajectory pose at world heading 0 carries (pose7_from).
+LEVEL_CAMERA = np.array([[0.0, 0.0, 1.0], [-1.0, 0.0, 0.0], [0.0, -1.0, 0.0]])
 
 
 def _hold_to(trajectories, num_steps):
@@ -306,109 +243,34 @@ def _hold_to(trajectories, num_steps):
     return np.concatenate([trajectories, np.repeat(trajectories[:, -1:], extra, axis=1)], axis=1)
 
 
-#: The reverse rows: straight back at REVERSE_SPEED for the rollout, and, for when that
-#: is in collision, straight back at REVERSE_CAREFUL_SPEED for REVERSE_CAREFUL_M and
-#: then holding. cmd_vel_control drives a reverse at the planned speed, capped at its
-#: max_reverse_speed.
-REVERSE_SPEED = 0.3
-REVERSE_CAREFUL_SPEED = 0.15
-REVERSE_CAREFUL_M = 0.3
-
-
-def _straight_back(init_p, init_q, speed, length_m, dt, num_steps):
-    q = quat_to_matrix(init_q)
-    back = q @ np.array([0.0, 0.0, -1.0])
-    gone = np.minimum(speed * dt * np.arange(1, num_steps + 1), length_m)
-    traj = np.empty((num_steps, 7), dtype=np.float64)
-    traj[:, :3] = init_p + gone[:, None] * back
-    traj[:, 2] = init_p[2]
-    traj[:, 3:] = matrix_to_quat(q)
-    return traj
-
-
-def generate_predefined_trajectory_vocabularies(
-    duration=3.0, dt=0.1,
-    init_p=np.zeros(3), init_q=np.array([0, 0, 0, 1])
-):
-    """The reverse rows (REVERSE_SPEED, REVERSE_CAREFUL_SPEED): (trajectories, params)."""
-    num_steps = int(duration / dt) + 1
-    trajectories = np.stack([
-        _straight_back(init_p, init_q, REVERSE_SPEED, REVERSE_SPEED * duration, dt, num_steps),
-        _straight_back(init_p, init_q, REVERSE_CAREFUL_SPEED, REVERSE_CAREFUL_M, dt, num_steps),
-    ])
-    params = np.array([[-REVERSE_SPEED, 0.0], [-REVERSE_CAREFUL_SPEED, 0.0]])
-    return trajectories, params
-
-
-def admit_reverse(scores, params, should_reverse):
-    """`scores` with exactly one reverse row open while the gate is armed, and none
-    while it is not: the full reverse when it is clear, else the careful one, which
-    is open whatever it hits -- a robot armed to back off with its nose on an obstacle
-    cell otherwise has every row in collision and stands there (122, 2026-10-12)."""
-    scores = np.array(scores, dtype=float)
-    full = np.flatnonzero(np.isclose(params[:, 0], -REVERSE_SPEED))
-    careful = np.flatnonzero(np.isclose(params[:, 0], -REVERSE_CAREFUL_SPEED))
-    if not should_reverse or np.isfinite(scores[full]).all():
-        scores[careful] = np.inf
-    else:
-        scores[careful] = 0.0
-    return scores
-
-
-@njit(cache=True)
+@njit(cache=True, nogil=True)
 def heading_of_pose7(pose7):
     """World heading (rad) of a trajectory pose: its body +Z axis -- this stack's
     forward -- projected onto world XY.
 
     `math_utils.heading_of` is the same convention off a rotation matrix and says why
     it may only live in one place; this is its njit-able form for the pose7 rows the
-    lattice carries, and the callback below calls it too so there is one copy.
+    trajectories carry.
     """
     qx, qy, qz, qw = pose7[3], pose7[4], pose7[5], pose7[6]
     return np.arctan2(2.0 * (qy * qz - qw * qx), 2.0 * (qx * qz + qw * qy))
 
 
-@njit(cache=True)
+@njit(cache=True, nogil=True)
 def angle_between(a, b):
     """|a - b| folded into [0, pi]. `math_utils.wrap_angle` in njit form."""
     d = a - b
     return abs(np.arctan2(np.sin(d), np.cos(d)))
 
 
-#: How short the way forward has to be for the reverse family to be armed, and how
-#: far it has to open back up before it disengages. Upstream's pair is 0.30/0.45;
-#: the entry is 0.10 here, and the exit keeps upstream's 1.5x so the band is a band.
-REVERSE_ENTER_M = 0.10
-REVERSE_EXIT_M = 0.15
-
-
-def reverse_armed(front_clearance, resolution, engaged=False):
-    """The reverse family is armed by the wall being close enough to back off.
-
-    Never on "no forward row is clear": with turn-in-place rows clear the robot turns
-    out instead of backing out.
-
-    Half a cell of slack because `front_clearance` counts grid steps: it lands on
-    multiples of `resolution` and so never exactly on a threshold in metres. 6 * 0.05
-    is 0.30000000000000004, above 0.30, which shut this gate at its own number -- 720
-    frames of `front_clr=0.30 should_reverse=False` on 122 on 2026-09-16, the robot
-    stationary in front of something 0.30 m away for five minutes. The slack is under
-    one step, so it admits the step nearest the threshold and no further one.
-    """
-    threshold = REVERSE_EXIT_M if engaged else REVERSE_ENTER_M
-    return front_clearance <= threshold + resolution / 2
-
-
-@njit(cache=True)
+@njit(cache=True, nogil=True)
 def footprint_lattice(front_len, rear_len, half_w, safety_radius):
     """Body-frame (forward, left) offsets covering the footprint, centre first.
 
-    **Five points -- centre plus corners -- left a hole where it hurts most.** On a
-    b2 (0.80 x 0.30 m) the middle of the front edge sat 0.15 m from either front
-    corner, so an obstacle touching the robot's nose read min ESDF 0.15 m: above
-    safety_radius, scored 0.0, ranked as open space. `_front_obstacle_dist` samples
-    that midpoint and did see it, so the two halves of the planner disagreed by
-    construction.
+    **Five points -- centre plus corners -- leave a hole where it hurts most.** On a
+    b2 (0.80 x 0.30 m) the middle of the front edge sits 0.15 m from either front
+    corner, so an obstacle touching the robot's nose would read min ESDF 0.15 m: above
+    safety_radius, scored 0.0, open space.
 
     A lattice of pitch (dx, dy) leaves every footprint point within
     sqrt((dx/2)^2 + (dy/2)^2) of a sample, so pitch <= safety_radius*sqrt(2) makes
@@ -440,7 +302,7 @@ def footprint_lattice(front_len, rear_len, half_w, safety_radius):
     return fwd[:n], lat[:n]
 
 
-@njit(cache=True)
+@njit(cache=True, nogil=True)
 def score_trajectories_by_ESDF(trajectories, ESDF_map, path_dist_map, remaining_map,
                                 route_heading_map, origin, resolution, safety_radius=0.1,
                                 front_len=0.35, rear_len=0.35, half_w=0.15,
@@ -512,7 +374,12 @@ def score_trajectories_by_ESDF(trajectories, ESDF_map, path_dist_map, remaining_
             left_x = -fwd_y
             left_y = fwd_x
 
-            for k in range(n_samp):
+            # A held pose (a row padded to the longest, _hold_to) reads what the step
+            # before it did, so its footprint is not read again.
+            held = (i > 0 and x_world == traj[i - 1, 0] and y_world == traj[i - 1, 1]
+                    and qx == traj[i - 1, 3] and qy == traj[i - 1, 4]
+                    and qz == traj[i - 1, 5] and qw == traj[i - 1, 6])
+            for k in range(0 if held else n_samp):
                 cx = x_world + fwd_x * off_fwd[k] + left_x * off_lat[k]
                 cy = y_world + fwd_y * off_fwd[k] + left_y * off_lat[k]
                 x_img = int((cx - origin[0]) / resolution)
@@ -608,37 +475,287 @@ def score_trajectories_by_ESDF(trajectories, ESDF_map, path_dist_map, remaining_
             arrive_ts, end_devs, end_goal_errs, end_goal_dxys)
 
 
-def roll_occupancy_grid(occupancy_grid, old_origin, new_origin, resolution):
-    shift_m = new_origin - old_origin
-    shift_voxels = np.round(shift_m / resolution).astype(int)
-    if np.all(shift_voxels == 0):
-        return occupancy_grid, old_origin
-    rolled = np.roll(occupancy_grid, shift=tuple(-shift_voxels), axis=(0, 1, 2))
-    x, y, z = occupancy_grid.shape
-    if shift_voxels[0] > 0:
-        rolled[-shift_voxels[0]:, :, :] = 0
-    elif shift_voxels[0] < 0:
-        rolled[:-shift_voxels[0], :, :] = 0
-    if shift_voxels[1] > 0:
-        rolled[:, -shift_voxels[1]:, :] = 0
-    elif shift_voxels[1] < 0:
-        rolled[:, :-shift_voxels[1], :] = 0
-    if shift_voxels[2] > 0:
-        rolled[:, :, -shift_voxels[2]:] = 0
-    elif shift_voxels[2] < 0:
-        rolled[:, :, :-shift_voxels[2]] = 0
-    updated_origin = old_origin + shift_voxels * resolution
-    return rolled, updated_origin
-
-
 def footprint_cells(grid_xy_shape, origin, resolution, center_xy, fwd_xy, front_len, rear_len, half_w):
-    """(x, y) bool mask of the grid cells whose centre lies inside the body rectangle."""
-    xs = origin[0] + (np.arange(grid_xy_shape[0]) + 0.5) * resolution - center_xy[0]
-    ys = origin[1] + (np.arange(grid_xy_shape[1]) + 0.5) * resolution - center_xy[1]
+    """(x, y) bool mask of the grid cells whose centre lies inside the body rectangle.
+    Tested within the body's bounding circle only, not the whole grid."""
+    out = np.zeros(grid_xy_shape, dtype=bool)
+    if not np.isfinite(center_xy[:2]).all():
+        return out                       # a body nowhere covers nothing, as before
+    reach = np.hypot(max(front_len, rear_len), half_w) + resolution
+    lo = np.floor((np.asarray(center_xy[:2]) - reach - origin[:2]) / resolution).astype(int)
+    hi = np.ceil((np.asarray(center_xy[:2]) + reach - origin[:2]) / resolution).astype(int) + 1
+    i0, j0 = max(lo[0], 0), max(lo[1], 0)
+    i1, j1 = min(hi[0], grid_xy_shape[0]), min(hi[1], grid_xy_shape[1])
+    if i0 >= i1 or j0 >= j1:
+        return out
+    xs = origin[0] + (np.arange(i0, i1) + 0.5) * resolution - center_xy[0]
+    ys = origin[1] + (np.arange(j0, j1) + 0.5) * resolution - center_xy[1]
     dx, dy = np.meshgrid(xs, ys, indexing='ij')
     along = dx * fwd_xy[0] + dy * fwd_xy[1]
     across = -dx * fwd_xy[1] + dy * fwd_xy[0]
-    return (along >= -rear_len) & (along <= front_len) & (np.abs(across) <= half_w)
+    out[i0:i1, j0:j1] = (along >= -rear_len) & (along <= front_len) & (np.abs(across) <= half_w)
+    return out
+
+
+#: How much of a reverse row has to be over cells the camera has seen: 0.5 s at the
+#: trajectories' 0.1 s step, 0.075 m at BACK_OFF_SPEED. The next plan asks again a tenth of a
+#: second later, so the robot backs as far as the seen floor goes and no further.
+REVERSE_SEEN_STEPS = 5
+
+
+def edt(free):
+    """scipy's distance_transform_edt(free) on a 2D mask, as float32 cells: each True
+    cell's Euclidean distance to the nearest False one, 0 on the False ones. OpenCV's
+    exact transform, two to three times faster, equal to scipy's to float32 rounding.
+    With no False cell scipy measures every cell from (-1, 0), just off the first row,
+    where OpenCV gives 2**64; that case keeps scipy's answer."""
+    free = np.asarray(free, dtype=bool)
+    if free.all():
+        i, j = np.indices(free.shape)
+        return np.sqrt((i + 1.0) ** 2 + j ** 2).astype(np.float32)
+    return cv2.distanceTransform(free.astype(np.uint8), cv2.DIST_L2, cv2.DIST_MASK_PRECISE)
+
+
+def esdf_off_the_body(obstacle_mask, ESDF_map, origin, resolution, center_xy, fwd_xy,
+                      front_len, rear_len, half_w):
+    """ESDF_map, or, when the body already stands on obstacle cells, the ESDF with
+    those cells taken out.
+
+    **What the body already stands on cannot veto every way off it.** One footprint
+    sample on an obstacle cell at the pose every candidate starts from makes every row
+    inf -- standing, turning and backing alike -- so the planner stops exactly when it
+    has to choose a way out, and stays stopped. That happens whenever the body is
+    inside an obstacle's skirt: something it has just passed, or a ghost in the grid.
+    With those cells out, a row that carries the body onto any other obstacle cell
+    still collides, so it can move off or along what it stands on, never further in.
+    The rectangle is grown by a cell: footprint_lattice's edge samples can fall in a
+    cell whose centre lies outside it.
+    """
+    under = obstacle_mask & footprint_cells(
+        obstacle_mask.shape, origin, resolution, center_xy, fwd_xy,
+        front_len + resolution, rear_len + resolution, half_w + resolution)
+    if not under.any():
+        return ESDF_map
+    return edt(~(obstacle_mask & ~under)) * resolution
+
+
+def sdf_off_the_body(obstacle_mask, origin, resolution, center_xy, fwd_xy, front_len, rear_len, half_w,
+                     outside=None):
+    """Signed distance (m, float32, negative inside) to `obstacle_mask`'s cells, those the
+    body stands on taken out as esdf_off_the_body takes them: an optimizer needs a slope
+    inside an obstacle, and none under the body that every candidate starts from.
+    `outside`, when given, is esdf_off_the_body's grid for the same mask and body, the
+    distance outside, which is not worked out again."""
+    under = obstacle_mask & footprint_cells(
+        obstacle_mask.shape, origin, resolution, center_xy, fwd_xy,
+        front_len + resolution, rear_len + resolution, half_w + resolution)
+    occ = obstacle_mask & ~under
+    if outside is None:
+        outside = edt(~occ) * resolution
+    return (outside - edt(occ) * resolution).astype(np.float32)
+
+
+def start_relief(sdf_off, sdf_plain, origin, resolution, center_xy, points, need, cap, reach, fade):
+    """(grid, raise (m)): `sdf_off` (a signed distance with the cells under the body taken
+    out), or where larger `sdf_plain` (the same without) raised by how far the body's start
+    `points` (P, 2) fall short of `need` (m) on it, plus SCAN_RELIEF_SLACK_M, at most `cap`
+    (m) but never less than the shortfall plus SCAN_RELIEF_FLOOR_M, the raise whole within
+    `reach` (m) of `center_xy` and fading to none `fade` (m) further out. (`sdf_off`, 0)
+    when they fall short of nothing; an infinite `need` raises by `cap`.
+
+    **A body pressed into its clearance may move off or along what it touches, never
+    deeper.** The cells under the body are taken out (sdf_off_the_body), but its skirt is
+    not: a body whose side is inside the dilation, or whose circles are short of radius +
+    margin, fails every way off, so it stands where it was put. Raised by its own shortfall,
+    the start passes, a way that keeps or opens the gap passes, and one that closes it does
+    not. Past `reach` + `fade` the clearance is whole again, so a way has to open it. **The
+    cap bounds the slack, never the start**: a body further in than it would otherwise fail
+    where it stands, and with it every way off, the straight one back included."""
+    i = np.floor((points[:, 0] - origin[0]) / resolution).astype(int)
+    j = np.floor((points[:, 1] - origin[1]) / resolution).astype(int)
+    inside = (i >= 0) & (i < sdf_plain.shape[0]) & (j >= 0) & (j < sdf_plain.shape[1])
+    if not inside.any():
+        return sdf_off, 0.0
+    short = need - float(sdf_plain[i[inside], j[inside]].min())
+    raise_m = min(short + SCAN_RELIEF_SLACK_M, cap)
+    if np.isfinite(short):
+        raise_m = max(raise_m, short + SCAN_RELIEF_FLOOR_M)
+    if short <= 0.0 or raise_m <= 0.0:
+        return sdf_off, 0.0
+    gx = origin[0] + (np.arange(sdf_plain.shape[0]) + 0.5) * resolution - center_xy[0]
+    gy = origin[1] + (np.arange(sdf_plain.shape[1]) + 0.5) * resolution - center_xy[1]
+    w = np.clip((reach + fade - np.hypot(gx[:, None], gy[None, :])) / fade, 0.0, 1.0)
+    return np.maximum(sdf_off, sdf_plain + raise_m * w).astype(np.float32), raise_m
+
+
+#: The clearance (m) the body's circles keep beyond a tracked mover's forecast disc; and how
+#: far (m) and how fast (m/s) a robot that has stood SCAN_BACK_AFTER_S backs straight off what
+#: it faces, to plan again from there.
+MOVER_MARGIN_M = 0.1
+BACK_OFF_M = 0.4
+BACK_OFF_SPEED = 0.15
+#: How often (s) the planner repeats that track_movers is on and no movers frame is coming.
+MOVERS_WARN_S = 10.0
+
+
+#: SCAN-Planner's B-spline local trajectory (tinynav_scan_bind.plan), its
+#: launch defaults (advanced_param.xml) but for the speed and acceleration limits, the robot's: the
+#: control point spacing (m), the rebound clearance dist0 (m), the costs' weights, and the
+#: tolerances its feasibility checks allow. Rebound moves a control point only, while what
+#: collides is the circles its yaw swings out, 0.41 m each way on a B2: the body term, not
+#: SCAN's, holds the circles body_clear (m) beyond radius + margin with weight lambda_body; the
+#: movers' term, FAPP's, holds them dyn_margin (m) beyond each tracked mover's forecast disc at
+#: the time each control point rules, with weight lambda_dyn.
+#: The body's circles keep SCAN_MARGIN_M (m) beyond their radius from the dilated obstacles.
+SCAN_PARAMS = dict(max_vel=ROBOT_CONFIG.traj_max_vel, max_acc=ROBOT_CONFIG.traj_max_acc, ctrl_pt_dist=0.2, dist0=0.2, lambda_smooth=1.0,
+                   lambda_collision=1.0, lambda_feasibility=0.1, lambda_fitness=1.0,
+                   feasibility_tolerance=0.5, vel_tolerance=1.0, acc_tolerance=1.0, astar_max_expand=100000,
+                   lambda_body=100.0, body_clear=0.05, lambda_dyn=1000.0, dyn_margin=MOVER_MARGIN_M)
+SCAN_MARGIN_M = 0.05
+#: With RobotConfig.scan_side_clearance set (SCAN_UNDILATED), SCAN plans on the obstacles
+#: undilated, and nothing else changes: its circles keep SCAN_CIRCLE_MARGIN_M beyond their
+#: radius -- the side clearance less what a circle stands proud of the body's side --, and the
+#: footprint is held SCAN_FOOT_CLEARANCE_M, the side clearance, off them. Unset, the dilated
+#: grid, SCAN_MARGIN_M, and the footprint off its cells.
+SCAN_UNDILATED = ROBOT_CONFIG.scan_side_clearance is not None
+
+
+def scan_circle_margin(circ_r, half_w):
+    """SCAN_CIRCLE_MARGIN_M for circles of radius `circ_r` over a footprint `half_w` a side:
+    the side clearance less what a circle stands proud of that side."""
+    return ROBOT_CONFIG.scan_side_clearance - (circ_r - half_w) if SCAN_UNDILATED else SCAN_MARGIN_M
+
+
+#: The rig's, at its own footprint_scale; the node's is over the outline in use (_circle_margin).
+SCAN_CIRCLE_MARGIN_M = scan_circle_margin(ROBOT_CONFIG.circles()[1], ROBOT_CONFIG.collision_footprint()[2])
+SCAN_FOOT_CLEARANCE_M = ROBOT_CONFIG.scan_side_clearance if SCAN_UNDILATED else 0.0
+#: How the planner drives it (SCAN's FSM): planned again once the robot is SCAN_REPLAN_M (m) from
+#: where the trajectory started (fsm/thresh_replan) and not within SCAN_NO_REPLAN_M (m) of its
+#: end (thresh_no_replan), when it no longer passes the checks or ends, and -- this node
+#: publishing it laid on the robot, open loop -- when it is SCAN_OFF_COURSE_M (m) from the robot
+#: or its target moved SCAN_TARGET_MOVED_M (m). One that no longer passes is driven on while
+#: replanning, as long as its first SCAN_EMERGENCY_S (s) do (fsm/emergency_time_). Its local
+#: target is SCAN_HORIZON_M (m) along the route (planning_horizon), no further along it than the
+#: local grid less SCAN_EDGE_M (m) reaches -- a B2's circles reach 0.73 m ahead of its centre, and
+#: off the grid is occupied --; the route's end, when occupied, is moved back along it. Planned with a fixed speed
+#: limit, SCAN_PARAMS' max_vel, as SCAN is: no stopping law. A failed plan is tried again from
+#: reach's A* way as the first guess, then from random ones, SCAN_RANDOM_TRIES tries in all. It is published dense, every traj_dt
+#: (/planning/trajectory_dense), for cmd_vel_control to track as SCAN's closed-loop controller
+#: does, each pose facing where it will be SCAN_LOOK_S on (its estimateDesiredYaw); while
+#: that controller turns the robot in place it says so (/planning/execution_frozen) and the
+#: trajectory's clock stands (go2_execution_frozen). A turn to the trajectory's heading over
+#: SCAN_TURN_CHECK_RAD is checked for what the body sweeps turning in place.
+SCAN_REPLAN_M = 1.0
+SCAN_NO_REPLAN_M = 0.1
+SCAN_OFF_COURSE_M = 0.3
+SCAN_TARGET_MOVED_M = 0.5
+SCAN_EMERGENCY_S = 1.0
+SCAN_HORIZON_M = 3.5
+SCAN_EDGE_M = 0.8
+SCAN_RANDOM_TRIES = 2
+#: A local target the body cannot get to on the grid is replaced (tinynav_scan_bind.reach): by
+#: the end of a way past it where it is occupied, else by the grid cell where a hypothesis way
+#: through a free ring round the grid leaves it -- the paper's dead-end recovery (Sec. V-C),
+#: a bounded move to the grid's edge that the grid then follows. A frame's plans together get
+#: SCAN_BUDGET_MS (ms); one out of it is a failure, tried again next frame.
+SCAN_BUDGET_MS = 15.0
+#: A local target the grid holds no way to, while the route past it has a point the robot can
+#: get to on the grid -- the route blocked since the map was built --, gives way to that point
+#: (_scan_detour), looked for every SCAN_DETOUR_STEP_M (m), at most SCAN_DETOUR_TRIES ways searched.
+SCAN_DETOUR_STEP_M = 0.25
+SCAN_DETOUR_TRIES = 2
+SCAN_LOOK_S = 0.8
+SCAN_TURN_CHECK_RAD = 0.2
+#: Stood still SCAN_BACK_AFTER_S (s), it backs straight off BACK_OFF_M at BACK_OFF_SPEED,
+#: on the seen cells, when that passes the checks: the trajectory itself never backs.
+SCAN_BACK_AFTER_S = 2.0
+#: A body that starts pressed into its clearance (start_relief): the raise fades over
+#: SCAN_RELIEF_M (m) past the body's reach; it is SCAN_RELIEF_SLACK_M (m) more than the
+#: shortfall -- room for the tail a long body swings in as it turns off a wall it lies along,
+#: some 7 deg on a B2, and for the grid's cells and the optimizer's interpolation to agree on
+#: the start; it never exceeds what the dilation and the margin add for the circles, and what
+#: the footprint is held off by (the dilation, or SCAN_FOOT_CLEARANCE_M) less SCAN_MARGIN_M
+#: for the footprint, so the body stays that far off the obstacles themselves -- except a body
+#: already further in, raised SCAN_RELIEF_FLOOR_M past its shortfall: its start passes, and
+#: only ways that keep or open its gap. **It never
+#: grows while the body stays pressed** (_scan_relief): raised again from wherever each frame
+#: finds the body, the slack would let it in a little deeper every frame, onto what it is
+#: pressed against.
+SCAN_RELIEF_M = 0.3
+SCAN_RELIEF_SLACK_M = 0.05
+SCAN_RELIEF_FLOOR_M = 0.01
+#: Refused only for the turn its trajectory starts with -- in place, or lagging behind the
+#: trajectory as the controller drives it --, it turns where it stands when that passes, else
+#: drives straight along its heading -- ahead first, then back onto seen cells -- at
+#: SCAN_SPOT_SPEED (m/s), at most SCAN_SPOT_M (m), to the nearest place where the body can turn
+#: about; then it plans again.
+SCAN_SPOT_M = 2.0
+SCAN_SPOT_SPEED = 0.3
+
+
+@njit(cache=True, nogil=True)
+def controller_drive(pos, heads, theta0, kp, threshold, w_max, dt):
+    """(positions (M, 2), headings (M,)): the poses `pos` (S, 2) facing `heads` (S,) as
+    cmd_vel_control drives them from the heading `theta0` (PlanningNode._scan_executed), M at
+    most 2 S."""
+    S = pos.shape[0]
+    out_p = np.empty((2 * S, 2))
+    out_h = np.empty(2 * S)
+    out_p[0] = pos[0]
+    out_h[0] = theta0
+    m, k, yaw = 1, 0, theta0
+    while m < 2 * S:
+        err = np.arctan2(np.sin(heads[k] - yaw), np.cos(heads[k] - yaw))
+        yaw += min(max(kp * err, -w_max), w_max) * dt
+        if abs(err) <= threshold:
+            if k == S - 1:
+                break
+            k += 1
+        out_p[m] = pos[k]
+        out_h[m] = yaw
+        m += 1
+    return out_p[:m], out_h[:m]
+
+
+def polyline_points(path, s):
+    """(points (K, 2), unit directions (K, 2)) at the arc lengths `s` (K,) (m) along the
+    polyline `path` (M, 2), clamped to its ends."""
+    seg = np.diff(path, axis=0)
+    lens = np.hypot(seg[:, 0], seg[:, 1])
+    cum = np.concatenate([[0.0], np.cumsum(lens)])
+    s = np.clip(np.asarray(s, dtype=float), 0.0, cum[-1])
+    k = np.clip(np.searchsorted(cum, s, side='right') - 1, 0, len(seg) - 1)
+    d = seg[k] / np.maximum(lens[k], 1e-9)[:, None]
+    return path[k] + d * (s - cum[k])[:, None], d
+
+
+def polyline_progress(path, xy):
+    """Arc length (m) along the polyline `path` (M, 2) of its point nearest `xy`; the
+    first such point where several are as near."""
+    seg = np.diff(path, axis=0)
+    lens = np.hypot(seg[:, 0], seg[:, 1])
+    cum = np.r_[0.0, np.cumsum(lens)]
+    ok = lens >= 1e-9
+    if not ok.any():
+        return 0.0
+    rel = np.asarray(xy, dtype=float)[:2] - path[:-1]
+    u = np.clip((rel * seg).sum(axis=1) / np.where(ok, lens, 1.0) ** 2, 0.0, 1.0)
+    dist = np.hypot(*(rel - u[:, None] * seg).T)
+    dist[~ok] = np.inf
+    k = int(np.argmin(dist))
+    return float(cum[k] + u[k] * lens[k])
+
+
+def pose7_from(pos, theta, z):
+    """(S, 7) poses: positions `pos` (S, 2) facing the world headings `theta` (S,); z as
+    given; the camera orientation the rows carry."""
+    out = np.empty((len(pos), 7))
+    out[:, :2] = pos
+    out[:, 2] = z
+    for k, h in enumerate(theta):
+        c, s = np.cos(h), np.sin(h)
+        out[k, 3:] = matrix_to_quat(np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]]) @ LEVEL_CAMERA)
+    return out
 
 
 #: A map's footprint_scale factor outlives its last message by this long, in each
@@ -665,76 +782,43 @@ def footprint_scale_in_use(map_scale, map_fresh, rig_scale):
 ARRIVE_M = ROBOT_CONFIG.planned_arrival_radius
 ARRIVE_TICKS = 1
 ARRIVE_TICK_S = 0.1
-#: Route metres one unit of clearance score is worth.
-CLEARANCE_M = 2.0
-#: Rows this close to the fastest count as equally fast; the least motion among them wins.
-TIE_S = 0.15
+#: Poses in a planned trajectory: 3 s every traj_dt (0.1 s), both ends.
+PLAN_STEPS = 31
+#: The tracked movers' forecasts (mover_tracker): for this long (s) a row may not bring
+#: the body into one's disc as it is now, carried along its velocity, further than it
+#: starts; and a row pays MOVER_S_PER_S for every second of its first MOVER_HORIZON_S the
+#: body spends within MOVER_SOFT_M (m) of one's growing disc (mover_costs).
+MOVER_HARD_S = 1.5
+MOVER_HORIZON_S = 3.0
+MOVER_SOFT_M = 0.5
+MOVER_S_PER_S = 4.0
 
 
-def select_by_time(vx, yaw, scores, arrive_t, end_rem, end_dev, end_rerr, end_gerr,
-                   end_gdxy, here_arrived, has_route, should_reverse, v, w, carrot_rem, t_end,
-                   carry=-1, last_yaw=0.0, stand_still=False):
-    """Index of the row with the least time to go: when map_node's arrival fires, or the
-    row's own duration `t_end` plus the distance left to the carrot at `v` and the
-    heading left at `w` (a row past the carrot along the route gains what it went beyond
-    it). The reverse gate
-    filters, and so does standing still while another row is open, unless the robot is
-    already inside the arrival radius. Arrays are per row; `scores` inf is a collision.
-
-    Among the rows within TIE_S of the fastest, the `carry` row (last frame's choice
-    carried forward, -1 for none) wins outright; otherwise the least motion, then a
-    yaw that does not reverse `last_yaw`, then the time.
-
-    `stand_still` (strict follow, the route is blocked) overrides all of it: the
-    standstill row, which the lattice always carries."""
-    still = (np.abs(vx) <= 1e-3) & (np.abs(yaw) < 1e-3)
-    if stand_still:
-        return int(np.flatnonzero(still)[0])
-    free = np.isfinite(scores)
-    ok = free & ((vx < 0.0) == should_reverse)
-    if (ok & ~still).any() and not here_arrived:
-        ok &= ~still
-    if not ok.any():
-        ok = free
-    if has_route:
-        # Time to the carrot: to it and facing it, until a row has gone past it
-        # along the route -- then what it has gained beyond it, along the route and
-        # facing the way the route runs. `carrot_rem` is the route left at the carrot.
-        past = end_rem < carrot_rem
-        d = np.where(past, end_rem - carrot_rem, end_gdxy) + end_dev
-        h = np.where(past, end_rerr, end_gerr)
-    else:
-        d, h = end_gdxy, end_gerr
-    t = np.where(np.isfinite(arrive_t), arrive_t, t_end + d / v + h / w)
-    t = np.where(ok, t + CLEARANCE_M * np.where(free, scores, 0.0) / v, np.inf)
-    tied = np.flatnonzero(t <= t.min() + TIE_S)
-    if carry in tied and np.isfinite(t[carry]):
-        return carry
-    motion = np.abs(vx[tied]) / v + np.abs(yaw[tied]) / w
-    flips = yaw[tied] * last_yaw < 0.0
-    return int(tied[np.lexsort((t[tied], flips, motion))[0]])
+def mover_gaps(trajectories, centers, circ_fwd, circ_r):
+    """(N, S, K) distance (m) from the body's circles (RobotConfig.circles) at each pose
+    of `trajectories` (N, S, 7: control centre, camera orientation) to each mover's
+    forecast centre at the same step (centers (K, S, 2)), less the circles' radius:
+    take a disc's radius off it for the clearance, negative where they overlap."""
+    q = trajectories[..., 3:]
+    fwd = np.stack([2.0 * (q[..., 0] * q[..., 2] + q[..., 3] * q[..., 1]),
+                    2.0 * (q[..., 1] * q[..., 2] - q[..., 3] * q[..., 0])], axis=-1)
+    fwd /= np.maximum(np.linalg.norm(fwd, axis=-1, keepdims=True), 1e-9)
+    body = trajectories[..., None, :2] + fwd[..., None, :] * circ_fwd[:, None]       # N S C 2
+    d = np.linalg.norm(body[:, :, :, None] - centers.transpose(1, 0, 2)[None, :, None], axis=-1)
+    return d.min(axis=2) - circ_r
 
 
-def carried_row(params, is_turn, vx, omega):
-    """Index of this frame's lattice or reverse row that is last frame's (vx, omega)
-    choice, or -1. A constant (vx, omega) row is the same motion from any pose, so
-    it is matched, not rebuilt: same direction of travel and of turn, then the
-    nearest omega, then the nearest vx (the speed cap moves the vx samples)."""
-    same = (~is_turn & (np.sign(params[:, 0]) == np.sign(vx))
-            & (np.sign(params[:, 1]) == np.sign(omega)))
-    idx = np.flatnonzero(same)
-    if not len(idx):
-        return -1
-    order = np.lexsort((np.abs(params[idx, 0] - vx), np.abs(params[idx, 1] - omega)))
-    return int(idx[order[0]])
-
-
-def turn_remainder(init_q, heading, step):
-    """The turn still left from `init_q` to the world `heading` a turn row was turning
-    to, as a generate_rotate_then_go delta; None once within `step` of it. A delta
-    turns about camera +y, which is world yaw the other way, hence the sign."""
-    rem = wrap_angle(heading - heading_of_pose7(np.concatenate([np.zeros(3), init_q])))
-    return None if abs(rem) <= step else -rem
+def route_on_grid(route_xy, shape, origin, resolution):
+    """Whether the route (N, 2) has a stretch on the grid, as build_route_fields' has_route
+    says: at least two points, some length, and a point on the grid -- every point, where
+    it samples the route between them at half a cell (a map_node route is that dense)."""
+    if route_xy is None or len(route_xy) < 2:
+        return False
+    route = np.asarray(route_xy, dtype=float)
+    if not np.linalg.norm(np.diff(route, axis=0), axis=1).sum() > 1e-9:
+        return False
+    rc = ((route - np.asarray(origin[:2])) / resolution).astype(np.int64)
+    return bool(((rc >= 0) & (rc < np.asarray(shape[:2]))).all(axis=1).any())
 
 
 def route_left_at(route_xy, xy):
@@ -755,163 +839,9 @@ def route_blocked_ahead(ESDF_map, path_dist_map, remaining_map, rem_here, stop_r
     return bool((ESDF_map[ahead] < half_w).any())
 
 
-@njit(cache=True)
-def _grid_dijkstra(free, seed_i, seed_j, seed_m, need_i, need_j, resolution):
-    """Metres from the seeds (cells, each at its own starting distance) to each cell
-    through `free` cells, 8-connected. Stops once every `need` cell is settled: only
-    those are exact, the rest may be inf."""
-    H, W = free.shape
-    dist = np.full((H, W), np.inf)
-    want = np.zeros((H, W), dtype=np.bool_)
-    left = 0
-    for k in range(len(need_i)):
-        if not want[need_i[k], need_j[k]]:
-            want[need_i[k], need_j[k]] = True
-            left += 1
-    heap = [(0.0, 0, 0)]                # numba types the list from its first item
-    heap.pop()
-    for k in range(len(seed_i)):
-        dist[seed_i[k], seed_j[k]] = seed_m[k]
-        heapq.heappush(heap, (seed_m[k], seed_i[k], seed_j[k]))
-    diag = resolution * 2.0 ** 0.5
-    while len(heap) > 0 and left > 0:
-        d, i, j = heapq.heappop(heap)
-        if d > dist[i, j]:
-            continue
-        if want[i, j]:
-            want[i, j] = False
-            left -= 1
-        for di in range(-1, 2):
-            for dj in range(-1, 2):
-                if di == 0 and dj == 0:
-                    continue
-                a, b = i + di, j + dj
-                if a < 0 or a >= H or b < 0 or b >= W or not free[a, b]:
-                    continue
-                nd = d + (diag if di != 0 and dj != 0 else resolution)
-                if nd < dist[a, b]:
-                    dist[a, b] = nd
-                    heapq.heappush(heap, (nd, a, b))
-    return dist
-
-
-@njit(cache=True)
-def _first_leg(dist, free, i, j, resolution):
-    """The farthest cell down `dist`'s steepest descent from (i, j) that (i, j) still
-    sees in a straight line over `free` cells: where the way round first turns. (i, j)
-    itself when it is where the descent ends."""
-    H, W = free.shape
-    diag = resolution * 2.0 ** 0.5
-    li, lj = i, j
-    ci, cj = i, j
-    while True:
-        bi, bj, best = -1, -1, dist[ci, cj]
-        for di in range(-1, 2):
-            for dj in range(-1, 2):
-                a, b = ci + di, cj + dj
-                if (di == 0 and dj == 0) or a < 0 or a >= H or b < 0 or b >= W:
-                    continue
-                nd = dist[a, b] + (diag if di != 0 and dj != 0 else resolution)
-                if dist[a, b] < dist[ci, cj] and nd <= best + 1e-9:
-                    bi, bj, best = a, b, nd
-        if bi < 0:
-            return li, lj
-        ci, cj = bi, bj
-        n = 2 * max(abs(ci - i), abs(cj - j))
-        for k in range(1, n):
-            a = int(i + 0.5 + (ci - i) * k / n)
-            b = int(j + 0.5 + (cj - j) * k / n)
-            if not free[a, b]:
-                return li, lj
-        li, lj = ci, cj
-
-
-def distance_to_target(free, origin, resolution, target_xy, nearest, need_i, need_j):
-    """A grid of metres to `target_xy` through `free` cells, 8-connected, exact at the
-    `need` cells (inf where they cannot reach it; other cells may be inf). A target off the grid is
-    reached through the grid's free edge cells, each seeded with its straight distance to
-    it; a target on a cell that is not free, through the free cell nearest it --
-    `nearest`, the (rows, cols) index arrays `distance_transform_edt(~free,
-    return_indices=True)` gives."""
-    H, W = free.shape
-    ti, tj = int((target_xy[0] - origin[0]) / resolution), int((target_xy[1] - origin[1]) / resolution)
-    if 0 <= ti < H and 0 <= tj < W:
-        fi, fj = nearest[0][ti, tj], nearest[1][ti, tj]
-        seeds = np.array([[fi, fj]])
-        seed_m = np.array([np.hypot(fi - ti, fj - tj) * resolution])
-    else:
-        edge = np.zeros_like(free)
-        edge[0, :] = edge[-1, :] = edge[:, 0] = edge[:, -1] = True
-        seeds = np.argwhere(edge & free)
-        xy = np.asarray(origin[:2]) + (seeds + 0.5) * resolution
-        seed_m = np.linalg.norm(xy - np.asarray(target_xy[:2]), axis=1)
-    return _grid_dijkstra(np.ascontiguousarray(free), seeds[:, 0].astype(np.int64),
-                          seeds[:, 1].astype(np.int64), seed_m.astype(np.float64),
-                          np.asarray(need_i, dtype=np.int64), np.asarray(need_j, dtype=np.int64),
-                          float(resolution))
-
-
-def sees_target(ends_xy, target_xy, free, origin, resolution, band):
-    """Per row, whether the straight line from its end to the target stays on `free`
-    cells but for its last `band` (a target beside an obstacle sits in that band).
-    Off-grid stretches of the line count as clear."""
-    ends_xy = np.asarray(ends_xy, dtype=float)
-    target = np.asarray(target_xy[:2], dtype=float)
-    shape = np.array(free.shape)
-    org = np.asarray(origin[:2], dtype=float)
-    reach = np.max(np.linalg.norm(target - ends_xy, axis=1), initial=0.0)
-    n = max(2, int(np.ceil(reach / (resolution / 2))) + 1)
-    pts = ends_xy[:, None, :] + np.linspace(0.0, 1.0, n)[None, :, None] * (target - ends_xy)[:, None, :]
-    on_grid = np.all((pts >= org) & (pts < org + shape * resolution), axis=2)
-    near_target = np.linalg.norm(pts - target, axis=2) <= band
-    c = np.clip(((pts - org) / resolution).astype(int), 0, shape - 1)
-    return ~(~free[c[..., 0], c[..., 1]] & on_grid & ~near_target).any(axis=1)
-
-
-def around_obstacles(ends_xy, end_headings, straight, bearing_err, scores, target_xy, free,
-                     origin, resolution, band):
-    """Per row, the distance from its end to the target through `free` cells -- those the
-    body fits by its narrowest (`band` clear of an obstacle), so turning room is left to
-    the rows' own footprint check -- and the heading error to the way there. A row that
-    sees the target (`sees_target`) keeps `straight` and `bearing_err`; one that does not
-    reads the field, never under `straight`, and is measured against the bearing to where
-    that way first turns (`_first_leg`). The field is
-    built only when a collision-free row is out of sight. A field that reaches no
-    collision-free row leaves every row `straight`: a target walled off on this grid is
-    more often noise or a way round off it than a dead end; otherwise a row the field
-    does not reach gets 1e3."""
-    ends_xy = np.asarray(ends_xy, dtype=float)
-    straight = np.asarray(straight, dtype=float)
-    target = np.asarray(target_xy[:2], dtype=float)
-    ok = np.isfinite(scores)
-    sight = sees_target(ends_xy, target, free, origin, resolution, band)
-    blind = ok & ~sight
-    if not blind.any():
-        return straight, bearing_err
-    _, (ni, nj) = distance_transform_edt(~free, return_indices=True)
-    e = np.clip(((ends_xy - np.asarray(origin[:2])) / resolution).astype(int), 0,
-                np.array(free.shape) - 1)
-    fi, fj = ni[e[:, 0], e[:, 1]], nj[e[:, 0], e[:, 1]]
-    field = distance_to_target(free, origin, resolution, target, (ni, nj), fi[blind], fj[blind])
-    out = straight.copy()
-    out[blind] = np.maximum(field[fi[blind], fj[blind]]
-                            + np.hypot(fi - e[:, 0], fj - e[:, 1])[blind] * resolution,
-                            straight[blind])
-    if not np.isfinite(out[ok]).any():
-        return straight, bearing_err
-    err = np.array(bearing_err, dtype=float)
-    org = np.asarray(origin[:2], dtype=float)
-    for k in np.flatnonzero(blind & np.isfinite(out)):
-        li, lj = _first_leg(field, free, fi[k], fj[k], resolution)
-        if (li, lj) != (fi[k], fj[k]):
-            to = org + (np.array([li, lj]) + 0.5) * resolution - ends_xy[k]
-            err[k] = angle_between(np.arctan2(to[1], to[0]), end_headings[k])
-    return np.where(np.isfinite(out), out, 1e3), err
-
-
 def build_route_fields(route_xy, shape, origin, resolution):
     """
-    Rasterize a route into the lookup maps read by the DWA scoring, so scoring costs
+    Rasterize a route into the lookup maps read by the trajectory scoring, so scoring costs
     one array lookup per trajectory point instead of a search over route points.
     :param route_xy: (N, 2) route in world xy, e.g. map_node's global plan transformed
                      into this node's world/odom frame -- the path is already clean of
@@ -975,13 +905,54 @@ def build_route_fields(route_xy, shape, origin, resolution):
     return path_dist_map, remaining_map, route_heading_map, True
 
 
+#: scipy's default binary structure in 2D: the four neighbours and the cell.
+_CROSS = cv2.getStructuringElement(cv2.MORPH_CROSS, (3, 3))
+
+
+def dilate_cross(mask, iterations):
+    """scipy.ndimage.binary_dilation(mask, iterations=iterations) of a 2D bool mask, as
+    OpenCV computes it: the same cells, several times faster."""
+    return cv2.dilate(mask.astype(np.uint8), _CROSS, iterations=iterations).astype(bool)
+
+
+def path_of(poses, header, reuse=None):
+    """A world-frame Path of the (S, 7) `poses`, stamped as `header` (whose frame_id it
+    sets). `reuse`, what this returned last time for the same topic, is refilled rather than
+    built again -- rclpy's message constructors were ~1 ms a frame for the dense trajectory;
+    it was serialized when published, so refilling it changes nothing sent."""
+    path = reuse if reuse is not None else Path()
+    header.frame_id = 'world'
+    path.header = header
+    msgs = path.poses
+    while len(msgs) < len(poses):
+        msgs.append(PoseStamped())
+    del msgs[len(poses):]
+    for ps, (x, y, z, qx, qy, qz, qw) in zip(msgs, np.asarray(poses, dtype=float).tolist()):
+        ps.header = header
+        pp, po = ps.pose.position, ps.pose.orientation
+        pp.x, pp.y, pp.z = x, y, z
+        po.x, po.y, po.z, po.w = qx, qy, qz, qw
+    return path
+
+
+def frame_log(level, text):
+    """A log line of every frame, as rclpy prints one but on stdout, and not on /rosout.
+    rclpy's logger finds its caller's source file on every call (inspect), ~1 ms a line on
+    a loaded Jetson."""
+    print(f'[{level}] [{time.time():.9f}] [planning_node]: {text}')
+
+
+#: Poses kept for a depth frame to find its own by stamp: a second of the 20 Hz stream,
+#: well over the time a depth frame arrives after its pose.
+POSES_KEPT = 20
+#: Depth frames kept waiting for their pose and mask: the newest and the one before it.
+PENDING_KEPT = 2
+
+
 # === PlanningNode class ===
 class PlanningNode(Node):
-    """Occupancy-grid + ESDF + trajectory-library planner.
-
-    Cost = clearance + distance-to-goal + smoothness + goal heading (stationary
-    candidates only), subject to a hard collision filter and a reverse gate.
-    """
+    """The planner of the module docstring: one depth frame and its pose in, a trajectory
+    out on /planning/trajectory_path and, every traj_dt, /planning/trajectory_dense."""
 
     def __init__(self, node_name='planning_node'):
         super().__init__(node_name)
@@ -1001,36 +972,30 @@ class PlanningNode(Node):
         self._use_footprint_scale(ROBOT_CONFIG.footprint_scale)
         self.bridge = CvBridge()
         self.path_pub = self.create_publisher(Path, '/planning/trajectory_path', 10)
-        # Instantaneous (vx, omega) feedforward of the selected trajectory. cmd_vel_control
-        # consumes this directly instead of reverse-engineering it from path poses.
-        # angular.x is a backward-segment flag (the reverse vocabulary).
-        # Open-space forward-speed target (capture-speed prior or vx_max fallback), so
-        # cmd_vel_control caps to the same prior-driven ceiling instead of a static one.
         self.obstacle_mask_pub = self.create_publisher(OccupancyGrid, '/planning/obstacle_mask', 10)
         # the raw grid, for planning_vis_node's views
         self.occupancy_3d_pub = self.create_publisher(Image, '/planning/occupancy_3d', 10)
-        # What the reverse gate decided, and what it cost. Published rather than only
-        # logged so a tracer can keep it: container logs do not survive the round.
+        # What each frame decided (fwd_ok, follow, the first step's speed). Published rather
+        # than only logged so a tracer can keep it: container logs do not survive the round.
         self.gate_pub = self.create_publisher(String, '/planning/gate', 10)
-        #: Upstream's hysteresis state: once reverse engages it stays engaged until the
-        #: corridor opens past REVERSE_EXIT_M. It was lost in merge `3a69dbc`, whose
-        #: subject says it brings in #247's reverse gate.
-        self.reverse_engaged = False
-        # Two, not one: the Looper sends depth in pairs ~10ms apart, and a queue of one
-        # drops the first of each pair while a frame (~70ms) is being planned.
-        latest_depth_only = QoSProfile(
-            history=HistoryPolicy.KEEP_LAST, depth=2, reliability=ReliabilityPolicy.RELIABLE
-        )
-        poses_covering_one_depth_frame = QoSProfile(
-            history=HistoryPolicy.KEEP_LAST, depth=10, reliability=ReliabilityPolicy.RELIABLE
-        )
-        self.depth_sub = message_filters.Subscriber(self, Image, '/slam/depth',
-                                                    qos_profile=latest_depth_only)
-        self.pose_sub = message_filters.Subscriber(self, Odometry, '/slam/odometry_visual',
-                                                   qos_profile=poses_covering_one_depth_frame)
-
-        self.ts = message_filters.TimeSynchronizer([self.depth_sub, self.pose_sub], queue_size=10)
-        self.ts.registerCallback(self.sync_callback)
+        # **The newest ready depth frame, never a queue of them** (_take_ready). A frame
+        # that waited while the one before it was planned is planned on a world that has
+        # moved on, and once the loop runs near the frame period a FIFO keeps every frame
+        # waiting about two loops. Depth one: what arrives during a loop replaces what
+        # the middleware holds, so the next one taken is the newest.
+        #
+        # **Planned on its own thread (plan_forever), never in a callback.** On the
+        # executor's one thread a loop holds every subscription for its length, and a
+        # queue that falls behind -- the detector masks -- never catches up: each loop
+        # plans whatever older frame the late inputs complete. The callbacks only file
+        # their inputs, under _inputs, which also guards _masks.
+        self._inputs = threading.Condition()
+        self._pending = {}
+        self._poses = {}
+        self.create_subscription(Image, '/slam/depth', self._on_depth, QoSProfile(
+            history=HistoryPolicy.KEEP_LAST, depth=1, reliability=ReliabilityPolicy.RELIABLE))
+        self.create_subscription(Odometry, '/slam/odometry_visual', self._on_pose, QoSProfile(
+            history=HistoryPolicy.KEEP_LAST, depth=10, reliability=ReliabilityPolicy.RELIABLE))
         self.camerainfo_sub = self.create_subscription(CameraInfo, '/camera/camera/infra2/camera_info', self.info_callback, 10)
 
         self.resolution = 0.05
@@ -1050,72 +1015,87 @@ class PlanningNode(Node):
         # Derive the grid's z extent and vertical offset from the obstacle band so
         # the grid covers exactly [robot_z_bottom, robot_z_top] relative to the camera.
         z_layers = int(round((self.obstacle_config.robot_z_top - self.obstacle_config.robot_z_bottom) / self.resolution))
-        self.grid_shape = (100, 100, z_layers)
+        # The local grid's side (m), and how far (m) ahead of the camera, along its heading,
+        # its centre sits: 5 m and 1.0 is 3.5 m ahead and 1.5 m behind. Centred, the grid
+        # holds only half the 5 m the camera sees ahead; off centre, a turn about gives up
+        # what was more than 1.5 m behind. The defaults are the robot's.
+        self.declare_parameter('local_grid_m', ROBOT_CONFIG.local_grid_m)
+        self.declare_parameter('local_grid_ahead_m', ROBOT_CONFIG.local_grid_ahead_m)
+        self._grid_ahead_m = float(self.get_parameter('local_grid_ahead_m').value)
+        cells = int(round(float(self.get_parameter('local_grid_m').value) / self.resolution))
+        self.grid_shape = (cells, cells, z_layers)
         self.z_grid_drop = -(self.obstacle_config.robot_z_top + self.obstacle_config.robot_z_bottom) / 2
 
         self.origin = np.array(self.grid_shape) * self.resolution / -2.
         self.step = 4
-        self._traj_dt = 0.1  # matches generate_trajectory_library_3d / vocab dt
+        self._traj_dt = 0.1
+        # Detector masks feed the layers' dynamic layer.
+        self.declare_parameter('dynamic_mask_topic', '/object_detection/instance_mask')
+        self.declare_parameter('dynamic_detections_topic', '/object_detection/detections')
+        # Classes that walk (dynamic, never settled into the static layer) and that are
+        # moved and left (dynamic, settled once they stay put): mover_classes' table.
+        self.declare_parameter('mover_classes', mover_class_names())
+        self.declare_parameter('parkable_classes', parkable_class_names())
+        # Keep trajectories off where mover_node's movers will be (SCAN's movers' term and the
+        # movers' check).
+        self.declare_parameter('track_movers', True)
+        # The only planner and grid there are. Still declared, so that a launch asking for
+        # another one fails here instead of quietly running these.
+        self.declare_parameter('local_planner', 'scan')
+        self.declare_parameter('occupancy_model', 'layers')
+        for name, only in (('local_planner', 'scan'), ('occupancy_model', 'layers')):
+            if str(self.get_parameter(name).value) != only:
+                raise ValueError(f'{name} {self.get_parameter(name).value!r}: only {only!r}')
 
-        # --- Speed scaling by forward clearance (with reaction-latency compensation) ---
-        # Peak forward speed is modulated per cycle by the free space ahead: the open-space
-        # TARGET in tight spots creeps to vx_min (this also subsumes the old openness prior).
-        # The open target itself is the capture-speed prior (see _open_target_speed) when
-        # available, else vx_max -- so vx_max is the no-capture fallback, NOT the ceiling;
-        # the prior may raise the target above it, up to vx_hard_max (hardware absolute).
-        # Depth latency (~100ms) + raycast makes the effective clearance smaller than
-        # measured, so the schedule discounts it by v*t_react (see _speed_from_clearance).
-        self.declare_parameter('vx_max', 0.6)        # open-space target when NO capture prior (fallback)
-        self.declare_parameter('vx_hard_max', 1.0)   # absolute forward-speed ceiling (hardware)
-        self.declare_parameter('vx_min', 0.2)        # creep speed in tight space (m/s)
-        self.declare_parameter('clear_c0_m', 0.35)   # net clearance <= this -> only vx_min
-        # cmd_vel_control brakes at 0.6 m/s^2, so the ramp has to be long enough for it:
-        # from 1.0 m/s down to vx_min the linear schedule needs clear_open_m >= ~1.7.
-        self.declare_parameter('clear_open_m', 1.8)  # net clearance >= this -> full open target
-        # The front face sits ~2.5 m behind the grid's forward edge.
-        self.declare_parameter('clear_scan_m', 2.4)  # forward clearance scan cap (m)
-        self.declare_parameter('t_react_s', 0.2)     # perception+plan latency (s)
-        # Lateral-acceleration cap, vx*omega (m/s^2). Binds only above
-        # max_lat_acc/max_angular_vel; below that the omega range is unchanged. 1e9 is
-        # no cap: a fast row may turn at the full rate, so a turn costs no speed.
-        self.declare_parameter('traj_max_lat_acc', 1e9)
-        # Speed a turning row gives up, at the full turn rate: it drives at
-        # (1 - this) of its speed there, and proportionally less off it. A turn taken
-        # at the straight-line speed swings the footprint wide of the arc it plans.
-        self.declare_parameter('traj_turn_slowdown', 0.0)
-        # Extra per-frame decay on cells under the footprint, on top of the global 0.99.
-        self.declare_parameter('footprint_decay', 0.9)
-        self._vx_max = float(self.get_parameter('vx_max').value)
-        self._vx_hard_max = float(self.get_parameter('vx_hard_max').value)
-        self._vx_min = float(self.get_parameter('vx_min').value)
-        self._clear_c0_m = float(self.get_parameter('clear_c0_m').value)
-        self._clear_open_m = float(self.get_parameter('clear_open_m').value)
-        self._clear_scan_m = float(self.get_parameter('clear_scan_m').value)
-        self._t_react_s = float(self.get_parameter('t_react_s').value)
-        self._traj_max_lat_acc = float(self.get_parameter('traj_max_lat_acc').value)
-        self._traj_turn_slowdown = float(self.get_parameter('traj_turn_slowdown').value)
-        self._footprint_decay = float(self.get_parameter('footprint_decay').value)
-
-        # Collision is checked over the WHOLE 3 s rollout, as upstream does. A
-        # receding-horizon "commit" window was tried here -- checking only ~0.8 m ahead
-        # so a distant wall could not veto a trajectory whose near segment is clear --
-        # but it let the planner commit to trajectories it had not fully vetted, and the
-        # freeze it was meant to prevent turned out to have other causes.
-
-        self.occupancy_grid = np.zeros(self.grid_shape)
+        # The grid: scan_grid's per-voxel vote (SCAN-Planner's log-odds, a voxel unknown until
+        # a ray touches it) plus a dynamic layer fed by the segmentation masks; no global decay.
+        self._occupancy_grid = None
+        self._layers = ScanGrid(self.grid_shape, self.resolution)
+        self._cols = None       # the layers' grid by column since the last update (_layer_columns)
+        self._travel_m, self._last_cam_xyz = 0.0, None   # the layers' backstop odometer
+        # mover_node's newest MoversFrame, None without one; and the frame time being planned.
+        self._track_movers = bool(self.get_parameter('track_movers').value)
+        self._movers, self._plan_now = None, None
+        self.create_subscription(String, MOVERS_TOPIC, self._on_movers, 10)
+        # SCAN-Planner's B-spline local trajectory, with rebound. Imported here, not at the
+        # top: build_map_node imports this module for run_raycasting_loopy, without the bind.
+        from tinynav import tinynav_scan_bind
+        self._scan = tinynav_scan_bind
+        # The B-spline driven (ctrl, ts, duration, its clock t, the stamp it was read at, where
+        # it started, its target), a back-off under way (stamp, rows), and since when the robot
+        # has stood.
+        self._scan_traj, self._scan_back, self._scan_still = None, None, None
+        self._scan_raised = {}      # _scan_relief's raise per grid while the body stays pressed
+        # Plans failed in a row (continuous_failures_count_): the random first guess's spread.
+        self._scan_fails = 0
+        # What cmd_vel_control said last about turning in place first: (frozen, monotonic s).
+        self._scan_frozen = (False, 0.0)
+        self._scan_dense = None
+        self.dense_pub = self.create_publisher(Path, '/planning/trajectory_dense', 10)
+        self.create_subscription(Bool, '/planning/execution_frozen',
+                                 lambda m: setattr(self, '_scan_frozen', (bool(m.data), time.monotonic())), 10)
+        from vision_msgs.msg import Detection2DArray
+        movers, parkables = (list(self.get_parameter(n).value) for n in ('mover_classes', 'parkable_classes'))
+        self._masks = DetectionMasks(movers, parkables,
+                                     min_scores={n: class_spec(n).min_score for n in movers + parkables})
+        # Every mask, not the last few: a frame _take_ready is waiting on must find its
+        # own, and a short queue drops it while the executor is busy. Filing one is cheap
+        # (DetectionMasks builds a group image only for the frame planned).
+        self.create_subscription(Image, str(self.get_parameter('dynamic_mask_topic').value),
+                                 self._on_instance_mask, 10)
+        self.create_subscription(Detection2DArray,
+                                 str(self.get_parameter('dynamic_detections_topic').value),
+                                 self._on_detections, 10)
         self.K = None
         self.baseline = None
-        self.last_param = (0.0, 0.0)  # (vx, omega) of the last selected trajectory
-        self._last_yaw = 0.0  # its first step's world yaw rate
-        self._turn_heading = None  # world heading the last choice turns to, if a turn row
 
         self.create_subscription(Odometry, '/control/target_pose', self.target_pose_callback, 10)
         self.target_pose = None
 
         self.poi_change_sub = self.create_subscription(Odometry, "/mapping/poi_change", self.poi_change_callback, 10)
 
-        # map_node's global plan already avoids static obstacles by construction --
-        # DWA scoring below just needs it as two queryable maps (build_route_fields).
+        # map_node's global plan: SCAN's local target runs along it, and strict follow reads
+        # it as queryable maps (build_route_fields).
         self._tf_buffer = Buffer()
         self._tf_listener = TransformListener(self._tf_buffer, self)
         self.global_route_sub = self.create_subscription(
@@ -1142,18 +1122,6 @@ class PlanningNode(Node):
         self._climb_stamp_ns = None
         self.create_subscription(PointCloud, '/planning/climb_region',
                                  self.climb_region_callback, 10)
-
-        # Capture-speed prior on /planning/speed_cap (tinynav-pilot's path_prior plugin):
-        # the operator's local speed (m/s) near the robot, already times the capture-speed
-        # gain. It IS the open-space target speed, clamped to [vx_min,
-        # vx_hard_max] -- so it may raise the target above vx_max where the operator
-        # went fast, never past the hardware ceiling. NaN (off-path / unknown) or a
-        # stale stream -> fall back to vx_max.
-        self.declare_parameter('speed_cap_ttl_s', 2.0)
-        self._speed_cap_ttl_ns = int(float(self.get_parameter('speed_cap_ttl_s').value) * 1e9)
-        self._speed_cap = None
-        self._speed_cap_stamp_ns = None
-        self.create_subscription(Float32, '/planning/speed_cap', self.speed_cap_callback, 10)
 
         # Strict follow, a per-map flag the agent side sends (tinynav-pilot sends it at
         # 1 Hz for the loaded map): when the route to the carrot is blocked the robot
@@ -1222,10 +1190,6 @@ class PlanningNode(Node):
         # At a cost independent of how many points came in.
         return distance_transform_edt(~seeds) <= self._climb_region_cells
 
-    def speed_cap_callback(self, msg):
-        self._speed_cap = float(msg.data)
-        self._speed_cap_stamp_ns = self.get_clock().now().nanoseconds
-
     def stop_pose_callback(self, msg):
         self._stop_xy = np.array([msg.pose.pose.position.x, msg.pose.pose.position.y])
         self._stop_stamp_ns = self.get_clock().now().nanoseconds
@@ -1255,8 +1219,9 @@ class PlanningNode(Node):
 
     def _refresh_footprint_scale(self):
         """Switch to the factors footprint_scale_in_use picks now, direction by
-        direction, if any is another one. Callbacks run one at a time on this node's
-        executor, so a switch lands between planning cycles, never inside one."""
+        direction, if any is another one. It runs on the executor and the planning on its
+        own thread (plan_forever), so a switch can land inside a frame: that one frame may
+        read both outlines, and the next reads the new one throughout."""
         rig = ROBOT_CONFIG.footprint_scale
         scale, from_map = [], []
         for i, d in enumerate(FOOTPRINT_SCALE_DIRECTIONS):
@@ -1280,26 +1245,20 @@ class PlanningNode(Node):
 
     def _use_footprint_scale(self, scale):
         """Check collision over the body times `scale` (front, rear, width). The outline
-        is computed here, once per change: the lattice, the body hits, the front
-        clearance, the half-width band and the decay under the body all read
-        _collision_fp each cycle, and the njit scorer takes it as arguments, so nothing
-        is rebuilt or recompiled."""
+        and its circles are computed here, once per change: SCAN's body, its circles and
+        their margin, the scorer, strict follow's half-width and the cells cleared under
+        the body all read _collision_fp / _circles each frame, and SCAN and the njit scorer
+        take them as arguments, so nothing is rebuilt or recompiled."""
         self._footprint_scale_in_use = tuple(float(f) for f in scale)
         self._collision_fp = replace(ROBOT_CONFIG, footprint_scale=self._footprint_scale_in_use
                                      ).collision_footprint()
+        self._circles = circles_over(*self._collision_fp, ROBOT_CONFIG.body_circles)
 
-    def _open_target_speed(self):
-        """Open-space target forward speed: the gained capture-speed prior when a
-        fresh, finite value is available, else vx_max
-        (the no-capture fallback). Clamped to [vx_min, vx_hard_max] -- the prior may
-        raise the target above vx_max but never past the hardware ceiling."""
-        # _signal_fresh short-circuits on a never-received (None) stamp, so a fresh
-        # stamp implies _speed_cap was set -> the isfinite guard is safe.
-        if (self._signal_fresh(self._speed_cap_stamp_ns, self._speed_cap_ttl_ns)
-                and np.isfinite(self._speed_cap)):
-            return float(np.clip(self._speed_cap,
-                                 self._vx_min, self._vx_hard_max))
-        return self._vx_max
+    def _circle_margin(self):
+        """scan_circle_margin over the outline in use. Read at each use, as SCAN_UNDILATED is."""
+        if not SCAN_UNDILATED:
+            return SCAN_CIRCLE_MARGIN_M
+        return scan_circle_margin(self._circles[1], self._collision_fp[2])
 
     def poi_change_callback(self, msg):
         self.target_pose = None
@@ -1315,16 +1274,6 @@ class PlanningNode(Node):
             return False
         return self.get_clock().now().nanoseconds - stamp_ns <= window_ns
 
-    def _speed_from_clearance(self, clearance_m, v_prev, v_open):
-        """Linear peak-speed schedule from forward clearance, discounted for reaction
-        latency (the robot travels ~v_prev*t_react before a new command takes effect).
-        net clearance <= clear_c0_m -> vx_min; >= clear_open_m -> v_open; linear between.
-        v_open is the open-space target (capture-speed prior or vx_max fallback)."""
-        c_eff = max(0.0, clearance_m - v_prev * self._t_react_s)
-        # np.interp saturates to the endpoints outside [clear_c0_m, clear_open_m].
-        return float(np.interp(c_eff, [self._clear_c0_m, self._clear_open_m],
-                               [self._vx_min, v_open]))
-
     def _on_global_route(self, msg: Path):
         self._global_route_map_xy = (
             np.array([[p.pose.position.x, p.pose.position.y] for p in msg.poses])
@@ -1337,23 +1286,15 @@ class PlanningNode(Node):
     PATH_POSE_STRIDE = 10
 
     def publish_selected_path(self, trajectories, indices, header):
-        path = Path()
-        path.header = header
-        path.header.frame_id = "world"
-        for i in indices:
-            for j in range(0, len(trajectories[i]), self.PATH_POSE_STRIDE):
-                x, y, z, qx, qy, qz, qw = trajectories[i][j]
-                pose = PoseStamped()
-                pose.header = header
-                pose.pose.position.x = x
-                pose.pose.position.y = y
-                pose.pose.position.z = z
-                pose.pose.orientation.x = qx
-                pose.pose.orientation.y = qy
-                pose.pose.orientation.z = qz
-                pose.pose.orientation.w = qw
-                path.poses.append(pose)
-        self.path_pub.publish(path)
+        poses = np.concatenate([trajectories[i][::self.PATH_POSE_STRIDE] for i in indices])
+        self._path_msg = path_of(poses, header, getattr(self, '_path_msg', None))
+        self.path_pub.publish(self._path_msg)
+
+    def _no_route_fields(self, shape):
+        """build_route_fields' maps for no route, for `shape`; built once."""
+        if getattr(self, '_no_route', None) is None or self._no_route[0].shape != tuple(shape):
+            self._no_route = build_route_fields([], shape, self.origin, self.resolution)
+        return self._no_route
 
     def _route_in_world(self):
         """The cached global route (map frame) transformed into this node's world/odom
@@ -1383,71 +1324,6 @@ class PlanningNode(Node):
         """World control-center position derived from camera pose T_cam->world."""
         return T[:3, 3] - T[:3, :3] @ ROBOT_CONFIG.cam_offset_3d
 
-    def _footprint_hits(self, T, obstacle_mask):
-        """Which footprint samples are standing on obstacle cells, as body-frame
-        (forward, left) offsets. Sampled on the same lattice
-        `score_trajectories_by_ESDF` scores with, so the decision below and the
-        scores it is reacting to cannot disagree about where the robot is.
-
-        **This is what tells a wedged robot from an uninformative score.** When a
-        cell under the body is an obstacle, EVERY trajectory is inf -- forward,
-        reverse and standing still alike -- so the scores say nothing about which
-        way is out. When the body is clear, "everything collides" really does mean
-        the blockage is ahead along the rollouts.
-        """
-        center = self.camera_to_robot_center(T)
-        fwd = T[:3, :3] @ np.array([0.0, 0.0, 1.0])
-        n = (fwd[0] ** 2 + fwd[1] ** 2) ** 0.5
-        fx, fy = (fwd[0] / n, fwd[1] / n) if n > 1e-6 else (1.0, 0.0)
-        lx, ly = -fy, fx
-        fl, rl, hw = self._collision_fp
-        off_fwd, off_lat = footprint_lattice(fl, rl, hw, ROBOT_CONFIG.safety_radius)
-        rows, cols = obstacle_mask.shape
-        hits = []
-        for k in range(len(off_fwd)):
-            x = center[0] + fx * off_fwd[k] + lx * off_lat[k]
-            y = center[1] + fy * off_fwd[k] + ly * off_lat[k]
-            xi = int((x - self.origin[0]) / self.resolution)
-            yi = int((y - self.origin[1]) / self.resolution)
-            if 0 <= xi < rows and 0 <= yi < cols and obstacle_mask[xi, yi]:
-                hits.append((float(off_fwd[k]), float(off_lat[k])))
-        return hits, len(off_fwd)
-
-    @staticmethod
-    def _hits_report(hits, n_samples):
-        """The hits as a log fragment. A real obstacle is a blob against one part
-        of the body; the phantom cells odometry drift smears in are scattered
-        singles, so where they are is the reading that matters."""
-        if not hits:
-            return f'body_hits=0/{n_samples}'
-        where = ' '.join(f'({f:+.2f},{l:+.2f})' for f, l in hits[:8])
-        return (f'body_hits={len(hits)}/{n_samples} at {where}'
-                + (' ...' if len(hits) > 8 else ''))
-
-    def _front_obstacle_dist(self, T, obstacle_mask, max_dist=0.5):
-        """Distance from the robot's front face to the nearest obstacle in the forward corridor.
-        Scans start at the front face so the returned value matches physical clearance.
-        The face and the corridor are the collision footprint's: the speed schedule and
-        the reverse gate read this, and both have to agree with what the rows are
-        checked against."""
-        center = self.camera_to_robot_center(T)
-        fwd = T[:3, :3] @ np.array([0.0, 0.0, 1.0])
-        n = (fwd[0] ** 2 + fwd[1] ** 2) ** 0.5
-        fx, fy = (fwd[0] / n, fwd[1] / n) if n > 1e-6 else (1.0, 0.0)
-        lx, ly = -fy, fx
-        fl, _, hw = self._collision_fp
-        rows, cols = obstacle_mask.shape
-        steps = int(max_dist / self.resolution) + 1
-        for step in range(steps):
-            d_from_face = step * self.resolution
-            d_from_center = fl + d_from_face
-            for w in (-hw, 0.0, hw):
-                xi = int((center[0] + fx * d_from_center + lx * w - self.origin[0]) / self.resolution)
-                yi = int((center[1] + fy * d_from_center + ly * w - self.origin[1]) / self.resolution)
-                if 0 <= xi < rows and 0 <= yi < cols and obstacle_mask[xi, yi]:
-                    return d_from_face
-        return max_dist + 1.0
-
     def publish_obstacle_mask(self, mask, stamp):
         msg = OccupancyGrid()
         msg.header = Header()
@@ -1460,85 +1336,726 @@ class PlanningNode(Node):
         msg.info.origin.position.y = self.origin[1]
         msg.info.origin.position.z = self.origin[2] + self.grid_shape[2] * self.resolution / 2
         msg.info.origin.orientation.w = 1.0
+        # The bytes as they are: a list of 12 100 ints costs rclpy milliseconds a frame to convert.
         msg.data = array.array('b', np.where(mask, 100, 0).astype(np.int8).ravel(order="F").tobytes())
         self.obstacle_mask_pub.publish(msg)
 
 
-    def update_occupancy_grid(self, depth, T, fx, fy, cx, cy):
+    def _grid_center(self, T):
+        """Where the local grid's centre belongs for the camera pose `T`: below the camera by
+        z_grid_drop, local_grid_ahead_m ahead of it along its level heading."""
+        c = T[:3, 3] - np.array([0.0, 0.0, self.z_grid_drop])
+        fwd = T[:3, :3] @ np.array([0.0, 0.0, 1.0])
+        n = float(np.hypot(fwd[0], fwd[1]))
+        if self._grid_ahead_m and n > 1e-6:
+            c[:2] += self._grid_ahead_m * fwd[:2] / n
+        return c
+
+    @property
+    def occupancy_grid(self):
+        """The 3D grid, float64 in grid order: ScanGrid.fused(), built on the first read after
+        an update. The planner reads the columns (_layer_columns); only the 3D topic and tests
+        read this."""
+        if self._occupancy_grid is None:
+            self._occupancy_grid = self._layers.fused()
+        return self._occupancy_grid
+
+    def _on_instance_mask(self, msg):
+        mask = self.bridge.imgmsg_to_cv2(msg, 'mono8')
+        with self._inputs:
+            self._masks.add_mask(msg.header.stamp.sec * 1_000_000_000 + msg.header.stamp.nanosec,
+                                 mask)
+            self._inputs.notify()
+
+    def _on_detections(self, msg):
+        st = msg.header.stamp
+        dets = [d for d in msg.detections if d.results and d.id.isdigit()]
+        classes = {int(d.id): d.results[0].hypothesis.class_id for d in dets}
+        scores = {int(d.id): d.results[0].hypothesis.score for d in dets}
+        with self._inputs:
+            self._masks.add_classes(st.sec * 1_000_000_000 + st.nanosec, classes, scores)
+            self._inputs.notify()
+
+    def update_occupancy_grid(self, depth, T, fx, fy, cx, cy, now=None):
+        """Fold one depth frame into the grid: the grid recentred, the frame cast into the
+        ScanGrid and voted, the body's cells cleared, and the grid reduced to the columns
+        everything downstream reads, about this frame's camera height. That reduction is
+        also what applies the travel backstop each frame. `now` (s) is the frame's stamp,
+        which times the dynamic voxels; the node clock when None."""
+        if now is None:
+            now = self.get_clock().now().nanoseconds / 1e9
         center = self.origin + np.array(self.grid_shape) * self.resolution / 2
-        robot_pos = T[:3, 3]
-        target_center = robot_pos - np.array([0.0, 0.0, self.z_grid_drop])
-        delta = target_center - center
-        if np.linalg.norm(delta) > .1:
-            new_center = target_center
-            new_origin = new_center - np.array(self.grid_shape) * self.resolution / 2
-            self.occupancy_grid, self.origin = roll_occupancy_grid(self.occupancy_grid, self.origin, new_origin, self.resolution)
-        new_occ = run_raycasting_loopy(depth, T, self.grid_shape, fx, fy, cx, cy, self.origin, self.step, self.resolution)
-        self.occupancy_grid *= 0.99
-        # The camera cannot see under the body, so no ray ever clears those cells;
-        # decay them faster, but not to zero at once, so a real obstacle there still reads.
-        # "Under the body" is the collision footprint: with footprint_scale < 1 the robot
-        # is let closer to an obstacle than its outline, and decaying the whole outline
-        # would fade a door frame it is squeezing past while it is still beside it.
-        center = self.camera_to_robot_center(T)
+        target_center = self._grid_center(T)
+        if np.linalg.norm(target_center - center) > .1:
+            new_origin = target_center - np.array(self.grid_shape) * self.resolution / 2
+            shift = np.round((new_origin - self.origin) / self.resolution).astype(int)
+            if np.any(shift != 0):
+                self._layers.roll(shift)
+                self.origin = self.origin + shift * self.resolution
+        with self._inputs:
+            groups = self._masks.groups_at(int(round(now * 1e9)), depth.shape)
+            mismatch, self._masks.shape_mismatch = self._masks.shape_mismatch, None
+        if mismatch:
+            self.get_logger().warning(f'instance masks are {mismatch[0]}, depth {mismatch[1]}: the dynamic '
+                                      'layer gets no mask', throttle_duration_sec=MOVERS_WARN_S)
+        K = np.array([[fx, 0.0, cx], [0.0, fy, cy], [0.0, 0.0, 1.0]])
+        with Timer(text="[grid cast] Elapsed time: {milliseconds:.0f} ms"):
+            touched = self._layers.cast(depth, T, K, self.origin, self.step, groups)
+        z_rel = self.origin[2] + (np.arange(self.grid_shape[2]) + 0.5) * self.resolution - T[2, 3]
+        slab = z_rel < self.obstacle_config.robot_z_bottom + FLOOR_SLAB_M
+        # A non-finite position would make the odometer NaN for good, and the backstop with it.
+        if np.isfinite(T[:3, 3]).all():
+            if self._last_cam_xyz is not None:
+                self._travel_m += float(np.linalg.norm(T[:3, 3] - self._last_cam_xyz))
+            self._last_cam_xyz = T[:3, 3].copy()
+        with Timer(text="[grid update] Elapsed time: {milliseconds:.0f} ms"):
+            self._layers.update(touched, depth, T, K, self.origin, now, slab,
+                                have_mask=groups is not None, travel=self._travel_m)
         fwd = T[:3, :3] @ np.array([0.0, 0.0, 1.0])
         n = np.hypot(fwd[0], fwd[1])
         if n > 1e-6:
-            under = footprint_cells(self.grid_shape[:2], self.origin, self.resolution, center[:2],
-                                    fwd[:2] / n, *self._collision_fp)
-            self.occupancy_grid[under] *= self._footprint_decay
-        self.occupancy_grid += new_occ
-        self.occupancy_grid = np.clip(self.occupancy_grid, -0.2, 0.2)
+            under = footprint_cells(self.grid_shape[:2], self.origin, self.resolution,
+                                    self.camera_to_robot_center(T)[:2], fwd[:2] / n,
+                                    *self._collision_fp)
+            self._layers.clear_under(under)
+        self._occupancy_grid, self._cols = None, None
+        with Timer(text="[grid columns] Elapsed time: {milliseconds:.0f} ms"):
+            self._layer_columns(T[2, 3])
+
+    def _layer_columns(self, robot_z=None):
+        """The layers' grid reduced per column (ScanGrid.columns), once per update: the
+        obstacle band about `robot_z`, or, when None, whichever band this update's was
+        reduced for -- known and dynamic do not depend on it."""
+        band = None if robot_z is None else obstacle_band(
+            self._layers.shape[2], self.origin, self.resolution, robot_z, self.obstacle_config)
+        cols = self._cols
+        if cols is None or (band is not None and band != (cols.z_lo, cols.z_hi)):
+            self._cols = self._layers.columns(*(band or (0, 0)), self.obstacle_config.occ_threshold)
+        return self._cols
+
+    def _scan_frame(self, header, T, init_p, obstacle_mask, body, target, route_blocked, rem_here, has_route,
+                    follow, checks):
+        """The frame once the maps are built: the trajectory to drive (_plan_scan), or standing
+        still -- the route blocked, or arrived -- published, logged, and sent to the gate topic."""
+        now = header.stamp.sec + header.stamp.nanosec * 1e-9
+        theta0 = float(np.arctan2(body[3][1], body[3][0]))
+        n = PLAN_STEPS
+        here_arrived = (ROBOT_CONFIG.arrival_distance(T, target) < ARRIVE_M
+                        and (not has_route or rem_here <= self.route_terminal_band))
+        stopped = False
+        if route_blocked or here_arrived:
+            row = np.repeat(pose7_from(init_p[None, :2], [theta0], init_p[2])[None], n, axis=1)
+            p, said = np.zeros((1, 3)), 'scan=stand (' + ('blocked' if route_blocked else 'arrived') + ')'
+            self._scan_traj = self._scan_back = None
+            # Standing is what the controller tracks too: the last frame's dense trajectory
+            # sent again would keep it driving that one.
+            self._scan_dense = row
+        else:
+            with Timer(text="[scan] Elapsed time: {milliseconds:.0f} ms"):
+                row, p, said, stopped = self._plan_scan(init_p, theta0, obstacle_mask, body, target, n, now,
+                                                        checks)
+            said = 'scan=' + said
+        if stopped:
+            # The words log counters read a standstill by.
+            frame_log('WARN', f'All trajectories in collision. {said}')
+        frame_log('INFO', f'sel vx={p[0, 0]:.2f} omega={p[0, 1]:.2f} omega2={p[0, 2]:.2f} '
+                          f'fwd_ok={int(not stopped)} should_reverse=False '
+                          f'follow={follow} mover_refused=0 {said}')
+        with self._inputs:
+            frame = self._movers
+        confirmed = [] if frame is None else [m for m in frame.movers if m.confirmed]
+        if confirmed:
+            frame_log('INFO', 'movers ' + ' '.join(
+                f'{m.id}:{m.cls}:{m.x:.2f},{m.y:.2f},{m.vx:.2f},{m.vy:.2f},{m.age:.1f}' for m in confirmed))
+        self.gate_pub.publish(String(data=json.dumps({
+            'should_reverse': False,
+            'fwd_ok': int(not stopped),
+            'turn_ok': 0,
+            'rev_ok': 0,
+            'n_traj': 1,
+            'sel_vx': round(float(p[0, 0]), 3),
+            'sel_omega': round(float(p[0, 1]), 3),
+            'follow': follow,
+        })))
+        self.publish_selected_path(row, [0], header)
+        if self._scan_dense is not None:
+            self._dense_msg = path_of(self._scan_dense[0], header, getattr(self, '_dense_msg', None))
+            self.dense_pub.publish(self._dense_msg)
+
+    def _scan_rows(self, traj, t, init_p, theta0, num_steps):
+        """(rows (1, num_steps, 7), turn (rad), dense (1, num_steps, 7)): the B-spline `traj` from
+        its time `t` every traj_dt, held at its end. `dense` is it as cmd_vel_control tracks it:
+        each pose where the trajectory is, facing SCAN_LOOK_S on along it, else along its
+        velocity, else as the pose before (the first: the robot). `rows` is that from the robot
+        as it stands, what the checks hold it to; `turn` the controller's first heading off
+        the robot's."""
+        look = int(round(SCAN_LOOK_S / self._traj_dt))
+        times = t + np.arange(num_steps + look) * self._traj_dt
+        pos, vel, _ = self._scan.evaluate(traj['ctrl'], traj['ts'], np.minimum(times, traj['duration']))
+        heads = np.empty(num_steps)
+        h = theta0
+        for k in range(num_steps):
+            d = pos[k + look] - pos[k]
+            if np.hypot(*d) > 0.01:
+                h = np.arctan2(d[1], d[0])
+            elif np.hypot(*vel[k]) > 0.01:
+                h = np.arctan2(vel[k, 1], vel[k, 0])
+            heads[k] = h
+        dense = pose7_from(pos[:num_steps], heads, init_p[2])[None]
+        rows = dense.copy()
+        rows[0, 0] = pose7_from(init_p[None, :2], [theta0], init_p[2])[0]
+        turn = float(np.arctan2(np.sin(heads[0] - theta0), np.cos(heads[0] - theta0)))
+        return rows, turn, dense
+
+    def _scan_executed(self, row, theta0):
+        """The pose rows `row` (1, S, 7) as cmd_vel_control drives them from the heading `theta0`:
+        each traj_dt it turns toward the row's heading there by SCAN_KP_YAW times the error, at
+        most its yaw-rate limit, and past SCAN_HEADING_THRESHOLD it turns where it stands while
+        the row's clock waits. (1, S', 7), S' at most 2 S.
+
+        **The body is where the controller puts it, not where the rows face.** A trajectory
+        that bends faster than the robot can turn leaves its heading behind, and the controller
+        then turns in place mid-way, sweeping what no row of the trajectory covers."""
+        out_p, out_h = controller_drive(
+            np.ascontiguousarray(row[0, :, :2]), np.ascontiguousarray(heading_of_pose7(row[0].T)), float(theta0),
+            SCAN_KP_YAW, SCAN_HEADING_THRESHOLD, min(SCAN_MAX_VYAW, ROBOT_CONFIG.max_angular_vel), self._traj_dt)
+        return pose7_from(out_p, out_h, row[0, 0, 2])[None]
+
+    def _scan_refusal(self, row, turn, init_p, theta0, ESDF_map, ESDF_back, path_dist_map, remaining_map,
+                      route_heading_map, target, has_route):
+        """What refuses the pose rows `row` (1, S, 7) -- the turn in place by `turn` (rad) when
+        it is over SCAN_TURN_CHECK_RAD, and the rows both as they face and as the controller
+        drives them (_scan_executed): the footprint on the ESDF and the movers' hard check -- or
+        None; and the rows' params."""
+        d = row[0, 1, :2] - row[0, 0, :2]
+        fwd = np.array([np.cos(theta0), np.sin(theta0)])
+        h = np.unwrap(heading_of_pose7(row[0, :2].T))
+        p = np.array([[float(d @ fwd) / self._traj_dt, (h[1] - h[0]) / self._traj_dt, (h[1] - h[0]) / self._traj_dt]])
+        checks = (ESDF_map, path_dist_map, remaining_map, route_heading_map, target, has_route, ESDF_back)
+        if abs(turn) > SCAN_TURN_CHECK_RAD:
+            # A B2's body sweeps 0.6 m about its centre: the turn is checked as rows of its own.
+            angles = theta0 + np.linspace(0.0, turn, max(2, int(np.ceil(abs(turn) / 0.1)) + 1))
+            spin = _hold_to(pose7_from(np.repeat(init_p[None, :2], len(angles), axis=0), angles, init_p[2])[None],
+                            row.shape[1])
+            tp = np.array([[0.0, np.sign(turn), np.sign(turn)]])
+            if not np.isfinite(self.score_trajectories(spin, tp, *checks)[0][0]):
+                return 'turn collides', p
+            if self.mover_costs(spin, tp, np.ones(1, dtype=bool))[0][0]:
+                return 'turn movers', p
+        # Both at once, held to one length: the movers' check looks MOVER_HORIZON_S ahead only.
+        driven = self._scan_executed(row, theta0)
+        n = max(row.shape[1], driven.shape[1])
+        both = np.concatenate([_hold_to(row, n), _hold_to(driven, n)])
+        p2 = np.repeat(p, 2, axis=0)
+        if not np.isfinite(self.score_trajectories(both, p2, *checks)[0]).all():
+            return 'collides', p
+        if self.mover_costs(both, p2, np.zeros(2, dtype=bool))[0].any():
+            return 'movers', p
+        return None, p
+
+    def _on_movers(self, msg):
+        frame = decode_movers(msg.data)
+        with self._inputs:
+            self._movers = frame
+
+    def _mover_forecast(self, times, now=None):
+        """(centres (K, S, 2), radii (K, S)) of the newest movers' discs at `times` (S,) s after
+        `now` (s; when None, the last planned frame's, or the movers' own stamp before the first frame).
+        Empty (K = 0) when there are no movers, track_movers is off, or they are LOST_HOLD_S from `now`
+        either way: a mover_node that stopped publishing leaves nothing, not a mover walking on for
+        ever, and a looped bag's start is not planned around the movers of its end."""
+        times = np.asarray(times, dtype=np.float64)
+        with self._inputs:
+            frame = self._movers
+        if now is None:
+            now = self._plan_now
+        if frame is not None and now is None:
+            now = frame.stamp
+        empty = np.zeros((0, len(times), 2)), np.zeros((0, len(times)))
+        if not self._track_movers:
+            return empty
+        if frame is None or abs(now - frame.stamp) > LOST_HOLD_S:
+            self.get_logger().warning(
+                f'track_movers is on but no {MOVERS_TOPIC} frame within {LOST_HOLD_S} s of the plan: '
+                'is mover_node running? Movers are not avoided', throttle_duration_sec=MOVERS_WARN_S)
+            return empty
+        return forecast(frame.movers, times, now - frame.stamp)
+
+    def _scan_movers(self):
+        """(times (S,), centres (K, S, 2), radii (K, S)): the movers' forecasts every traj_dt over
+        MOVER_HORIZON_S from the frame being planned, for the movers' term."""
+        times = np.arange(0.0, MOVER_HORIZON_S + 1e-9, self._traj_dt)
+        centres, radii = self._mover_forecast(times)
+        return times, np.ascontiguousarray(centres, dtype=np.float64), np.ascontiguousarray(radii, dtype=np.float64)
+
+    def _scan_relief(self, obstacle_mask, body, checks):
+        """(checks, sdf, way_sdf) where the body stands pressed into what it is held to:
+        _scan_refusal's map arguments and the planner's signed distance raised by its own
+        shortfall (start_relief) -- the footprint's on the dilated mask and on the seen cells,
+        the circles' by SCAN_CIRCLE_MARGIN_M on the planner's -- and the planner's raised by the cap
+        itself, for the A* way (reach) alone: a long body leaving a wall it lies along swings
+        its tail in first, which the trajectory may do by a little and an eight-way grid
+        search only by a lot. `checks` as given and None, None otherwise.
+
+        **Only a body stood still is relieved**, and only until it is clear: one driving past an
+        obstacle within its circles' bulge is also short, and relieved there it would trade the
+        dilation for nothing. Only the static obstacles are: a person (the dynamic layer's
+        cells) closing in would otherwise raise the grid round themselves frame after frame."""
+        origin, res, c, fwd, front, rear, half_w = body
+        c, fwd = np.asarray(c[:2], float), np.asarray(fwd[:2], float)
+        circ_fwd, circ_r = self._circles
+        reach = float(np.hypot(max(front, rear), half_w))
+        off_fwd, off_lat = footprint_lattice(front, rear, half_w, ROBOT_CONFIG.safety_radius)
+        foot = c + np.outer(off_fwd, fwd) + np.outer(off_lat, [-fwd[1], fwd[0]])
+        circles = c + np.outer(circ_fwd, fwd)
+
+        def cells(points):
+            i = np.floor((points[:, 0] - origin[0]) / res).astype(int)
+            j = np.floor((points[:, 1] - origin[1]) / res).astype(int)
+            inside = (i >= 0) & (i < obstacle_mask.shape[0]) & (j >= 0) & (j < obstacle_mask.shape[1])
+            return i[inside], j[inside]
+        # Pressed at all -- a circle short on the ESDF the checks use, or the footprint on a
+        # dilated cell -- before any distance transform: most frames are not.
+        if not ((checks[0][cells(circles)] + SCAN_FOOT_CLEARANCE_M < circ_r + self._circle_margin() + res).any()
+                or (checks[0][cells(foot)] < 1e-3).any()):
+            self._scan_raised = {}
+            return checks, None, None
+        if not self._scan_raised and self._scan_still is None:
+            return checks, None, None
+
+        def signed(mask):
+            return ((edt(~mask) - edt(mask)) * res).astype(np.float32)
+
+        def off_the_body(mask, plain):
+            # sdf_off_the_body, which is `plain` itself when the body stands on none of `mask`.
+            under = mask & footprint_cells(mask.shape, origin, res, c, fwd, front + res, rear + res, half_w + res)
+            return plain if not under.any() else sdf_off_the_body(mask, *body)
+
+        # What the checks keep beyond touching: the dilation the mask has (none undilated),
+        # and the footprint's clearance off it.
+        dil_cells = 0 if SCAN_UNDILATED else self.obstacle_config.dilation_cells
+        dil = dil_cells * res
+        skirt = dil + SCAN_FOOT_CLEARANCE_M
+        dyn = self.dynamic_cells()
+        if dil_cells > 0 and dyn.any():
+            dyn = dilate_cross(dyn, dil_cells)
+        dyn &= obstacle_mask
+        static = obstacle_mask & ~dyn if dyn.any() else obstacle_mask
+        people = None if static is obstacle_mask else sdf_off_the_body(dyn, *body)
+
+        def unrelieved_people(field):
+            return field if people is None or field is None else np.minimum(field, people)
+
+        # Each raise at most what it was the frame before, while the body stays pressed.
+        def cap(key, most):
+            return min(most, self._scan_raised.get(key, most))
+
+        raised = {}
+        plain = signed(static)
+        off = off_the_body(static, plain)
+        sdf, raised['circles'] = start_relief(off, plain, origin, res, c, circles, circ_r + self._circle_margin(),
+                                              cap('circles', dil + self._circle_margin()), reach, SCAN_RELIEF_M)
+        way_sdf = start_relief(off, plain, origin, res, c, circles, np.inf,
+                               cap('circles', dil + self._circle_margin()), reach, SCAN_RELIEF_M)[0] \
+            if raised['circles'] > 0.0 else off
+        foot_cap = max(0.0, skirt - SCAN_MARGIN_M)
+        f0, raised['foot'] = start_relief(off - SCAN_FOOT_CLEARANCE_M, plain - SCAN_FOOT_CLEARANCE_M, origin, res,
+                                          c, foot, 1e-3, cap('foot', foot_cap), reach, SCAN_RELIEF_M)
+        fields = [f0, checks[1]]
+        if checks[1] is not None:
+            behind = static | self.unknown_cells()
+            plain_back = signed(behind)
+            fields[1], raised['back'] = start_relief(off_the_body(behind, plain_back) - SCAN_FOOT_CLEARANCE_M,
+                                                     plain_back - SCAN_FOOT_CLEARANCE_M, origin, res, c, foot, 1e-3,
+                                                     cap('back', foot_cap), reach, SCAN_RELIEF_M)
+        self._scan_raised = {k: v for k, v in raised.items() if v > 0.0}
+        return (tuple(unrelieved_people(f) for f in fields) + tuple(checks[2:]),
+                unrelieved_people(sdf), unrelieved_people(way_sdf))
+
+    def _scan_spot(self, init_p, theta0, turn, checks):
+        """(rows (1, S, 7), metres): the turn by `turn` (rad) where the robot stands, when it
+        passes the checks (metres 0); else straight along the heading to the nearest place
+        within SCAN_SPOT_M -- ahead, else behind on seen cells -- where the footprint clears the
+        dilated mask turned all the way about and the turn passes the checks, the way there
+        passing them too. (None, 0) when there is none."""
+        w = min(SCAN_MAX_VYAW, ROBOT_CONFIG.max_angular_vel) * self._traj_dt
+        heads = theta0 + np.linspace(0.0, turn, max(2, int(np.ceil(abs(turn) / w)) + 1))
+        spin = pose7_from(np.repeat(init_p[None, :2], len(heads), axis=0), heads, init_p[2])[None]
+        if self._scan_refusal(spin, 0.0, init_p, theta0, *checks)[0] is None:
+            return spin, 0.0
+        esdf, res = checks[0], self.resolution
+        front, rear, half_w = self._collision_fp
+        about = float(np.hypot(max(front, rear), half_w)) + 2 * res
+        fwd = np.array([np.cos(theta0), np.sin(theta0)])
+        for sign in (1.0, -1.0):
+            for s in np.arange(1, int(round(SCAN_SPOT_M / res)) + 1) * res:
+                p = init_p[:2] + sign * s * fwd
+                i, j = int((p[0] - self.origin[0]) / res), int((p[1] - self.origin[1]) / res)
+                if not (0 <= i < esdf.shape[0] and 0 <= j < esdf.shape[1]):
+                    break
+                if esdf[i, j] < about:
+                    continue
+                k = max(1, int(np.ceil(s / (SCAN_SPOT_SPEED * self._traj_dt))))
+                pos = init_p[:2] + sign * np.outer(np.arange(k + 1) / k * s, fwd)
+                rows = pose7_from(pos, np.full(k + 1, theta0), init_p[2])[None]
+                refusal, p7 = self._scan_refusal(rows, 0.0, init_p, theta0, *checks)
+                if refusal is None and sign < 0 and checks[1] is not None and not np.isfinite(
+                        self.score_trajectories(rows, p7, checks[1], *checks[2:])[0][0]):
+                    refusal = 'unseen'
+                if refusal is not None:
+                    break           # the way there is blocked: nothing further along this side
+                there = np.r_[p, init_p[2]]
+                if self._scan_refusal(rows[:, -1:].repeat(2, axis=1), turn, there, theta0, *checks)[0] is None:
+                    return rows, sign * s
+        return None, 0.0
+
+    def _scan_free(self, sdf, p, yaw):
+        """Whether the body's circles at `p` facing `yaw` keep SCAN_CIRCLE_MARGIN_M beyond their
+        radius on the grid `sdf` (the occupancy tinynav_scan_bind.plan holds them to)."""
+        circ_fwd, circ_r = self._circles
+        c = np.asarray(p, float)[None] + np.outer(circ_fwd, [np.cos(yaw), np.sin(yaw)])
+        i = np.floor((c[:, 0] - self.origin[0]) / self.resolution).astype(int)
+        j = np.floor((c[:, 1] - self.origin[1]) / self.resolution).astype(int)
+        inside = (i >= 0) & (i < sdf.shape[0]) & (j >= 0) & (j < sdf.shape[1])
+        return bool(inside.all() and (sdf[i, j] >= circ_r + self._circle_margin()).all())
+
+    def _scan_local_target(self, sdf, init_p, target):
+        """(point, velocity, the route's end) of the local target (getLocalTarget): SCAN_HORIZON_M
+        (or as far as the grid reaches) along the route from the robot's nearest point on it, at SCAN_PARAMS' max_vel along it;
+        the route's end, at rest, when it ends sooner -- moved back along the route to where
+        the body is free when occupied (adjustGlobalTargetIfOccupied), None when nowhere is.
+        Without a route, `target` stands for it."""
+        route = self._route_in_world()
+        if route is None or len(route) < 2:
+            route = np.array([init_p[:2], np.asarray(target[:2], float)])
+        cum = np.r_[0.0, np.cumsum(np.hypot(*np.diff(route, axis=0).T))]
+        s0 = polyline_progress(route, init_p[:2])
+        lo = np.asarray(self.origin[:2], float) + SCAN_EDGE_M
+        hi = np.asarray(self.origin[:2], float) + np.asarray(self.grid_shape[:2]) * self.resolution - SCAN_EDGE_M
+        # No further than the grid less SCAN_EDGE_M reaches along the route: back from
+        # SCAN_HORIZON_M a cell at a time to the first point on it, or to s0.
+        back = s0 + SCAN_HORIZON_M - np.arange(int(np.ceil(SCAN_HORIZON_M / self.resolution)) + 1) * self.resolution
+        pts, dirs = polyline_points(route, back)
+        stop = (back <= s0) | ((lo <= pts) & (pts <= hi)).all(axis=1)
+        k = int(np.argmax(stop)) if stop.any() else len(back) - 1
+        if back[k] < cum[-1]:
+            return pts[k], dirs[k] * SCAN_PARAMS['max_vel'], False
+        ends = np.arange(cum[-1], s0, -self.resolution)
+        for pt, d in zip(*polyline_points(route, ends)):
+            if self._scan_free(sdf, pt, np.arctan2(d[1], d[0])):
+                return pt, np.zeros(2), True
+        return None, None, True
+
+    def _scan_stretch(self, sdf, init_p):
+        """(labels, own): the grid `sdf`'s cells the body's centre may stand on, labelled by
+        the stretch each is in, and the label of the stretch the robot stands by -- the nearest
+        such cell within its reach (pressed, its own may not be) --, 0 for none. A centre stands
+        clear of what its nearest circle keeps off: a way of the body's (tinynav_scan_bind.reach)
+        runs within one stretch, so a target in another has none."""
+        circ_fwd, circ_r = self._circles
+        lab, _ = label(sdf >= circ_r + self._circle_margin() - float(np.min(np.abs(circ_fwd))))
+        c = self._scan_cell(sdf, init_p[:2])
+        if c is None:
+            return lab, 0
+        front, rear, half_w = self._collision_fp
+        k = int(np.ceil(np.hypot(max(front, rear), half_w)
+                        / self.resolution))
+        i0, j0 = max(c[0] - k, 0), max(c[1] - k, 0)
+        win = lab[i0:c[0] + k + 1, j0:c[1] + k + 1]
+        ii, jj = np.nonzero(win)
+        if not len(ii):
+            return lab, 0
+        near = int(np.argmin(np.hypot(ii + i0 - c[0], jj + j0 - c[1])))
+        return lab, int(win[ii[near], jj[near]])
+
+    def _scan_cell(self, grid, p):
+        """The cell (i, j) of `grid` that `p` is in, or None off it."""
+        i, j = np.floor((np.asarray(p, float) - self.origin[:2]) / self.resolution).astype(int)
+        return (int(i), int(j)) if 0 <= i < grid.shape[0] and 0 <= j < grid.shape[1] else None
+
+    def _scan_detour(self, sdf, init_p, theta0, goal, stretch):
+        """(point, way (N, 2)) to plan to instead of the local target `goal`, which the grid
+        `sdf` holds no way to: the first point along the route past it, every
+        SCAN_DETOUR_STEP_M, that is on the grid, in the robot's stretch (`stretch`,
+        _scan_stretch's), with the body free there facing along the route, and that reach finds
+        a way to ending so -- at most SCAN_DETOUR_TRIES searched. A stretch of the route blocked since the map was built is so
+        gone round on the grid. None when there is no route or no such point."""
+        route = self._route_in_world()
+        lab, own = stretch
+        if route is None or len(route) < 2 or not own:
+            return None
+        circ_fwd, circ_r = self._circles
+        end = float(np.hypot(*np.diff(route, axis=0).T).sum())
+        tries = 0
+        steps = np.arange(polyline_progress(route, np.asarray(goal, float)) + SCAN_DETOUR_STEP_M,
+                          end + 1e-9, SCAN_DETOUR_STEP_M)
+        for pt, d in zip(*polyline_points(route, steps)):
+            if tries >= SCAN_DETOUR_TRIES:
+                break
+            ij = self._scan_cell(sdf, pt)
+            yaw = float(np.arctan2(d[1], d[0]))
+            if ij is None or lab[ij] != own or not self._scan_free(sdf, pt, yaw):
+                continue
+            tries += 1
+            r = self._scan.reach(sdf, float(self.origin[0]), float(self.origin[1]), self.resolution,
+                                 np.asarray(init_p[:2], float), pt, list(circ_fwd), circ_r, self._circle_margin(),
+                                 SCAN_PARAMS['astar_max_expand'], float(theta0), yaw)
+            if 'way' in r:
+                return np.asarray(r['point'], float), r['way']
+        return None
+
+    def _plan_scan(self, init_p, theta0, obstacle_mask, body, target, num_steps, now, checks):
+        """(rows (1, num_steps, 7), params (1, 3), what happened, stopped): the planner's
+        trajectory, SCAN-Planner's FSM over tinynav_scan_bind.plan. In order: a back-off under
+        way, while it passes the checks; the B-spline driven, on its clock (stood while the
+        robot turns in place first), while none of SCAN_REPLAN_M & co. calls for another and
+        it passes the checks; planned again -- from the robot, at the driven one's velocity and
+        acceleration there (none when they lead away from the target), to the local target
+        (_scan_local_target), or past it on the route when the grid holds no way there
+        (_scan_detour); tried again from random first guesses -- and checked; the driven
+        one while it has a way to go and its first SCAN_EMERGENCY_S pass the checks; when only
+        the turn it starts with was refused, that turn where it stands, or straight on to where
+        the body can turn about (_scan_spot); standing still, and after SCAN_BACK_AFTER_S backing straight off.
+        A body pressed into its clearance is held to no more than it starts with (_scan_relief).
+        `checks` are _scan_refusal's map arguments after the row."""
+        n = num_steps
+        checks, relieved, way_sdf = self._scan_relief(obstacle_mask, body, checks)
+        if self._scan_back is not None:
+            t0, rows, what = self._scan_back
+            k = int(round((now - t0) / self._traj_dt))
+            if k < rows.shape[1] - 1:
+                rest = _hold_to(rows[:, k:], n)
+                refusal, p = self._scan_refusal(rest, 0.0, init_p, theta0, *checks)
+                if refusal is None:
+                    self._scan_dense = rest
+                    return rest, p, what, False
+            self._scan_back = None
+        traj, why = self._scan_traj, ''
+        if traj is not None:
+            # The clock stands while the controller turns the robot in place first.
+            frozen, said_at = self._scan_frozen
+            if not (frozen and time.monotonic() - said_at < 0.5):
+                traj['t'] = min(traj['duration'], traj['t'] + max(0.0, now - traj['now']))
+            traj['now'] = now
+            row, turn, dense = self._scan_rows(traj, traj['t'], init_p, theta0, n)
+            where = self._scan.evaluate(traj['ctrl'], traj['ts'], np.array([traj['t'], traj['duration']]))[0]
+            refusal, p = self._scan_refusal(row, turn, init_p, theta0, *checks)
+            replan = (refusal is not None
+                      or traj['t'] >= traj['duration'] - 1e-2
+                      or (np.hypot(*(where[0] - traj['start'])) > SCAN_REPLAN_M
+                          and np.hypot(*(where[1] - where[0])) > SCAN_NO_REPLAN_M)
+                      or np.hypot(*(where[0] - init_p[:2])) > SCAN_OFF_COURSE_M
+                      or np.hypot(*(np.asarray(target[:2]) - traj['target'])) > SCAN_TARGET_MOVED_M)
+            if not replan:
+                self._scan_still = None
+                self._scan_dense = dense
+                return row, p, 'commit', False
+            why = refusal or ''
+        found = None
+        t_begin = time.monotonic()
+        # The obstacles alone: the tracked movers are the movers' term's (FAPP's), forecast in time.
+        # The checks' grid is the distance less SCAN_FOOT_CLEARANCE_M: the distance is that plus it.
+        sdf = relieved if relieved is not None else sdf_off_the_body(
+            obstacle_mask, *body, outside=checks[0] + SCAN_FOOT_CLEARANCE_M)
+        mover_times, mover_centres, mover_radii = self._scan_movers()
+        goal, goal_v, _ = self._scan_local_target(sdf, init_p, target)
+        circ_fwd, circ_r = self._circles
+        how, way, spot_turn = '', None, None
+        if goal is not None:
+            grid = sdf if way_sdf is None else way_sdf
+
+            def reach_goal():
+                return self._scan.reach(grid, float(self.origin[0]), float(self.origin[1]), self.resolution,
+                                        np.asarray(init_p[:2], float), np.asarray(goal, float), list(circ_fwd),
+                                        circ_r, self._circle_margin(), SCAN_PARAMS['astar_max_expand'],
+                                        float(theta0))
+            stretch = self._scan_stretch(grid, init_p)
+            # A target in another stretch -- or, where none may stand, the first cell on from it
+            # away from the robot, where reach moves it to -- has no way: not searched for,
+            # which would cost the whole stretch the robot is in.
+            lab, own = stretch
+            ahead = np.asarray(goal, float) - init_p[:2]
+            ahead /= max(float(np.hypot(*ahead)), 1e-9)
+            g, p = self._scan_cell(grid, goal), np.asarray(goal, float)
+            while g is not None and not lab[g]:
+                p = p + ahead * self.resolution
+                g = self._scan_cell(grid, p)
+            walled = bool(own and g is not None and lab[g] != own)
+            r = None if walled else reach_goal()
+            if r is None or 'way' not in r:
+                detour = self._scan_detour(grid, init_p, theta0, goal, stretch)
+                if detour is not None:
+                    r = dict(kind='detour', point=detour[0], way=detour[1])
+                elif r is None:
+                    r = reach_goal()
+            if r['kind'] == 'none':
+                goal, why = None, 'no way'
+            elif r['kind'] == 'fallback' or np.hypot(*(r['point'] - goal)) > self.resolution:
+                goal, goal_v, how = np.asarray(r['point'], float), np.zeros(2), f", {r['kind'].replace(' ', '-')}"
+            way = r.get('way')
+        if goal is None:
+            why = why or 'target occupied'
+        else:
+            v0 = a0 = np.zeros(2)
+            if traj is not None:
+                _, v, a = self._scan.evaluate(traj['ctrl'], traj['ts'], np.array([traj['t']]))
+                if float(v[0] @ (np.asarray(target[:2]) - init_p[:2])) >= 0.0:
+                    v0, a0 = v[0], a[0]
+            # GEN_NEW_TRAJ (nothing driven): the polynomial first guess once, random ones on every
+            # call after a failure; REPLAN_TRAJ: the polynomial, then random -- with reach's A* way
+            # tried second, when it found one.
+            guesses = (['poly'] if traj is not None or self._scan_fails == 0 else []) \
+                + (['way'] if way is not None else []) + ['random'] * (1 + SCAN_RANDOM_TRIES)
+            if how == ', detour':
+                # Round what the polynomial's straight line runs through: the way first.
+                guesses = ['way'] + [g for g in guesses if g != 'way']
+            for attempt, guess in enumerate(guesses[:1 + SCAN_RANDOM_TRIES]):
+                left = SCAN_BUDGET_MS - (time.monotonic() - t_begin) * 1e3
+                if left <= 0.0:
+                    why = 'time budget'
+                    break
+                random_init = guess == 'random'
+                out = self._scan.plan(sdf, float(self.origin[0]), float(self.origin[1]), self.resolution,
+                                      np.asarray(init_p[:2], float), v0, a0, goal, goal_v, list(circ_fwd),
+                                      circ_r, self._circle_margin(), SCAN_PARAMS, random_init, self._scan_fails,
+                                      self._scan_fails + attempt, left,
+                                      init_way=way if guess == 'way' else np.zeros((0, 2)),
+                                      mover_times=mover_times, mover_centres=mover_centres, mover_radii=mover_radii)
+                if not out['ok']:
+                    why = out['reason']
+                    self._scan_fails += 1
+                    continue
+                cand = dict(ctrl=out['ctrl'], ts=out['ts'], duration=out['duration'], t=0.0, now=now,
+                            start=np.asarray(init_p[:2], float), target=np.asarray(target[:2], float))
+                row, turn, dense = self._scan_rows(cand, 0.0, init_p, theta0, n)
+                refusal, p = self._scan_refusal(row, turn, init_p, theta0, *checks)
+                if refusal is None:
+                    self._scan_dense = dense
+                    found = (cand, row, p, f"plan ({guess}{how}, "
+                                            f"rebounds {out['rebounds']}, restarts {out['restarts']})")
+                    self._scan_fails = 0
+                    break
+                why = refusal
+                if refusal in ('turn collides', 'collides') and abs(turn) > SCAN_TURN_CHECK_RAD:
+                    spot_turn = turn
+                self._scan_fails += 1
+        if found is not None:
+            self._scan_traj, row, p, said = found
+            self._scan_still = None
+            return row, p, said, False
+        if traj is not None and traj['t'] < traj['duration'] - 1e-2:
+            row, turn, dense = self._scan_rows(traj, traj['t'], init_p, theta0, n)
+            k1 = int(round(SCAN_EMERGENCY_S / self._traj_dt)) + 1
+            refusal, p = self._scan_refusal(_hold_to(row[:, :k1], n), turn, init_p, theta0, *checks)
+            if refusal is None:
+                self._scan_dense = dense
+                return row, p, f'kept ({why})', False
+        self._scan_traj = None
+        if spot_turn is not None:
+            rows, s = self._scan_spot(init_p, theta0, spot_turn, checks)
+            if rows is not None:
+                what = ('turn first' if s == 0.0
+                        else f"turn spot ({'ahead' if s > 0 else 'back'} {abs(s):.2f} m)")
+                self._scan_back, self._scan_still = (now, rows, what), None
+                rest = _hold_to(rows, n)[:, :n]
+                self._scan_dense = rest
+                return rest, self._scan_refusal(rest, 0.0, init_p, theta0, *checks)[1], what, False
+        still = np.repeat(pose7_from(init_p[None, :2], [theta0], init_p[2])[None], n, axis=1)
+        if self._scan_still is None:
+            self._scan_still = now
+        elif now - self._scan_still >= SCAN_BACK_AFTER_S:
+            back = BACK_OFF_M / BACK_OFF_SPEED
+            k = int(round(back / self._traj_dt))
+            fwd = np.array([np.cos(theta0), np.sin(theta0)])
+            pos = init_p[:2] - np.outer(np.minimum(np.arange(k + 1), k) * self._traj_dt * BACK_OFF_SPEED, fwd)
+            rows = _hold_to(pose7_from(pos, np.full(len(pos), theta0), init_p[2])[None], max(n, k + 1))
+            refusal, p = self._scan_refusal(rows[:, :n], 0.0, init_p, theta0, *checks)
+            # Every step of it on cells the camera has seen, not just a reverse row's first.
+            if refusal is None and checks[1] is not None and not np.isfinite(
+                    self.score_trajectories(rows[:, :n], p, checks[1], *checks[2:])[0][0]):
+                refusal = 'unseen'
+            if refusal is None:
+                self._scan_back, self._scan_still = (now, rows, 'back off'), None
+                self._scan_dense = rows[:, :n]
+                return rows[:, :n], p, f'back off ({why})', False
+            why = f'{why}; back {refusal}'
+        self._scan_dense = still
+        return still, np.zeros((1, 3)), f'stop ({why})', True
+
+    def mover_costs(self, trajectories, params, is_turn, now=None):
+        """(rows refused, s each row pays) for the movers' forecasts from `now` (_mover_forecast's). A row is
+        refused when within MOVER_HARD_S it brings the body's circles into a disc of
+        today's radius further than it starts, and further than standing still would --
+        a body already in one may leave it, and someone walking up to the robot does not
+        refuse every way it could move. The standstill row is never refused. The disc's
+        growth is left to the cost: by it alone every row near someone, standing still
+        included, would close in. Every row pays MOVER_S_PER_S per second within
+        MOVER_SOFT_M of the grown disc."""
+        n = len(trajectories)
+        # The horizon: a row's hold past it says nothing of where it goes.
+        steps = min(trajectories.shape[1], int(round(MOVER_HORIZON_S / self._traj_dt)) + 1)
+        centers, radii = self._mover_forecast(np.arange(steps) * self._traj_dt, now)
+        if not len(centers):
+            return np.zeros(n, dtype=bool), np.zeros(n)
+        trajectories = trajectories[:, :steps]
+        gaps = mover_gaps(trajectories, centers, *self._circles)
+        h = min(steps, int(round(MOVER_HARD_S / self._traj_dt)) + 1)
+        hard = (gaps[:, :h] - radii[:, 0]).min(axis=2)
+        still = ~is_turn & (np.abs(params[:, 0]) < 1e-3) & (np.abs(params[:, 1]) < 1e-3)
+        floor = np.minimum(0.0, hard[:, 0])
+        if still.any():
+            floor = np.minimum(floor, hard[still, 1:].min(axis=1).max())
+        refused = (hard[:, 1:].min(axis=1) < floor - 1e-3) & ~still
+        soft = (np.maximum(0.0, MOVER_SOFT_M - (gaps - radii.T).min(axis=2)) / MOVER_SOFT_M) ** 2
+        return refused, MOVER_S_PER_S * self._traj_dt * soft.sum(axis=1)
+
+    def unknown_cells(self):
+        """(x, y) cells the layers hold no voxel known in the obstacle band: seen neither
+        free nor occupied."""
+        return ~self._layer_columns().known
+
+    def dynamic_cells(self):
+        """(x, y) cells the dynamic layer holds a voxel in."""
+        return self._layer_columns().dynamic.copy()
 
     def build_obstacle_and_esdf(self, T):
-        climb_region = self._climb_region(self.origin, self.resolution,
-                                          self.occupancy_grid.shape[:2])
-        obstacle_mask = build_obstacle_map(
-            self.occupancy_grid, self.origin, self.resolution,
-            robot_z=T[2, 3], config=self.obstacle_config, climb_region=climb_region,
+        """(climb_region, obstacle_mask, ESDF_map): the frame's climb region, its obstacles
+        dilated as the config says, and the distance (m, float32) off the obstacles the
+        planner plans on (_plan_mask), which under SCAN_UNDILATED are the undilated ones.
+        The dilated mask's own distance is left to its one reader, route_blocked_ahead."""
+        robot_z = T[2, 3]
+        cols = self._layer_columns(robot_z)
+        low, high, band = cols.low, cols.high, (cols.z_lo, cols.z_hi)
+        climb_region = self._climb_region(self.origin, self.resolution, low.shape)
+        # Undilated kept for SCAN_UNDILATED, then dilated as build_obstacle_map would.
+        self._obstacles_undilated = obstacles_from_columns(
+            low, high, *band, self.origin, self.resolution, robot_z,
+            config=replace(self.obstacle_config, dilation_cells=0), climb_region=climb_region,
             step_m=self._climb_step_m,
         )
-        ESDF_map = distance_transform_edt(~obstacle_mask).astype(np.float32) * self.resolution
+        obstacle_mask = self._obstacles_undilated
+        if self.obstacle_config.dilation_cells > 0 and np.any(obstacle_mask):
+            obstacle_mask = dilate_cross(obstacle_mask, self.obstacle_config.dilation_cells)
+        ESDF_map = edt(~self._plan_mask(obstacle_mask)) * self.resolution
         return climb_region, obstacle_mask, ESDF_map
 
-    def generate_trajectories(self, init_p, init_q, v_allow, extra_turn=None):
-        """(trajectories, params, durations, is_turn): the lattice, rotate-then-go and
-        the reverse vocabulary, all held to the longest so they stack. `extra_turn`
-        (rad) is one more rotate-then-go delta, the last of the turn rows."""
-        dt, w = self._traj_dt, ROBOT_CONFIG.max_angular_vel
-        lattice, lattice_params = generate_trajectory_library_3d(
-            init_p=init_p, init_q=init_q,
-            max_linear_vel=v_allow,
-            max_angular_vel=w,
-            max_lat_acc=self._traj_max_lat_acc,
-            min_linear_vel=self._vx_min,
-            turn_slowdown=self._traj_turn_slowdown,
-            min_angular_vel=ROBOT_CONFIG.min_angular_vel,
-        )
-        longest = np.pi / w + ROTATE_THEN_GO_M / self._vx_min
-        turns, turn_params, turn_durations = generate_rotate_then_go(
-            init_p, init_q, np.append(np.deg2rad(ROTATE_DEG), [] if extra_turn is None else [extra_turn]), w, self._vx_min, ROTATE_THEN_GO_M, dt,
-            int(np.ceil(longest / dt)) + 1)
-        vocab, vocab_params = generate_predefined_trajectory_vocabularies(init_p=init_p, init_q=init_q)
-        rollout = (lattice.shape[1] - 1) * dt
-        n = turns.shape[1]
-        trajectories = np.concatenate([_hold_to(lattice, n), turns, _hold_to(vocab, n)])
-        params = np.concatenate([lattice_params, turn_params, vocab_params])
-        durations = np.concatenate([np.full(len(lattice), rollout), turn_durations,
-                                    np.full(len(vocab), rollout)])
-        is_turn = np.zeros(len(trajectories), dtype=bool)
-        is_turn[len(lattice):len(lattice) + len(turns)] = True
-        return trajectories, params, durations, is_turn
+    def _plan_mask(self, obstacle_mask):
+        """The obstacles the planner plans on, and so the ones /planning/obstacle_mask shows:
+        the frame's undilated ones under SCAN_UNDILATED, else `obstacle_mask` (the dilated)
+        itself. Shown dilated, a body held SCAN_FOOT_CLEARANCE_M off an obstacle reads as
+        standing in it."""
+        return self._obstacles_undilated if SCAN_UNDILATED else obstacle_mask
 
     def score_trajectories(self, trajectories, params, ESDF_map, path_dist_map, remaining_map,
-                           route_heading_map, target, has_route):
-        """score_trajectories_by_ESDF's columns, as arrays."""
+                           route_heading_map, target, has_route, ESDF_back=None):
+        """score_trajectories_by_ESDF's columns, as arrays. A reverse row is also refused
+        when its first REVERSE_SEEN_STEPS run onto ESDF_back's obstacles, when there is one."""
         front_len, rear_len, half_w = self._collision_fp
         cam = ROBOT_CONFIG.cam_offset_3d
 
-        def score(trajs):
+        def score(trajs, esdf=ESDF_map):
             return score_trajectories_by_ESDF(
-                np.ascontiguousarray(trajs), ESDF_map, path_dist_map, remaining_map,
+                np.ascontiguousarray(trajs), esdf, path_dist_map, remaining_map,
                 route_heading_map, self.origin, self.resolution, ROBOT_CONFIG.safety_radius,
                 front_len, rear_len, half_w, float(target[0]), float(target[1]),
                 float(cam[0]), float(cam[1]), float(cam[2]), ARRIVE_M, ARRIVE_TICKS,
@@ -1556,77 +2073,132 @@ class PlanningNode(Node):
         if len(back) and trajectories.shape[1] > 1:
             for col, moved in zip(cols, score(trajectories[back][:, 1:])):
                 col[back] = moved
+            if ESDF_back is not None:
+                seen = score(trajectories[back][:, 1:REVERSE_SEEN_STEPS + 1], ESDF_back)[0]
+                cols[0][back[np.isinf(seen)]] = np.inf
         return cols
 
-    @Timer(name="Planning Loop", text="\n\n[{name}] Elapsed time: {milliseconds:.0f} ms")
+    def _on_depth(self, msg):
+        st = msg.header.stamp
+        with self._inputs:
+            self._pending[st.sec * 1_000_000_000 + st.nanosec] = msg
+            if len(self._pending) > PENDING_KEPT:
+                del self._pending[min(self._pending)]
+            self._inputs.notify()
+
+    def _on_pose(self, msg):
+        st = msg.header.stamp
+        with self._inputs:
+            self._poses[st.sec * 1_000_000_000 + st.nanosec] = msg
+            if len(self._poses) > POSES_KEPT:
+                del self._poses[next(iter(self._poses))]
+            self._inputs.notify()
+
+    def _take_ready(self):
+        """(depth, odom) of the newest waiting depth frame that is ready, dropping it and
+        every older one; or None. Ready: its own pose is here (by stamp: the bridge stamps
+        depth with its pose's), and so is its detector mask -- unless the detector has been
+        silent for DETECTOR_SILENT_NS, or the poses have run MASK_WAIT_NS past the frame.
+        A frame is kept waiting rather than replaced by the next, which would be left
+        waiting the same way. Under _inputs."""
+        if not self._pending or not self._poses:
+            return None
+        newest_pose = max(self._poses)
+        for stamp in sorted(self._pending, reverse=True):
+            odom = self._poses.get(stamp)
+            if odom is None or not (self._masks is None or self._masks.has_mask(stamp)
+                                    or self._masks.silent_since(stamp, DETECTOR_SILENT_NS)
+                                    or newest_pose - stamp > MASK_WAIT_NS):
+                continue
+            depth = self._pending[stamp]
+            for s in [s for s in self._pending if s <= stamp]:
+                del self._pending[s]
+            return depth, odom
+        return None
+
+    def plan_forever(self):
+        """The planning thread (a daemon): plan each ready frame as the inputs complete it.
+        A failure while rclpy runs ends the process, as one raised in a callback ends
+        rclpy.spin; a thread that died alone would leave a node that runs and never plans.
+        One after shutdown is the publishers going away under it."""
+        try:
+            while True:
+                with self._inputs:
+                    frame = self._take_ready()
+                    while frame is None:
+                        self._inputs.wait()
+                        frame = self._take_ready()
+                self.sync_callback(*frame)
+        except BaseException:
+            if rclpy.ok():
+                traceback.print_exc()
+                os._exit(1)
+
+    @Timer(text="\n\n[Planning Loop] Elapsed time: {milliseconds:.0f} ms")
     def sync_callback(self, depth_msg, odom_msg):
         if self.K is None:
             return
-        with Timer(name='preprocess', text="[{name}] Elapsed time: {milliseconds:.0f} ms"):
+        with Timer(text="[preprocess] Elapsed time: {milliseconds:.0f} ms"):
             depth = self.bridge.imgmsg_to_cv2(depth_msg, desired_encoding='32FC1')
             T,_ = msg2np(odom_msg)
             fx, fy = self.K[0, 0], self.K[1, 1]
             cx, cy = self.K[0, 2], self.K[1, 2]
 
-        with Timer(name='raycasting', text="[{name}] Elapsed time: {milliseconds:.0f} ms"):
-            self.update_occupancy_grid(depth, T, fx, fy, cx, cy)
+        now = depth_msg.header.stamp.sec + depth_msg.header.stamp.nanosec * 1e-9
+        with Timer(text="[raycasting] Elapsed time: {milliseconds:.0f} ms"):
+            self.update_occupancy_grid(depth, T, fx, fy, cx, cy, now)
 
-        with Timer(name='obstacle map', text="[{name}] Elapsed time: {milliseconds:.0f} ms"):
-            climb_region, obstacle_mask, ESDF_map = self.build_obstacle_and_esdf(T)
+        self._plan_now = now
+        with Timer(text="[obstacle map] Elapsed time: {milliseconds:.0f} ms"):
+            _, obstacle_mask, ESDF_map = self.build_obstacle_and_esdf(T)
 
-        with Timer(name='vis', text="[{name}] Elapsed time: {milliseconds:.0f} ms"):
-            self.publish_obstacle_mask(obstacle_mask, depth_msg.header.stamp)
+        with Timer(text="[vis] Elapsed time: {milliseconds:.0f} ms"):
+            self.publish_obstacle_mask(self._plan_mask(obstacle_mask), depth_msg.header.stamp)
             if self.occupancy_3d_pub.get_subscription_count() > 0:
                 # float32 halves the ~1 MB a frame; its readers only threshold it at 0.1.
                 self.occupancy_3d_pub.publish(self.bridge.cv2_to_imgmsg(
                     self.occupancy_grid.astype(np.float32), header=depth_msg.header))
 
-        with Timer(name='traj gen', text="[{name}] Elapsed time: {milliseconds:.0f} ms"):
+        with Timer(text="[traj gen] Elapsed time: {milliseconds:.0f} ms"):
             init_p = self.camera_to_robot_center(T)
-            init_q = np.array([odom_msg.pose.pose.orientation.x, odom_msg.pose.pose.orientation.y, odom_msg.pose.pose.orientation.z, odom_msg.pose.pose.orientation.w])
-            # Forward clearance drives both the peak-speed schedule and the reverse gate.
-            front_clearance = self._front_obstacle_dist(T, obstacle_mask, max_dist=self._clear_scan_m)
-            v_open = self._open_target_speed()
-            v_allow = self._speed_from_clearance(front_clearance, abs(float(self.last_param[0])), v_open)
-            # The library exists only to pick a trajectory toward a goal, so without
-            # one there is nothing to generate or score. The occupancy grid, the ESDF
-            # and the speed cap above are maintained either way.
+            # Nothing to plan toward without a goal. The occupancy grid and the ESDF above
+            # are maintained either way.
             if self.target_pose is None:
                 return
-            # Last frame's choice is offered again, rebuilt from here: a turn in place by
-            # what is left of it (the 15 deg grid has no row for a half-done turn), a
-            # lattice row as itself, and a finished turn as its straight go.
-            rem = None if self._turn_heading is None else turn_remainder(
-                init_q, self._turn_heading, ROBOT_CONFIG.max_angular_vel * self._traj_dt)
-            trajectories, params, durations, is_turn = self.generate_trajectories(
-                init_p, init_q, v_allow, rem)
-            if rem is not None:
-                carry = int(np.flatnonzero(is_turn)[-1])
-            else:
-                row = self.last_param if self._turn_heading is None else (self._vx_min, 0.0)
-                carry = carried_row(params, is_turn, row[0], row[1])
 
-        with Timer(name='route fields', text="[{name}] Elapsed time: {milliseconds:.0f} ms"):
+        with Timer(text="[route fields] Elapsed time: {milliseconds:.0f} ms"):
             route_xy = self._route_in_world()
-            path_dist_map, remaining_map, route_heading_map, has_route = build_route_fields(
-                route_xy if route_xy is not None else [], ESDF_map.shape, self.origin, self.resolution,
-            )
             target = self.target_pose
-            carrot_rem = route_left_at(route_xy, target[:2]) if has_route else 0.0
-            xi, yi = ((init_p[:2] - self.origin[:2]) / self.resolution).astype(int)
-            rem_here = (remaining_map[xi, yi] if 0 <= xi < remaining_map.shape[0]
-                        and 0 <= yi < remaining_map.shape[1] else 1e3)
-            # The width the body needs to fit, for strict follow below and the
-            # around-obstacles band: the collision footprint's, as the rows are checked.
-            _, _, half_w = self._collision_fp
-            # Strict follow: an obstacle on the route as far as the carrot aims DWA at
+            # Strict follow: an obstacle on the route as far as the carrot aims the planner at
             # map_node's stop pose instead, so it does not start round it early; one as far
             # as the stop pose stands the robot. Off when either stream is stale.
-            strict = (self._strict_follow and has_route
-                      and self._signal_fresh(self._strict_follow_stamp_ns, self._strict_follow_ttl_ns)
-                      and self._signal_fresh(self._stop_stamp_ns, self._strict_follow_ttl_ns))
-            aim_stop = strict and route_blocked_ahead(ESDF_map, path_dist_map, remaining_map,
-                                                      rem_here, carrot_rem, half_w)
+            strict_on = (self._strict_follow
+                         and self._signal_fresh(self._strict_follow_stamp_ns, self._strict_follow_ttl_ns)
+                         and self._signal_fresh(self._stop_stamp_ns, self._strict_follow_ttl_ns))
+            if strict_on:
+                path_dist_map, remaining_map, route_heading_map, has_route = build_route_fields(
+                    route_xy if route_xy is not None else [], ESDF_map.shape, self.origin, self.resolution,
+                )
+                xi, yi = ((init_p[:2] - self.origin[:2]) / self.resolution).astype(int)
+                rem_here = (remaining_map[xi, yi] if 0 <= xi < remaining_map.shape[0]
+                            and 0 <= yi < remaining_map.shape[1] else 1e3)
+            else:
+                # The fields serve strict follow only: the checks take the obstacle column of
+                # score_trajectories alone. Where the robot is on the route is read off the
+                # route itself.
+                path_dist_map, remaining_map, route_heading_map, _ = self._no_route_fields(ESDF_map.shape)
+                has_route = route_on_grid(route_xy, ESDF_map.shape, self.origin, self.resolution)
+                rem_here = route_left_at(route_xy, init_p[:2]) if has_route else 1e3
+            _, _, half_w = self._collision_fp
+            strict = strict_on and has_route
+            aim_stop = False
+            if strict:
+                carrot_rem = route_left_at(route_xy, target[:2])
+                # On the dilated obstacles, which SCAN_UNDILATED does not plan on.
+                route_esdf = (ESDF_map if self._plan_mask(obstacle_mask) is obstacle_mask
+                              else edt(~obstacle_mask) * self.resolution)
+                aim_stop = route_blocked_ahead(route_esdf, path_dist_map, remaining_map,
+                                               rem_here, carrot_rem, half_w)
             route_blocked = False
             if aim_stop:
                 stop_rem = route_left_at(route_xy, self._stop_xy)
@@ -1634,138 +2206,46 @@ class PlanningNode(Node):
                           or not self._signal_fresh(self._strict_stand_stamp_ns,
                                                     self._strict_follow_ttl_ns))
                 route_blocked = stands and route_blocked_ahead(
-                    ESDF_map, path_dist_map, remaining_map, rem_here, stop_rem, half_w)
+                    route_esdf, path_dist_map, remaining_map, rem_here, stop_rem, half_w)
                 target = np.array([self._stop_xy[0], self._stop_xy[1], target[2]])
-                carrot_rem = stop_rem
             # One value for the log and the gate topic: 0 the carrot, 1 the stop pose,
             # 2 standing.
             follow = 2 if route_blocked else int(aim_stop)
 
-        with Timer(name='traj score', text="[{name}] Elapsed time: {milliseconds:.0f} ms"):
-            (scores, occ_points, path_costs, end_remainings, end_heading_errs, arrive_ts,
-             end_devs, end_goal_errs, end_goal_dxys) = self.score_trajectories(
-                trajectories, params, ESDF_map, path_dist_map, remaining_map, route_heading_map,
-                target, has_route)
-
-        with Timer(name='pub', text="[{name}] Elapsed time: {milliseconds:.0f} ms"):
-            n_fwd_ok = sum(1 for i in range(len(trajectories))
-                           if params[i][0] > 1e-3 and scores[i] != float('inf'))
-            should_reverse = reverse_armed(front_clearance, self.resolution,
-                                           self.reverse_engaged)
-            self.reverse_engaged = should_reverse
-            scores = admit_reverse(scores, params, should_reverse)
-
-            _world_heading = heading_of_pose7
-
-            def _end_heading_error(pose7, goal):
-                """|wrapped angle| between the pose's heading and the bearing from that
-                pose to the goal."""
-                return angle_between(
-                    np.arctan2(goal[1] - pose7[1], goal[0] - pose7[0]),
-                    heading_of_pose7(pose7))
-
-            if all(s == float('inf') for s in scores):
-                center = self.camera_to_robot_center(T)
-                cxi = int((center[0] - self.origin[0]) / self.resolution)
-                cyi = int((center[1] - self.origin[1]) / self.resolution)
-                rows, cols = obstacle_mask.shape
-                hits, n_samples = self._footprint_hits(T, obstacle_mask)
-                self.get_logger().warn(
-                    f'All trajectories in collision. obst_cells={int(obstacle_mask.sum())} '
-                    f'front_clearance={front_clearance:.2f} '
-                    f'ESDF@center={ESDF_map[cxi, cyi] if (0<=cxi<rows and 0<=cyi<cols) else -1:.2f} '
-                    f'should_reverse={should_reverse} '
-                    f'{self._hits_report(hits, n_samples)}'
-                )
-                # **Nothing is published, and that is the honest answer here.**
-                # Only with the reverse gate closed: armed, the careful reverse is
-                # always open (admit_reverse). So the front is not close enough to back
-                # off and every forward and turning row is blocked. The report above
-                # names which part of the body is on an obstacle cell.
-                #
-                # It is also where odometry drift lands: a stationary pose churning
-                # metres of phantom path smears the occupancy grid into cells under
-                # the robot (measured on 122: 3.28 m of odom path for 0.05 m of
-                # relocalized motion). The fix for that is upstream of here.
-                return
-
-            def _yaw_rate(traj):
-                dh = _world_heading(traj[1]) - _world_heading(traj[0])
-                return float(np.arctan2(np.sin(dh), np.cos(dh)) / self._traj_dt)
-
-            # map_node's arrival circles, from the camera pose; the route at the
-            # control centre is where scoring reads it.
-            here_arrived = (ROBOT_CONFIG.arrival_distance(T, target) < ARRIVE_M
-                            and (not has_route or rem_here <= self.route_terminal_band))
-            yaws = np.array([_yaw_rate(t) for t in trajectories])
-            v_nom = max(float(v_allow), self._vx_min, 0.1)
-            # A row's way to the target, and the heading it is judged by, go around what
-            # is in it: a target past a corner otherwise draws the rows into its inside.
-            band = half_w + ROBOT_CONFIG.safety_radius
-            end_goal_dxys, end_goal_errs = around_obstacles(
-                trajectories[:, -1, :2], [heading_of_pose7(t[-1]) for t in trajectories],
-                end_goal_dxys, end_goal_errs, scores, target, ESDF_map >= band, self.origin,
-                self.resolution, band)
-            # A blocked route publishes the standstill row rather than nothing, so
-            # cmd_vel_control stops at once instead of waiting out a stale path.
-            sel = select_by_time(
-                params[:, 0], yaws, scores, arrive_ts, end_remainings, end_devs,
-                end_heading_errs, end_goal_errs, end_goal_dxys, here_arrived, has_route,
-                should_reverse, v_nom, float(ROBOT_CONFIG.max_angular_vel),
-                carrot_rem, durations, carry, self._last_yaw, stand_still=route_blocked)
-            self.last_param = params[sel]
-            self._last_yaw = float(yaws[sel])
-            self._turn_heading = float(heading_of_pose7(trajectories[sel][-1])) if is_turn[sel] else None
-
-            # `fwd_ok` is what tells the two standstills apart: 0 means blocked,
-            # anything else means stuck by cost with somewhere to go.
-            self.get_logger().info(
-                f'sel vx={params[sel][0]:.2f} omega={params[sel][1]:.2f} '
-                f'fwd_ok={n_fwd_ok} carried={int(sel == carry)} '
-                f'goal_err={np.rad2deg(_end_heading_error(trajectories[sel][0], target)):.0f}deg '
-                f'route_err={np.rad2deg(end_heading_errs[sel]):.0f}deg '
-                f'v_allow={v_allow:.2f} front_clr={front_clearance:.2f} '
-                f'should_reverse={should_reverse} follow={follow} '
-                f'climb_cells={0 if climb_region is None else int(climb_region.sum())}'
-            )
-
-            # velocity feedforward for cmd_vel_control: (vx, omega) of the selected
-            # trajectory. vx is the commanded body-forward speed (lattice param; its
-            # sign flags the reverse vocabulary via angular.x). omega is
-            # NOT taken from the lattice param -- that omega is about the camera optical
-            # axis and would need a hand-maintained sign/frame correction. Instead we
-            # derive the yaw rate straight from the trajectory's own world poses, using
-            # the same body-+z-forward convention as score_trajectories_by_ESDF and the
-            # published Path: angular.z = d(world heading)/dt over the first step. This
-            # stays consistent with the path by construction and is correct even if the
-            # camera pitches (where -omega_y would be subtly wrong).
-            sel_traj = trajectories[sel]
-            sel_vx = float(params[sel][0])
-
-            sel_omega = _yaw_rate(sel_traj)
-
-            # `turn_ok` is the one the log line could not answer: how many vx=0 rows
-            # were collision-free when the gate banned every non-reverse row.
-            _finite = [i for i in range(len(trajectories)) if scores[i] != float('inf')]
-            self.gate_pub.publish(String(data=json.dumps({
-                'should_reverse': bool(should_reverse),
-                'front_clr': round(float(front_clearance), 3),
-                'fwd_ok': int(n_fwd_ok),
-                'turn_ok': int(sum(1 for i in _finite if abs(params[i][0]) <= 1e-3)),
-                'rev_ok': int(sum(1 for i in _finite if params[i][0] < 0.0)),
-                'n_traj': int(len(trajectories)),
-                'sel_vx': round(sel_vx, 3),
-                'sel_omega': round(sel_omega, 3),
-                'follow': follow,
-            })))
-
-            self.publish_selected_path(trajectories, [sel], depth_msg.header)
+        with Timer(text="[traj score] Elapsed time: {milliseconds:.0f} ms"):
+            fwd = T[:3, :3] @ np.array([0.0, 0.0, 1.0])
+            body = (self.origin, self.resolution, init_p[:2],
+                    fwd[:2] / max(float(np.hypot(fwd[0], fwd[1])), 1e-6),
+                    *self._collision_fp)
+            # SCAN_UNDILATED plans and checks on the undilated obstacles, the footprint held
+            # SCAN_FOOT_CLEARANCE_M off them: the distances less that, so the checks' "in an
+            # obstacle cell" is "closer than that".
+            plan_mask = self._plan_mask(obstacle_mask)
+            ESDF_map = esdf_off_the_body(plan_mask, ESDF_map, *body) - SCAN_FOOT_CLEARANCE_M
+            # **Backing goes only where the camera has been.** It backs into what the camera
+            # faces away from, so a cell nothing has been seen in is not free to it. Turns are
+            # not held to this: their corners always sweep where the camera is not looking,
+            # and a robot that has not yet looked round could not turn at all.
+            ESDF_back = None
+            unknown = self.unknown_cells()
+            if unknown.any():
+                behind = plan_mask | unknown
+                ESDF_back = esdf_off_the_body(
+                    behind, edt(~behind) * self.resolution,
+                    *body) - SCAN_FOOT_CLEARANCE_M
+            self._scan_frame(depth_msg.header, T, init_p, plan_mask, body, target, route_blocked, rem_here,
+                             has_route, follow,
+                             (ESDF_map, ESDF_back, path_dist_map, remaining_map, route_heading_map,
+                              target, has_route))
 
 
 def main(args=None):
     rclpy.init(args=args)
     node = PlanningNode()
 
+    # Line by line: the timings and frame_log go to a file, and a crash must not lose the last.
+    sys.stdout.reconfigure(line_buffering=True)
+    threading.Thread(target=node.plan_forever, name='planning', daemon=True).start()
     try:
         rclpy.spin(node)
         node.destroy_node()

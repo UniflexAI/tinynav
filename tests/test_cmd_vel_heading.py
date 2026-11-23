@@ -306,6 +306,14 @@ class ReverseSpeedTest(_NodeCase):
         self.assertLess(slow, 0.0)
         self.assertGreater(slow, fast + 0.05)
 
+    def test_a_curved_reverse_keeps_its_turn(self):
+        n = self.node
+        per_pose = n.planner_dt * n.path_pose_stride
+        # Backing 0.1 m over the poses' second while turning 0.3 rad left.
+        out = self._drive(_path((0, 0, 0), (0, 0, -0.1 * per_pose, 0.3 * per_pose)), ticks=5)[-1]
+        self.assertLess(out.linear.x, 0.0)
+        self.assertAlmostEqual(out.angular.z, 0.3, places=2)
+
 
 if __name__ == '__main__':
     unittest.main()

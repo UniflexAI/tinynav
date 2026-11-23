@@ -40,6 +40,14 @@ class ObstacleConfig:
     dilation_cells: int = 0
 
 
+
+def circles_over(front_len, rear_len, half_w, n):
+    """(forward offsets (n,), radius) of `n` equal circles along the long axis whose union
+    covers the rectangle front_len / rear_len / half_w about the control centre: each covers
+    an equal length of it, the radius reaching that slice's corners."""
+    seg = (front_len + rear_len) / n
+    return -rear_len + seg * (np.arange(n) + 0.5), float(np.hypot(seg / 2.0, half_w))
+
 @dataclass
 class RobotConfig:
     """Robot geometry + velocity limits. Body frame: +x forward, +y left, origin at
@@ -75,8 +83,7 @@ class RobotConfig:
     #: reached. safety_radius is the margin around whatever is checked and is not scaled.
     #: Set per rig (with_measured_camera), within FOOTPRINT_SCALE_RANGE.
     footprint_scale: tuple = (1.0, 1.0, 1.0)
-    # Bounds used to constrain trajectory-library velocity sampling and to clamp
-    # the final published cmd_vel. Placeholder values, same for every robot until
+    # Bounds used to clamp the final published cmd_vel. Placeholder values, same for every robot until
     # real per-platform min/max linear & angular speeds are measured.
     min_linear_vel: float = 0.1
     max_linear_vel: float = 1.0
@@ -85,6 +92,27 @@ class RobotConfig:
     #: The slowest turn in place, where the gait needs more than min_angular_vel to
     #: take a step at all (`FREE_GAIT_FLOORS`); 0 is no floor beyond it.
     min_spin_vel: float = 0.0
+    #: How fast cmd_vel_control may slow the robot down (m/s^2). Speeding up stays at
+    #: its 0.6; braking does not have to, and at 0.6 a stop from 0.6 m/s takes a full
+    #: second of travel toward whatever the planner stopped for. The default keeps that
+    #: for a robot nobody has measured braking on.
+    max_linear_decel: float = 0.6
+    #: The local trajectory's limits (SCAN's, and the controller tracking it):
+    #: its speed and acceleration (m/s, m/s^2), and the sideways speed (m/s) the controller
+    #: may command to hold it. Measured on no robot yet: the operator's call, 2026-11-11.
+    traj_max_vel: float = 0.6
+    traj_max_acc: float = 0.6
+    max_lateral_vel: float = 0.3
+    #: SCAN's clearance (m) at the body's sides off the obstacles as they are, in place of
+    #: the obstacle dilation and its margin; None plans on the dilated grid.
+    scan_side_clearance: float | None = None
+    #: planning_node's local_grid_m / local_grid_ahead_m defaults: the local grid's side
+    #: (m), and how far ahead of the camera along its heading its centre sits (m).
+    local_grid_m: float = 5.0
+    local_grid_ahead_m: float = 0.0
+    #: How many equal circles stand in for the footprint where a check is against
+    #: points rather than a grid (the movers' forecasts): more is a tighter cover.
+    body_circles: int = 2
     obstacle: ObstacleConfig = field(default_factory=ObstacleConfig)
 
     @property
@@ -109,6 +137,11 @@ class RobotConfig:
         for the operator, so what is shown is what is checked."""
         front, rear, width = self.footprint_scale
         return self.front_len * front, self.rear_len * rear, self.half_width * width
+
+    def circles(self):
+        """circles_over the collision footprint: footprint_scale shrinks them as it does
+        the grid check."""
+        return circles_over(*self.collision_footprint(), self.body_circles)
 
     @property
     def arrival_radius(self):
@@ -154,6 +187,12 @@ class RobotConfig:
 # FLOOR_CLEARANCE_M, negated: the origin's standing height plus the camera's height
 # above the origin [CAD].
 
+#: The quadrupeds' braking. A b2 executes a stop commanded as a step (cmd_vel_control's
+#: reverse) at 2.0-2.4 m/s^2 and stays on its feet (rig 018 bags, 2026-10-27); this sits
+#: well under that. go2 has not been measured: same value until it is (pilot's
+#: tools/react/brake.py reads it off a bag).
+QUADRUPED_DECEL = 1.5
+
 GO2_CONFIG = RobotConfig(
     name='go2',
     # [CAD] 0.342 / 0.325 / 0.169; [ROS] 0.33-0.34 / 0.36 (rear knees) / 0.16;
@@ -169,6 +208,7 @@ GO2_CONFIG = RobotConfig(
     # wall turning in place in tight spots; 1.0 is the operator's call. go2w and b2
     # take the same number unmeasured.
     max_angular_vel=1.0,
+    max_linear_decel=QUADRUPED_DECEL,
     # The band keeps the default -0.45: measured on 65, whose camera is 0.515 m up
     # (FLOOR_CLEARANCE_M). [DOC] 0.33 + [CAD] 0.127 would put it at 0.457 m (-0.39);
     # the rig's measurement wins over the documented StandUp height.
@@ -222,6 +262,7 @@ B2_CONFIG = RobotConfig(
     # the insight9's 0.05; +-0.01.
     camera_fwd=0.40, camera_left=0.050,
     safety_radius=0.05,
+    max_linear_decel=QUADRUPED_DECEL,
     # The operator's call, 2026-10-13, as go2's: a 15-degree turn row reaches the chassis
     # as 0.1-0.26 rad/s, and b2 yawed 0.06 rad/s on those (122, round r11, 90s stuck).
     min_angular_vel=0.2,
@@ -239,6 +280,16 @@ B2_CONFIG = RobotConfig(
     # station's roof for an obstacle on 122 and became 0.2 on 2026-11-13; the body's
     # highest point plus 0.05 is lower still.
     obstacle=ObstacleConfig(robot_z_bottom=-0.64),
+    # Two circles would stand ~0.12 m proud of the body's sides, and passing someone in a
+    # corridor did not fit (ir-sim popup1m); four stand ~0.04 m proud.
+    body_circles=4,
+    # 3.5 m ahead of the camera and 2.0 m behind: turning about, the 1.1 m body needs
+    # what is behind it on the grid, and 1.5 m behind was too little to start the turn.
+    local_grid_m=5.5,
+    local_grid_ahead_m=0.75,
+    # The operator's call, 2026-11-12. On the dilated grid SCAN needed a 0.93 m passage, and
+    # it stood and paced at a 0.63 m one on the rig; 0.08 m at the sides is 0.61 m.
+    scan_side_clearance=0.08,
 )
 
 B2W_CONFIG = replace(

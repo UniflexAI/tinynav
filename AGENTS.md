@@ -2,14 +2,14 @@
 This repo hosts **TinyNav**, a ROS 2 Humble–based stereo SLAM + mapping + planning stack optimized for Jetson/desktop GPUs. Use this guide when automating edits or troubleshooting with an AI coding agent.
 
 ## Project Snapshot
-- Core ROS 2 nodes: `perception_node.py` (stereo odom + depth + TensorRT feature/stereo models), `planning_node.py` (occupancy grid, ESDF, trajectory library scoring), `control_node.py`/`path_follow_node.py` (teleop + trajectory following), `driver_node.py` (KITTI playback), `map_node.py` (loop closure, pose graph, map merge, DINO features).
+- Core ROS 2 nodes: `perception_node.py` (stereo odom + depth + TensorRT feature/stereo models), `planning_node.py` (occupancy grid, ESDF, SCAN-Planner local trajectory), `control_node.py`/`path_follow_node.py` (teleop + trajectory following), `driver_node.py` (KITTI playback), `map_node.py` (loop closure, pose graph, map merge, DINO features).
 - Performance levers: Numba JIT in planners/mappers, C++ bindings in `tinynav/cpp` (`tinynav_cpp_bind` via scikit-build), TensorRT engines in `tinynav/models`.
 - Typical ROS topics: `/camera/camera/infra1|infra2/image_rect_raw`, `/camera/camera/accel|gyro/sample`, `/slam/odometry`, `/slam/depth`, `/slam/keyframe_*`, `/planning/trajectory_path`, `/planning/height_map`, `/cmd_vel`.
 
 ## Repo Map
 - `tinynav/core/`: main ROS 2 nodes, math utils, TRT model wrappers.
 - `tinynav/platforms/`: control bindings for LeKiwi (`lekiwi_control.py`) and simulator.
-- `tinynav/cpp/`: raycasting, pose graph solve, bundle adjustment; built into `tinynav_cpp_bind`.
+- `tinynav/cpp/`: pose graph solve, bundle adjustment (`tinynav_cpp_bind`); the SCAN planner (`tinynav_scan_bind`).
 - `tinynav/models/`: prebuilt TensorRT engines (SuperPoint, LightGlue, stereo fusion, etc).
 - `scripts/`: tmux launchers (`run_navigation.sh`, `run_planning.sh`, `run_rosbag_examples.sh`, `run_rosbag_build_map.sh`, `run_realsense_*`), env checks, 3DGS generation helper.
 - `docs/`: quickstart docs and RViz config.
