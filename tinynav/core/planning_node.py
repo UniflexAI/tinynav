@@ -1037,8 +1037,9 @@ class PlanningNode(Node):
         self.declare_parameter('mover_classes', mover_class_names())
         self.declare_parameter('parkable_classes', parkable_class_names())
         # Keep trajectories off where mover_node's movers will be (SCAN's movers' term and the
-        # movers' check).
-        self.declare_parameter('track_movers', True)
+        # movers' check). Off by default: pilot-nav.json starts no mover_node, and the planner
+        # avoids people through the grid's dynamic layer alone.
+        self.declare_parameter('track_movers', False)
         # The only planner and grid there are. Still declared, so that a launch asking for
         # another one fails here instead of quietly running these.
         self.declare_parameter('local_planner', 'scan')
