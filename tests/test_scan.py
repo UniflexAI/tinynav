@@ -75,6 +75,13 @@ def _pressed():
     return _box(np.zeros(SHAPE, bool), -2, 8, wall - RES / 4, 3)
 
 
+def _pressed_short_boxed():
+    """_pressed's wall ending 0.6 m on, and a box behind the rear (the go2 rig, 2026-11-24)."""
+    m = _pressed()
+    m[OX + (np.arange(SHAPE[0]) + 0.5) * RES > 0.6] = False
+    return _box(m, -ROBOT_CONFIG.rear_len - 0.35, -ROBOT_CONFIG.rear_len - 0.1, -0.4, 0.2)
+
+
 def _sdf(mask):
     return ((distance_transform_edt(~mask) - distance_transform_edt(mask)) * RES).astype(np.float32)
 
@@ -135,7 +142,7 @@ class PlanTest(unittest.TestCase):
 
     def _reach(self, mask, start, target):
         return sb.reach(_sdf(mask), OX, OY, RES, np.asarray(start, float), np.asarray(target, float),
-                        list(CIRC_FWD), CIRC_R, pn.SCAN_MARGIN_M, 100000)
+                        list(CIRC_FWD), CIRC_R, pn.SCAN_MARGIN_M, 100000, 0.0)
 
     def test_reach_an_open_target_as_it_is(self):
         r = self._reach(_corridor(), [0.0, 0.0], [4.5, 0.0])
@@ -185,6 +192,32 @@ class PlanTest(unittest.TestCase):
         r = sb.reach(sdf, OX, OY, RES, np.zeros(2), np.array([3.0, -0.2]), list(CIRC_FWD), CIRC_R,
                      pn.SCAN_MARGIN_M, 100000, 0.0)
         self.assertEqual(r['kind'], 'in map')
+
+    @dilated
+    def test_reach_from_pressed_with_the_target_behind_leaves_nose_first(self):
+        # A way off backing, or turning about by the wall, is one the robot cannot drive.
+        m = _pressed_short_boxed()
+        sdf = pn.start_relief(_sdf(m), _sdf(m), np.array([OX, OY]), RES, np.zeros(2),
+                              np.outer(CIRC_FWD, [1.0, 0.0]), np.inf,
+                              ROBOT_CONFIG.obstacle.dilation_cells * RES + pn.SCAN_MARGIN_M,
+                              float(np.hypot(max(ROBOT_CONFIG.front_len, ROBOT_CONFIG.rear_len),
+                                             ROBOT_CONFIG.half_width)), pn.SCAN_RELIEF_M)[0]
+        r = sb.reach(sdf, OX, OY, RES, np.zeros(2), np.array([-1.5, -0.2]), list(CIRC_FWD), CIRC_R,
+                     pn.SCAN_MARGIN_M, 100000, 0.0)
+        self.assertEqual(r['kind'], 'in map')
+        k = r['turns'][0]
+        self.assertGreaterEqual(k, 1)
+        self.assertTrue((r['way'][:k + 1, 0] >= -RES).all(), r['way'][:k + 1])   # no backing before it
+
+    def test_reach_a_target_behind_in_the_open_turns_at_the_start(self):
+        r = self._reach(np.zeros(SHAPE, bool), [0.0, 0.0], [-1.0, 0.0])
+        self.assertEqual(list(r['turns']), [0])
+        self.assertLess(r['way'][3][0], 0.0)
+
+    def test_reach_along_a_corridor_round_a_box_makes_no_turn(self):
+        r = self._reach(_corridor(), [0.0, 0.0], [4.5, 0.0])
+        self.assertEqual(r['kind'], 'in map')
+        self.assertEqual(list(r['turns']), [])
 
     def test_the_body_terms_gradient_matches_its_cost(self):
         sdf = _sdf(_corridor())

@@ -201,12 +201,68 @@ struct Quintic {
 // cell wide round the grid, the body free where it is off the grid -- the paper's hypothesis
 // way for a target the grid holds no way to (Sec. V-C); the cells of the way in the ring
 // are outside the grid.
+//
+// Given `start_yaw`, each cell also keeps the heading the robot has there (its last step), and a
+// step TURN_CHECK_RAD or more off it is a turn in place in the cell it leaves: taken only when
+// the body's circles stay clear all the way round (Spin), the robot then facing the step.
+// Over TURN_ABOUT_RAD it turns about, which a B-spline cannot follow: `turns` gets the index of
+// every way point it turns about in (0: the start).
 constexpr int HEADING_CELLS = 4;
+constexpr double TURN_CHECK_RAD = 3 * M_PI / 8;   // a one-cell jog (45 deg) is no turn in place
+constexpr double TURN_ABOUT_RAD = M_PI / 2;
+constexpr double SWEEP_STEP_RAD = 5 * M_PI / 180;
+
+constexpr int SWEEP_N = 72;   // 2 pi / SWEEP_STEP_RAD
+
+// Inputs differ by at most 2 pi here: no trigonometry on the A*'s inner loop.
+double wrap_angle(double a) {
+  if (a > M_PI) a -= 2 * M_PI;
+  if (a < -M_PI) a += 2 * M_PI;
+  return a;
+}
+
+// Turns in place at one point, its neighbours' share: clear for a whole turn when the point is
+// clear by the circles' reach (the distance changes by at most the way moved, a cell more for the
+// interpolation) -- most points are --, else the body's clearance at headings on a SWEEP_STEP_RAD
+// lattice, each worked out once.
+struct Spin {
+  const Grid &g;
+  const Body &b;
+  Eigen::Vector2d p;
+  bool outside_free;
+  int whole = -1;
+  std::array<signed char, SWEEP_N> lattice;
+
+  Spin(const Grid &g, const Body &b, const Eigen::Vector2d &p, bool outside_free)
+      : g(g), b(b), p(p), outside_free(outside_free) {
+    lattice.fill(-1);
+  }
+
+  // From `from` (where the body stands clear) to `to`, the short way round.
+  bool clear(double from, double to) {
+    if (whole < 0) {
+      double reach = 0.0;
+      for (double f : b.fwd) reach = std::max(reach, std::abs(f));
+      whole = g.inside(p) && g.at(p) >= reach + b.r + b.margin + g.res;
+    }
+    if (whole) return true;
+    const double end = from + wrap_angle(to - from);
+    const int lo = static_cast<int>(std::ceil(std::min(from, end) / SWEEP_STEP_RAD));
+    const int hi = static_cast<int>(std::floor(std::max(from, end) / SWEEP_STEP_RAD));
+    for (int k = lo; k <= hi; k++) {
+      signed char &o = lattice[((k % SWEEP_N) + SWEEP_N) % SWEEP_N];
+      if (o < 0) o = occupied(g, b, p, k * SWEEP_STEP_RAD, outside_free);
+      if (o) return false;
+    }
+    return !occupied(g, b, p, to, outside_free);
+  }
+};
 
 std::vector<Eigen::Vector2d> grid_astar(const Grid &g, const Body &body, Eigen::Vector2d a, Eigen::Vector2d b,
                                         int max_expand, bool virtual_layer = false,
                                         double start_yaw = std::numeric_limits<double>::quiet_NaN(),
-                                        double goal_yaw = std::numeric_limits<double>::quiet_NaN()) {
+                                        double goal_yaw = std::numeric_limits<double>::quiet_NaN(),
+                                        std::vector<int> *turns = nullptr) {
   std::vector<Eigen::Vector2d> out;
   const int ring = virtual_layer ? 1 : 0;
   const int W = g.nx + 2 * ring, H = g.ny + 2 * ring;   // cells, ring included
@@ -225,7 +281,7 @@ std::vector<Eigen::Vector2d> grid_astar(const Grid &g, const Body &body, Eigen::
   };
   auto in_ring = [&](int i, int j) { return i < ring || j < ring || i >= W - ring || j >= H - ring; };
   auto occ = [&](int i, int j, double yaw) { return !in_ring(i, j) && occupied(g, body, centre(i, j), yaw, virtual_layer); };
-  const double yaw0 = std::isfinite(start_yaw) ? start_yaw : path_yaw;
+  const double yaw0 = std::isfinite(start_yaw) ? std::atan2(std::sin(start_yaw), std::cos(start_yaw)) : path_yaw;
   int si, sj, gi, gj;
   if (!idx(a, si, sj) || in_ring(si, sj) || !idx(b, gi, gj)) return out;
   // The start where it is, not its cell's centre: a body pressed to an obstacle is free by
@@ -243,7 +299,9 @@ std::vector<Eigen::Vector2d> grid_astar(const Grid &g, const Body &body, Eigen::
   const size_t n = static_cast<size_t>(W) * H;
   std::vector<double> cost(n, std::numeric_limits<double>::infinity());
   std::vector<int> parent(n, -1);
-  std::vector<char> closed(n, 0);
+  std::vector<char> closed(n, 0), about(n, 0);
+  std::vector<double> head(n, yaw0);
+  const bool turn_checked = std::isfinite(start_yaw);
   // Where the way stood HEADING_CELLS cells before `cur`; short of that, the start, set back
   // along yaw0 by the cells missing.
   auto anchor = [&](int cur) {
@@ -272,6 +330,7 @@ std::vector<Eigen::Vector2d> grid_astar(const Grid &g, const Body &body, Eigen::
     if (cur == goal) break;
     const int ci = cur / H, cj = cur % H;
     const Eigen::Vector2d from = anchor(cur);
+    Spin spin(g, body, cur == s ? a : centre(ci, cj), virtual_layer);
     for (int di = -1; di <= 1; di++)
       for (int dj = -1; dj <= 1; dj++) {
         if (!di && !dj) continue;
@@ -280,17 +339,38 @@ std::vector<Eigen::Vector2d> grid_astar(const Grid &g, const Body &body, Eigen::
         const int nb = i * H + j;
         if (closed[nb]) continue;
         const Eigen::Vector2d d = centre(i, j) - from;
-        if (occ(i, j, std::atan2(d(1), d(0))) &&
-            occ(i, j, std::atan2(static_cast<double>(dj), static_cast<double>(di))) &&
-            !(nb == goal && end_yaw && !occ(i, j, goal_yaw)))
-          continue;
+        static const double STEP_YAW[3][3] = {{-3 * M_PI / 4, M_PI, 3 * M_PI / 4},
+                                              {-M_PI / 2, 0.0, M_PI / 2},
+                                              {-M_PI / 4, 0.0, M_PI / 4}};
+        const double step = STEP_YAW[di + 1][dj + 1];
+        const double turn = turn_checked ? std::abs(wrap_angle(step - head[cur])) : 0.0;
+        const bool goal_faced = nb == goal && end_yaw && !occ(i, j, goal_yaw);
+        // The heading the body passed with: the way's over its last cells while that is near
+        // the step (not just after a turn about), else the step's.
+        double yaw = step;
+        if (turn >= TURN_CHECK_RAD) {
+          if ((occ(i, j, step) && !goal_faced) || !spin.clear(head[cur], step)) continue;
+        } else {
+          const double along = std::atan2(d(1), d(0));
+          const bool along_free = !occ(i, j, along);
+          if (!along_free && occ(i, j, step) && !goal_faced) continue;
+          if (along_free && std::abs(wrap_angle(along - step)) < TURN_CHECK_RAD) yaw = along;
+        }
         const double c = cost[cur] + std::hypot(di, dj) * g.res;
-        if (c < cost[nb]) cost[nb] = c, parent[nb] = cur, q.push({c + h(i, j), nb});
+        if (c < cost[nb]) {
+          cost[nb] = c, parent[nb] = cur, head[nb] = yaw, about[nb] = turn > TURN_ABOUT_RAD;
+          q.push({c + h(i, j), nb});
+        }
       }
   }
   if (!closed[goal]) return out;
-  for (int c = goal; c != -1; c = parent[c]) out.push_back(centre(c / H, c % H));
-  std::reverse(out.begin(), out.end());
+  std::vector<int> ids;
+  for (int c = goal; c != -1; c = parent[c]) ids.push_back(c);
+  std::reverse(ids.begin(), ids.end());
+  for (size_t k = 0; k < ids.size(); k++) {
+    out.push_back(centre(ids[k] / H, ids[k] % H));
+    if (turns && k > 0 && about[ids[k]]) turns->push_back(static_cast<int>(k) - 1);
+  }
   return out;
 }
 
@@ -985,7 +1065,8 @@ py::dict plan(const SdfArray &sdf, double ox, double oy, double res, Eigen::Vect
 // along the way until the body fits inside the grid} when only that way does (the paper's
 // dead-end recovery, Sec. V-C: a bounded move toward the grid's edge, which the grid
 // follows); {kind: "none"} when neither does. The way starts out facing `start_yaw`, the
-// robot's heading, when it is given, and may end facing `goal_yaw` when that is (grid_astar).
+// robot's heading, when it is given, and may end facing `goal_yaw` when that is (grid_astar);
+// it comes with `turns`, the indices of its points the robot turns about in (0: where it stands).
 py::dict reach(const SdfArray &sdf, double ox, double oy, double res, Eigen::Vector2d start, Eigen::Vector2d target,
                std::vector<double> circ_fwd, double circ_r, double margin, int max_expand, double start_yaw,
                double goal_yaw) {
@@ -993,13 +1074,15 @@ py::dict reach(const SdfArray &sdf, double ox, double oy, double res, Eigen::Vec
   const Grid g{sdf.data(), static_cast<int>(sdf.shape(0)), static_cast<int>(sdf.shape(1)), res, ox, oy};
   const Body body{circ_fwd, circ_r, margin};
   py::dict out;
-  auto way = grid_astar(g, body, start, target, max_expand, false, start_yaw, goal_yaw);
+  std::vector<int> turns;
+  auto way = grid_astar(g, body, start, target, max_expand, false, start_yaw, goal_yaw, &turns);
   if (!way.empty()) {
     out["kind"] = "in map";
     out["point"] = way.back();
     Eigen::MatrixXd m(way.size(), 2);
     for (size_t k = 0; k < way.size(); k++) m.row(k) = way[k].transpose();
     out["way"] = m;
+    out["turns"] = turns;
     return out;
   }
   way = grid_astar(g, body, start, target, max_expand, true, start_yaw, goal_yaw);
