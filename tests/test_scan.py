@@ -6,6 +6,8 @@ image built before it does not have.
 """
 from __future__ import annotations
 
+import os
+import tempfile
 import time
 import types
 import unittest
@@ -598,12 +600,12 @@ class NodeTest(unittest.TestCase):
             self.assertFalse(said.startswith('plan'), said)
 
     @dilated
-    def test_pressed_with_the_target_behind_it_plans_on_to_where_it_turns(self):
+    def test_pressed_with_the_target_behind_it_makes_room_for_the_turn(self):
         # The go2 rig, 2026-11-24: every plan past reach's turn about started with that turn.
         for now in (100.0, 100.1, 100.2):
             row, _, said, stopped = self._frame(_pressed_short_boxed(), [0.0, 0.0], 0.0, [-3.0, -0.8], now)
         self.assertFalse(stopped, said)
-        self.assertTrue(said.startswith('turn spot (ahead') or 'to turn' in said, said)
+        self.assertTrue(said.startswith(('turn spot (ahead', 'sidestep')), said)
         self.assertGreater(row[0, -1, 0], 0.0)
 
     def test_a_target_behind_in_the_open_is_planned_without_a_cut(self):
@@ -619,6 +621,92 @@ class NodeTest(unittest.TestCase):
         for now in (100.0, 100.1, 100.2):
             _, _, said, _ = self._frame(np.zeros(SHAPE, bool), [0.0, 0.0], 0.0, [-1.0, 0.0], now)
             self.assertTrue(said.startswith(('plan', 'commit', 'stop', 'turn', 'kept', 'back')), said)
+
+    def test_every_attempts_reason_is_said(self):
+        # The last attempt's reason alone ('time budget', mostly, on the rig) hid what failed.
+        reasons = iter(['solver -1005', 'start in an obstacle', 'solver -1008', 'solver -1005'])
+        self.n._scan = types.SimpleNamespace(evaluate=sb.evaluate, reach=sb.reach,
+                                             plan=lambda *a, **k: dict(ok=False, reason=next(reasons)))
+        _, _, said, stopped = self._frame(np.zeros(SHAPE, bool), [0.0, 0.0], 0.0, [2.0, 0.0], 100.0)
+        self.assertTrue(stopped, said)
+        for why in ('solver -1005', 'start in an obstacle', 'solver -1008'):
+            self.assertIn(why, said)
+
+    def test_a_slow_reach_does_not_eat_the_plans_budget(self):
+        # On the Jetson a dead end's reach alone took the 15 ms: no plan was ever tried.
+        calls = []
+
+        def reach(*a, **k):
+            time.sleep(2 * pn.SCAN_BUDGET_MS / 1e3)
+            return sb.reach(*a, **k)
+
+        def plan(*a, **k):
+            calls.append(1)
+            return dict(ok=False, reason='no')
+        self.n._scan = types.SimpleNamespace(evaluate=sb.evaluate, reach=reach, plan=plan)
+        self._frame(np.zeros(SHAPE, bool), [0.0, 0.0], 0.0, [2.0, 0.0], 100.0)
+        self.assertTrue(calls)
+
+    def _rig_1515(self):
+        """(mask, centre, heading, target) of the go2 rig's planner at 2026-11-24 15:15 (its
+        own grid, route and target): the nose 0.16 m off a wall, cells behind to the right, the
+        target behind; no turn in place passes, nor backing off, and reach finds no way."""
+        z = np.load(os.path.join(os.path.dirname(__file__), 'data', 'scan_go2_20261124_1515.npz'))
+        mask = np.unpackbits(z['mask'])[:int(np.prod(z['shape']))].reshape(z['shape']).astype(bool)
+        self.n.origin, self.n.resolution = np.r_[z['origin'], 0.0], float(z['resolution'])
+        self.n.grid_shape = (mask.shape[0], mask.shape[1], self.n.grid_shape[2])
+        self.n.unknown_cells = lambda: np.zeros(mask.shape, bool)
+        self.n.dynamic_cells = lambda: np.zeros(mask.shape, bool)
+        route = z['route'].astype(float)
+        self.n._route_in_world = lambda: route
+        return mask, z['centre'], float(z['heading']), np.r_[z['target'], 0.0]
+
+    def test_on_the_rigs_dead_end_it_sidesteps_left(self):
+        mask, c, th, target = self._rig_1515()
+        for k in range(4):
+            row, _, said, stopped = self._frame(mask, c, th, target, 100.0 + 0.1 * k)
+            if not stopped:
+                break
+        self.assertFalse(stopped, said)
+        self.assertTrue(said.startswith('sidestep (left'), said)
+        left = np.array([-np.sin(th), np.cos(th)])
+        self.assertGreater(float((row[0, -1, :2] - c) @ left), 0.05)
+        np.testing.assert_allclose([pn.heading_of_pose7(q) for q in row[0]], th, atol=1e-6)
+
+    def test_a_turn_about_with_no_room_is_not_planned_to(self):
+        # A corridor no turn about fits in: driven to reach's turn, the robot would stand there
+        # as it stands here (the rig drove into a dead end so at 15:15).
+        front, rear, half_w = ROBOT_CONFIG.footprint_from_control()
+        y = half_w + 0.12
+        m = _box(_box(np.zeros(SHAPE, bool), -2, 8, y, 3), -2, 8, -3, -y)
+        out = np.c_[np.arange(21) * 0.05, np.zeros(21)]
+        way = np.r_[out, out[::-1][1:] - [0.0, 0.0]]
+        self.n._scan = types.SimpleNamespace(
+            evaluate=sb.evaluate, plan=sb.plan,
+            reach=lambda *a, **k: dict(kind='in map', point=way[-1], way=way, turns=[20]))
+        for k in range(3):
+            _, _, said, _ = self._frame(m, [0.0, 0.0], 0.0, [-1.0, 0.0], 100.0 + 0.1 * k)
+            self.assertNotIn('to turn', said)
+
+    def test_stood_long_it_keeps_the_scene_once(self):
+        # The planner's own view of a standstill, to replay it: its grid, pose, target, route
+        # and why, written once per standstill.
+        with tempfile.TemporaryDirectory() as d:
+            self.n._stuck_dump_dir = d
+            self.n.unknown_cells = lambda: np.ones(SHAPE, bool)     # no backing off: nothing seen
+            self.n._route_in_world = lambda: np.array([[0.0, 0.0], [2.0, 0.0]])
+            self.n._scan = types.SimpleNamespace(evaluate=sb.evaluate, reach=sb.reach,
+                                                 plan=lambda *a, **k: dict(ok=False, reason='no'))
+            for k in range(50):
+                self._frame(np.zeros(SHAPE, bool), [0.0, 0.0], 0.0, [2.0, 0.0], 100.0 + 0.1 * k)
+            files = os.listdir(d)
+            self.assertEqual(len(files), 1, files)
+            z = np.load(os.path.join(d, files[0]))
+            for key in ('mask', 'unknown', 'origin', 'resolution', 'pose', 'target', 'route', 'circles',
+                        'margin', 'why'):
+                self.assertIn(key, z.files)
+            self.assertEqual(tuple(z['shape']), SHAPE)
+            self.assertLess(os.path.getsize(os.path.join(d, files[0])), 1 << 20)
 
     def test_a_way_turning_at_the_start_and_on_is_not_turned_to_nowhere(self):
         # turns [0, k]: the turn at the start is the plan's to make; a spot taken for the later one
