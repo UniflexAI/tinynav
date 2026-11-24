@@ -759,18 +759,19 @@ class NodeTest(unittest.TestCase):
         _, _, said, _ = self._frame(np.zeros(SHAPE, bool), [0.0, 0.0], 0.0, [1.0, 0.0], 100.0)
         self.assertIn('to turn', said)
 
-    def test_the_moves_one_standstill_may_make_are_capped(self):
-        # No plan, the target off the nose: room is made for the turn to it, but not for ever.
+    def test_room_made_for_the_turn_to_the_target_is_capped(self):
+        # No plan, the target off the nose: room is made for the turn to it, but not for ever
+        # (each move restarts the frames stood, so nothing else would end it).
         self._stub(None, plan=lambda *a, **k: dict(ok=False, reason='no'))
         started, prev = 0, ''
         for k in range(200):
             _, _, said, _ = self._frame(np.zeros(SHAPE, bool), [0.0, 0.0], 0.0, [-1.0, 1.0], 100.0 + 0.1 * k)
             head = said.split(' (')[0]
-            if head != prev and head in ('turn spot', 'sidestep', 'turn first', 'back off'):
+            if head != prev and head in ('turn spot', 'sidestep'):
                 started += 1
             prev = head
         self.assertGreater(started, 0)
-        self.assertLessEqual(started, pn.SCAN_STANDSTILL_MOVES)
+        self.assertLessEqual(started, pn.SCAN_AIM_MOVES)
 
     def test_the_escape_wait_does_not_hold_the_turn_in_place(self):
         checks = self._checks(np.zeros(SHAPE, bool), [0.0, 0.0], 0.0, [-1.0, 0.0])

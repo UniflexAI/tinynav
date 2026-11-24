@@ -716,9 +716,10 @@ SCAN_SIDESTEP_M = (0.1, 0.2, 0.3, 0.4, 0.5)
 SCAN_SIDESTEP_CHECKS = 4
 SCAN_ESCAPE_WAIT_S = 0.5
 #: One standstill -- from the first frame with no plan to the next plan driven, or to the target
-#: moving SCAN_TARGET_MOVED_M -- makes at most SCAN_STANDSTILL_MOVES moves (turns first, spots,
-#: sidesteps, back-offs), then stands: each move ends the frames stood, not the standstill.
-SCAN_STANDSTILL_MOVES = 3
+#: moving SCAN_TARGET_MOVED_M -- makes room for the turn to the target, with no plan to make it
+#: for, at most SCAN_AIM_MOVES times: each move restarts the frames stood, and nothing else
+#: ends such moves. Moves for a plan's own refused turn, and back-offs, are not counted.
+SCAN_AIM_MOVES = 2
 #: SCAN_DUMP_AFTER_S (s) into a standstill, the planner's view is written once to the
 #: stuck_dump_dir parameter's directory (empty: none) as an .npz, to replay offline.
 SCAN_DUMP_AFTER_S = 3.0
@@ -1725,18 +1726,18 @@ class PlanningNode(Node):
         ep, target = self._scan_episode, self._scan_target
         if ep is None or (target is not None and ep['target'] is not None
                           and np.hypot(*(np.asarray(target[:2], float) - ep['target'])) > SCAN_TARGET_MOVED_M):
-            ep = self._scan_episode = dict(since=now, moves=0, written=False,
+            ep = self._scan_episode = dict(since=now, aim_moves=0, written=False,
                                            target=None if target is None else np.asarray(target[:2], float))
         return ep
 
-    def _scan_escape(self, init_p, theta0, turn, checks, now, n, spin=True):
+    def _scan_escape(self, init_p, theta0, turn, checks, now, n, spin=True, aim=False):
         """_plan_scan's return for the move that makes room for a turn by `turn` (rad): the turn
         where it stands (when `spin`), else -- not within SCAN_ESCAPE_WAIT_S of a search that found
         nothing -- straight on or back to where it can make it (_scan_spot), else a step sideways
-        (_scan_sidestep); set to be driven on, one of the standstill's SCAN_STANDSTILL_MOVES. None
-        when there is none, or the standstill has made them all."""
+        (_scan_sidestep); set to be driven on. With `aim` (the turn is to the target, no plan
+        refused it) one of the standstill's SCAN_AIM_MOVES. None when there is none, or none left."""
         episode = self._scan_standstill(now)
-        if episode['moves'] >= SCAN_STANDSTILL_MOVES:
+        if aim and episode['aim_moves'] >= SCAN_AIM_MOVES:
             return None
         rows, what = (self._scan_spin(init_p, theta0, turn, checks), 'turn first') if spin else (None, '')
         if rows is None:
@@ -1750,7 +1751,7 @@ class PlanningNode(Node):
             if rows is None:
                 self._scan_escape_after = now + SCAN_ESCAPE_WAIT_S
                 return None
-        episode['moves'] += 1
+        episode['aim_moves'] += aim
         self._scan_back, self._scan_still = (now, rows, what), None
         rest = _hold_to(rows, n)[:, :n]
         self._scan_dense = rest
@@ -1758,17 +1759,19 @@ class PlanningNode(Node):
 
     def _scan_sidestep(self, init_p, theta0, turn, checks):
         """(rows (1, S, 7), what): facing as it does, to the nearest place SCAN_SIDESTEP_M off to
-        the left, right, back-left or back-right where the body can turn by `turn` (rad) and the
-        way there passes the checks on cells the camera has seen -- the place first screened by
-        the distance there being the body's reach --; (None, '') when none of the first
-        SCAN_SIDESTEP_CHECKS such places does. cmd_vel_control walks it sideways."""
+        the left, right, back-left or back-right where the body can turn all the way round, else
+        the nearest where it can turn by `turn` (rad), the way there passing the checks on cells
+        the camera has seen -- each place first screened by the distance there being the body's
+        reach --; (None, '') when none of the first SCAN_SIDESTEP_CHECKS such places does. A place
+        the one turn alone passes from may leave the plan's own turn refused, and it steps again.
+        cmd_vel_control walks it sideways."""
         esdf = checks[0]
         front, rear, half_w = self._collision_fp
         reach = float(np.hypot(max(front, rear), half_w))
         c, s = np.cos(theta0), np.sin(theta0)
         sides = (('left', 0.0, 1.0), ('right', 0.0, -1.0),
                  ('back-left', -np.sqrt(0.5), np.sqrt(0.5)), ('back-right', -np.sqrt(0.5), -np.sqrt(0.5)))
-        tried = 0
+        tried, fallback = 0, (None, '')
         for d in SCAN_SIDESTEP_M:
             for name, bx, by in sides:
                 u = np.array([c * bx - s * by, s * bx + c * by])
@@ -1777,7 +1780,7 @@ class PlanningNode(Node):
                 if cell is None or esdf[cell] < reach:
                     continue
                 if tried == SCAN_SIDESTEP_CHECKS:
-                    return None, ''
+                    return fallback
                 tried += 1
                 k = max(1, int(np.ceil(d / (SCAN_SPOT_SPEED * self._traj_dt))))
                 rows = pose7_from(init_p[:2] + np.outer(np.arange(k + 1) / k * d, u), np.full(k + 1, theta0),
@@ -1786,10 +1789,15 @@ class PlanningNode(Node):
                 if refusal is None and checks[1] is not None and not np.isfinite(
                         self.score_trajectories(rows, p7, checks[1], *checks[2:])[0][0]):
                     refusal = 'unseen'
-                if refusal is None and self._scan_refusal(rows[:, -1:].repeat(2, axis=1), turn, np.r_[p, init_p[2]],
-                                                          theta0, *checks)[0] is None:
+                if refusal is not None:
+                    continue
+                there = np.r_[p, init_p[2]]
+                if self._scan_spin(there, theta0, 2 * np.pi, checks) is not None:
                     return rows, f'sidestep ({name} {d:.2f} m)'
-        return None, ''
+                if fallback[0] is None and self._scan_refusal(rows[:, -1:].repeat(2, axis=1), turn, there,
+                                                              theta0, *checks)[0] is None:
+                    fallback = rows, f'sidestep ({name} {d:.2f} m)'
+        return fallback
 
     def _scan_spin(self, init_p, theta0, turn, checks):
         """(1, S, 7) rows turning by `turn` (rad) where the robot stands, when they pass the
@@ -1943,8 +1951,9 @@ class PlanningNode(Node):
         angle --; tried again from random first guesses -- and checked; the driven one while it
         has a way to go and its first SCAN_EMERGENCY_S pass the checks; room made for the turn a
         refused plan starts with, or, stood, for the turn to the target (_scan_escape); standing
-        still, and after SCAN_BACK_AFTER_S backing straight off. A standstill makes at most
-        SCAN_STANDSTILL_MOVES moves, and is written out SCAN_DUMP_AFTER_S into it. A body
+        still, and after SCAN_BACK_AFTER_S backing straight off. A standstill makes room for the
+        turn to the target at most SCAN_AIM_MOVES times, and is written out SCAN_DUMP_AFTER_S into
+        it. A body
         pressed into its clearance is held to no more than it starts with (_scan_relief).
         `checks` are _scan_refusal's map arguments after the row."""
         n = num_steps
@@ -2146,7 +2155,7 @@ class PlanningNode(Node):
             d = float(np.arctan2(aim[1] - init_p[1], aim[0] - init_p[0])) - theta0
             lead = float(np.arctan2(np.sin(d), np.cos(d)))
             if abs(lead) > SCAN_TURN_CHECK_RAD:
-                escape = self._scan_escape(init_p, theta0, lead, checks, now, n, spin=False)
+                escape = self._scan_escape(init_p, theta0, lead, checks, now, n, spin=False, aim=True)
                 if escape is not None:
                     return escape
         still = np.repeat(pose7_from(init_p[None, :2], [theta0], init_p[2])[None], n, axis=1)
@@ -2154,7 +2163,7 @@ class PlanningNode(Node):
         stood_before = self._scan_still is not None
         if self._scan_still is None:
             self._scan_still = now
-        elif now - self._scan_still >= SCAN_BACK_AFTER_S and episode['moves'] < SCAN_STANDSTILL_MOVES:
+        elif now - self._scan_still >= SCAN_BACK_AFTER_S:
             back = BACK_OFF_M / BACK_OFF_SPEED
             k = int(round(back / self._traj_dt))
             fwd = np.array([np.cos(theta0), np.sin(theta0)])
@@ -2166,7 +2175,6 @@ class PlanningNode(Node):
                     self.score_trajectories(rows[:, :n], p, checks[1], *checks[2:])[0][0]):
                 refusal = 'unseen'
             if refusal is None:
-                episode['moves'] += 1
                 self._scan_back, self._scan_still = (now, rows, 'back off'), None
                 self._scan_dense = rows[:, :n]
                 return rows[:, :n], p, f'back off ({why})', False
