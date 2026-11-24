@@ -205,8 +205,9 @@ struct Quintic {
 // Given `start_yaw`, each cell also keeps the heading the robot has there (its last step), and a
 // step TURN_CHECK_RAD or more off it is a turn in place in the cell it leaves: taken only when
 // the body's circles stay clear all the way round (Spin), the robot then facing the step.
-// Over TURN_ABOUT_RAD it turns about, which a B-spline cannot follow: `turns` gets the index of
-// every way point it turns about in (0: the start).
+// From TURN_ABOUT_RAD on it turns about, which a B-spline cannot follow: `turns` gets the index
+// of every way point it turns about in (0: the start). A right-angle step is one on every
+// platform: rounding alone must not decide it.
 constexpr int HEADING_CELLS = 4;
 constexpr double TURN_CHECK_RAD = 3 * M_PI / 8;   // a one-cell jog (45 deg) is no turn in place
 constexpr double TURN_ABOUT_RAD = M_PI / 2;
@@ -358,7 +359,7 @@ std::vector<Eigen::Vector2d> grid_astar(const Grid &g, const Body &body, Eigen::
         }
         const double c = cost[cur] + std::hypot(di, dj) * g.res;
         if (c < cost[nb]) {
-          cost[nb] = c, parent[nb] = cur, head[nb] = yaw, about[nb] = turn > TURN_ABOUT_RAD;
+          cost[nb] = c, parent[nb] = cur, head[nb] = yaw, about[nb] = turn > TURN_ABOUT_RAD - 1e-6;
           q.push({c + h(i, j), nb});
         }
       }
