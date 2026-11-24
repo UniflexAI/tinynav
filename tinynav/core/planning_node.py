@@ -1792,7 +1792,11 @@ class PlanningNode(Node):
                 if refusal is not None:
                     continue
                 there = np.r_[p, init_p[2]]
-                if self._scan_spin(there, theta0, 2 * np.pi, checks) is not None:
+                # All the way round as the rows are checked, and as reach holds the circles: a
+                # place reach still finds no way from would be stepped from again.
+                sdf = esdf + SCAN_FOOT_CLEARANCE_M
+                if (all(self._scan_free(sdf, p, theta0 + a) for a in np.linspace(0.0, 2 * np.pi, 36, endpoint=False))
+                        and self._scan_spin(there, theta0, 2 * np.pi, checks) is not None):
                     return rows, f'sidestep ({name} {d:.2f} m)'
                 if fallback[0] is None and self._scan_refusal(rows[:, -1:].repeat(2, axis=1), turn, there,
                                                               theta0, *checks)[0] is None:

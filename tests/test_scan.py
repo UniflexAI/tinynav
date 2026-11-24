@@ -676,6 +676,16 @@ class NodeTest(unittest.TestCase):
         self.n._route_in_world = lambda: route
         return mask, z['centre'], float(z['heading']), np.r_[z['target'], 0.0]
 
+    def test_on_the_rigs_dead_end_it_sidesteps_to_where_reach_can_turn_all_the_way(self):
+        # 0.1 m left the footprint turns all the way round, but reach's circles do not (27 of 36
+        # headings): it would still find no way, and step again, and again. 0.2 m both do.
+        mask, c, th, target = self._rig_1515()
+        for k in range(4):
+            _, _, said, stopped = self._frame(mask, c, th, target, 100.0 + 0.1 * k)
+            if not stopped:
+                break
+        self.assertEqual(said, 'sidestep (left 0.20 m)')
+
     def test_on_the_rigs_dead_end_it_sidesteps_left(self):
         mask, c, th, target = self._rig_1515()
         for k in range(4):
