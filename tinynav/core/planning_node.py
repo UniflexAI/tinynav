@@ -12,6 +12,7 @@ forecasts before it is published.
 import array
 import os
 import sys
+import copy
 import threading
 import time
 import traceback
@@ -475,9 +476,25 @@ def score_trajectories_by_ESDF(trajectories, ESDF_map, path_dist_map, remaining_
             arrive_ts, end_devs, end_goal_errs, end_goal_dxys)
 
 
+_FOOTPRINT_LAST = [None, None]
+
+
 def footprint_cells(grid_xy_shape, origin, resolution, center_xy, fwd_xy, front_len, rear_len, half_w):
     """(x, y) bool mask of the grid cells whose centre lies inside the body rectangle.
-    Tested within the body's bounding circle only, not the whole grid."""
+    Tested within the body's bounding circle only, not the whole grid. Read-only: the same
+    body asked for again (a frame asks three times) gets the same array."""
+    key = (tuple(grid_xy_shape), tuple(np.asarray(origin[:2], float)), float(resolution),
+           tuple(np.asarray(center_xy[:2], float)), tuple(np.asarray(fwd_xy[:2], float)),
+           float(front_len), float(rear_len), float(half_w))
+    if _FOOTPRINT_LAST[0] == key:
+        return _FOOTPRINT_LAST[1]
+    out = _footprint_cells(grid_xy_shape, origin, resolution, center_xy, fwd_xy, front_len, rear_len, half_w)
+    out.flags.writeable = False
+    _FOOTPRINT_LAST[:] = key, out
+    return out
+
+
+def _footprint_cells(grid_xy_shape, origin, resolution, center_xy, fwd_xy, front_len, rear_len, half_w):
     out = np.zeros(grid_xy_shape, dtype=bool)
     if not np.isfinite(center_xy[:2]).all():
         return out                       # a body nowhere covers nothing, as before
@@ -698,9 +715,19 @@ SCAN_SPOT_SPEED = 0.3
 SCAN_SIDESTEP_M = (0.1, 0.2, 0.3, 0.4, 0.5)
 SCAN_SIDESTEP_CHECKS = 4
 SCAN_ESCAPE_WAIT_S = 0.5
-#: Stood SCAN_DUMP_AFTER_S (s), the planner's view is written once to the stuck_dump_dir
-#: parameter's directory (empty: none) as an .npz, to replay offline.
+#: One standstill -- from the first frame with no plan to the next plan driven, or to the target
+#: moving SCAN_TARGET_MOVED_M -- makes at most SCAN_STANDSTILL_MOVES moves (turns first, spots,
+#: sidesteps, back-offs), then stands: each move ends the frames stood, not the standstill.
+SCAN_STANDSTILL_MOVES = 3
+#: SCAN_DUMP_AFTER_S (s) into a standstill, the planner's view is written once to the
+#: stuck_dump_dir parameter's directory (empty: none) as an .npz, to replay offline.
 SCAN_DUMP_AFTER_S = 3.0
+#: Stood, a frame within SCAN_STOOD_MOVED_M (m) and SCAN_STOOD_TURNED_RAD of the pose last
+#: planned, the target unmoved, is answered as that one was for SCAN_STOOD_REPLAN_S (s): reach
+#: and the plans would find what they found, at up to tens of ms a frame on a Jetson.
+SCAN_STOOD_REPLAN_S = 0.2
+SCAN_STOOD_MOVED_M = 0.01
+SCAN_STOOD_TURNED_RAD = 0.01
 
 
 @njit(cache=True, nogil=True)
@@ -1079,10 +1106,13 @@ class PlanningNode(Node):
         self._scan_raised = {}      # _scan_relief's raise per grid while the body stays pressed
         # Plans failed in a row (continuous_failures_count_): the random first guess's spread.
         self._scan_fails = 0
-        # When a move to make room for a turn may be looked for again (_scan_escape), the
-        # standstill last written out (its start), and where to (empty: nowhere).
+        # When a move to make room for a turn may be looked for again (_scan_escape); the
+        # standstill under way (_scan_standstill) and the target of the frame planned; the
+        # answer of the last frame stood (_plan_scan's reuse); where standstills are written.
         self._scan_escape_after = -np.inf
-        self._scan_dumped = None
+        self._scan_episode = None
+        self._scan_target = None
+        self._scan_stood = None
         self.declare_parameter('stuck_dump_dir', '')
         self._stuck_dump_dir = str(self.get_parameter('stuck_dump_dir').value)
         # What cmd_vel_control said last about turning in place first: (frozen, monotonic s).
@@ -1689,21 +1719,38 @@ class PlanningNode(Node):
         return (tuple(unrelieved_people(f) for f in fields) + tuple(checks[2:]),
                 unrelieved_people(sdf), unrelieved_people(way_sdf))
 
+    def _scan_standstill(self, now):
+        """The standstill under way (since, moves made, the target, whether written), begun at
+        `now` when there is none or its target has moved SCAN_TARGET_MOVED_M."""
+        ep, target = self._scan_episode, self._scan_target
+        if ep is None or (target is not None and ep['target'] is not None
+                          and np.hypot(*(np.asarray(target[:2], float) - ep['target'])) > SCAN_TARGET_MOVED_M):
+            ep = self._scan_episode = dict(since=now, moves=0, written=False,
+                                           target=None if target is None else np.asarray(target[:2], float))
+        return ep
+
     def _scan_escape(self, init_p, theta0, turn, checks, now, n, spin=True):
         """_plan_scan's return for the move that makes room for a turn by `turn` (rad): the turn
-        where it stands (when `spin`), straight on or back to where it can make it (_scan_spot),
-        else a step sideways (_scan_sidestep) -- set to be driven on. None when there is none,
-        and then none looked for again for SCAN_ESCAPE_WAIT_S."""
-        if now < self._scan_escape_after:
+        where it stands (when `spin`), else -- not within SCAN_ESCAPE_WAIT_S of a search that found
+        nothing -- straight on or back to where it can make it (_scan_spot), else a step sideways
+        (_scan_sidestep); set to be driven on, one of the standstill's SCAN_STANDSTILL_MOVES. None
+        when there is none, or the standstill has made them all."""
+        episode = self._scan_standstill(now)
+        if episode['moves'] >= SCAN_STANDSTILL_MOVES:
             return None
-        rows, s = self._scan_spot(init_p, theta0, turn, checks, spin)
-        if rows is not None:
-            what = 'turn first' if s == 0.0 else f"turn spot ({'ahead' if s > 0 else 'back'} {abs(s):.2f} m)"
-        else:
-            rows, what = self._scan_sidestep(init_p, theta0, turn, checks)
+        rows, what = (self._scan_spin(init_p, theta0, turn, checks), 'turn first') if spin else (None, '')
         if rows is None:
-            self._scan_escape_after = now + SCAN_ESCAPE_WAIT_S
-            return None
+            if now < self._scan_escape_after:
+                return None
+            rows, s = self._scan_spot(init_p, theta0, turn, checks, spin=False)
+            if rows is not None:
+                what = f"turn spot ({'ahead' if s > 0 else 'back'} {abs(s):.2f} m)"
+            else:
+                rows, what = self._scan_sidestep(init_p, theta0, turn, checks)
+            if rows is None:
+                self._scan_escape_after = now + SCAN_ESCAPE_WAIT_S
+                return None
+        episode['moves'] += 1
         self._scan_back, self._scan_still = (now, rows, what), None
         rest = _hold_to(rows, n)[:, :n]
         self._scan_dense = rest
@@ -1744,16 +1791,22 @@ class PlanningNode(Node):
                     return rows, f'sidestep ({name} {d:.2f} m)'
         return None, ''
 
+    def _scan_spin(self, init_p, theta0, turn, checks):
+        """(1, S, 7) rows turning by `turn` (rad) where the robot stands, when they pass the
+        checks; else None."""
+        w = min(SCAN_MAX_VYAW, ROBOT_CONFIG.max_angular_vel) * self._traj_dt
+        heads = theta0 + np.linspace(0.0, turn, max(2, int(np.ceil(abs(turn) / w)) + 1))
+        rows = pose7_from(np.repeat(init_p[None, :2], len(heads), axis=0), heads, init_p[2])[None]
+        return rows if self._scan_refusal(rows, 0.0, init_p, theta0, *checks)[0] is None else None
+
     def _scan_spot(self, init_p, theta0, turn, checks, spin=True):
         """(rows (1, S, 7), metres): the turn by `turn` (rad) where the robot stands, when `spin`
         and it passes the checks (metres 0); else straight along the heading to the nearest place
         within SCAN_SPOT_M -- ahead, else behind on seen cells -- where the footprint clears the
         dilated mask turned all the way about and the turn passes the checks, the way there
         passing them too. (None, 0) when there is none."""
-        w = min(SCAN_MAX_VYAW, ROBOT_CONFIG.max_angular_vel) * self._traj_dt
-        heads = theta0 + np.linspace(0.0, turn, max(2, int(np.ceil(abs(turn) / w)) + 1))
-        rows = pose7_from(np.repeat(init_p[None, :2], len(heads), axis=0), heads, init_p[2])[None]
-        if spin and self._scan_refusal(rows, 0.0, init_p, theta0, *checks)[0] is None:
+        rows = self._scan_spin(init_p, theta0, turn, checks) if spin else None
+        if rows is not None:
             return rows, 0.0
         esdf, res = checks[0], self.resolution
         front, rear, half_w = self._collision_fp
@@ -1878,21 +1931,33 @@ class PlanningNode(Node):
 
     def _plan_scan(self, init_p, theta0, obstacle_mask, body, target, num_steps, now, checks):
         """(rows (1, num_steps, 7), params (1, 3), what happened, stopped): the planner's
-        trajectory, SCAN-Planner's FSM over tinynav_scan_bind.plan. In order: a back-off under
-        way, while it passes the checks; the B-spline driven, on its clock (stood while the
-        robot turns in place first), while none of SCAN_REPLAN_M & co. calls for another and
-        it passes the checks; planned again -- from the robot, at the driven one's velocity and
-        acceleration there (none when they lead away from the target), to the local target
-        (_scan_local_target), or past it on the route when the grid holds no way there
-        (_scan_detour) -- or, where reach's way turns about, straight on to where it can make
-        that turn (_scan_spot), else to the turn --; tried again from random first guesses --
-        and checked; the driven
-        one while it has a way to go and its first SCAN_EMERGENCY_S pass the checks; when only
-        the turn it starts with was refused, that turn where it stands, or straight on to where
-        the body can turn about (_scan_spot); standing still, and after SCAN_BACK_AFTER_S backing straight off.
-        A body pressed into its clearance is held to no more than it starts with (_scan_relief).
+        trajectory, SCAN-Planner's FSM over tinynav_scan_bind.plan. In order: a frame stood
+        like the last one, answered as it was (SCAN_STOOD_REPLAN_S); a move under way (a
+        back-off, a turn, a spot, a sidestep), while it passes the checks; the B-spline driven,
+        on its clock (stood while the robot turns in place first), while none of SCAN_REPLAN_M &
+        co. calls for another and it passes the checks; planned again -- from the robot, at the
+        driven one's velocity and acceleration there (none when they lead away from the target),
+        to the local target (_scan_local_target), or past it on the route when the grid holds no
+        way there (_scan_detour); where reach's way turns about within a body length, room made
+        for that turn (_scan_escape) or stood, further on up to a turn sharper than a right
+        angle --; tried again from random first guesses -- and checked; the driven one while it
+        has a way to go and its first SCAN_EMERGENCY_S pass the checks; room made for the turn a
+        refused plan starts with, or, stood, for the turn to the target (_scan_escape); standing
+        still, and after SCAN_BACK_AFTER_S backing straight off. A standstill makes at most
+        SCAN_STANDSTILL_MOVES moves, and is written out SCAN_DUMP_AFTER_S into it. A body
+        pressed into its clearance is held to no more than it starts with (_scan_relief).
         `checks` are _scan_refusal's map arguments after the row."""
         n = num_steps
+        self._scan_target = target
+        stood, self._scan_stood = self._scan_stood, None
+        if (stood is not None and self._scan_back is None and self._scan_traj is None
+                and now - stood['now'] < SCAN_STOOD_REPLAN_S
+                and np.hypot(*(init_p[:2] - stood['xy'])) < SCAN_STOOD_MOVED_M
+                and abs(np.arctan2(np.sin(theta0 - stood['th']), np.cos(theta0 - stood['th']))) < SCAN_STOOD_TURNED_RAD
+                and np.hypot(*(np.asarray(target[:2], float) - stood['target'])) < SCAN_STOOD_MOVED_M):
+            self._scan_stood = stood
+            self._scan_dense = stood['out'][0]
+            return stood['out']
         checks, relieved, way_sdf = self._scan_relief(obstacle_mask, body, checks)
         if self._scan_back is not None:
             t0, rows, what = self._scan_back
@@ -1921,7 +1986,7 @@ class PlanningNode(Node):
                       or np.hypot(*(where[0] - init_p[:2])) > SCAN_OFF_COURSE_M
                       or np.hypot(*(np.asarray(target[:2]) - traj['target'])) > SCAN_TARGET_MOVED_M)
             if not replan:
-                self._scan_still = None
+                self._scan_still = self._scan_episode = None
                 self._scan_dense = dense
                 return row, p, 'commit', False
             why = refusal or ''
@@ -1984,13 +2049,30 @@ class PlanningNode(Node):
                 on = np.asarray(way[min(k + 4, len(way) - 1)], float) - way[k]
                 d = float(np.arctan2(on[1], on[0])) - theta0
                 turn = float(np.arctan2(np.sin(d), np.cos(d)))
-                if turns[0] != 0 and abs(turn) > SCAN_TURN_CHECK_RAD:
+                # Within a body length it is the robot's own turn to make room for; further on a
+                # right angle is a corner of the grid the B-spline rounds, and a sharper turn is
+                # planned up to, to be looked at again from nearer.
+                near = np.hypot(*(np.asarray(way[k], float) - init_p[:2])) <= sum(self._collision_fp[:2])
+                into, out_of = np.subtract(way[k], way[k - 1]), np.subtract(way[k + 1], way[k])
+                bend = abs(float(np.arctan2(into[0] * out_of[1] - into[1] * out_of[0], into @ out_of)))
+                if near and turns[0] != 0 and abs(turn) > SCAN_TURN_CHECK_RAD:
                     escape = self._scan_escape(init_p, theta0, turn, checks, now, n)
                     if escape is not None:
                         self._scan_traj = None
                         return escape
                     goal = None
                     reasons.append('no room for the turn about')
+                elif near or bend > np.pi / 2 + 1e-3:
+                    # Planned up to the turn only where the body can make it, as the rows
+                    # are checked: else it would be driven to stand there (the rig, 15:15).
+                    at = np.r_[np.asarray(way[k], float), init_p[2]]
+                    h_in = float(np.arctan2(into[1], into[0]))
+                    d = float(np.arctan2(out_of[1], out_of[0])) - h_in
+                    if self._scan_spin(at, h_in, float(np.arctan2(np.sin(d), np.cos(d))), checks) is not None:
+                        goal, goal_v, way, how = at[:2], np.zeros(2), way[:k + 1], how + ', to turn'
+                    else:
+                        goal = None
+                        reasons.append('no room for the turn about')
 
         if goal is None:
             if not reasons:
@@ -2043,7 +2125,7 @@ class PlanningNode(Node):
                 self._scan_fails += 1
         if found is not None:
             self._scan_traj, row, p, said = found
-            self._scan_still = None
+            self._scan_still = self._scan_episode = None
             return row, p, said, False
         why = ', '.join(dict.fromkeys(reasons))
         if traj is not None and traj['t'] < traj['duration'] - 1e-2:
@@ -2068,9 +2150,11 @@ class PlanningNode(Node):
                 if escape is not None:
                     return escape
         still = np.repeat(pose7_from(init_p[None, :2], [theta0], init_p[2])[None], n, axis=1)
+        episode = self._scan_standstill(now)
+        stood_before = self._scan_still is not None
         if self._scan_still is None:
             self._scan_still = now
-        elif now - self._scan_still >= SCAN_BACK_AFTER_S:
+        elif now - self._scan_still >= SCAN_BACK_AFTER_S and episode['moves'] < SCAN_STANDSTILL_MOVES:
             back = BACK_OFF_M / BACK_OFF_SPEED
             k = int(round(back / self._traj_dt))
             fwd = np.array([np.cos(theta0), np.sin(theta0)])
@@ -2082,17 +2166,24 @@ class PlanningNode(Node):
                     self.score_trajectories(rows[:, :n], p, checks[1], *checks[2:])[0][0]):
                 refusal = 'unseen'
             if refusal is None:
+                episode['moves'] += 1
                 self._scan_back, self._scan_still = (now, rows, 'back off'), None
                 self._scan_dense = rows[:, :n]
                 return rows[:, :n], p, f'back off ({why})', False
             why = f'{why}; back {refusal}'
         frame_log('INFO', reach_said)
-        if (self._stuck_dump_dir and self._scan_still is not None and self._scan_dumped != self._scan_still
-                and now - self._scan_still >= SCAN_DUMP_AFTER_S):
-            self._scan_dumped = self._scan_still
-            self._dump_standstill(obstacle_mask, init_p, theta0, target, now, f'{why} | {reach_said}')
+        if self._stuck_dump_dir and not episode['written'] and now - episode['since'] >= SCAN_DUMP_AFTER_S:
+            episode['written'] = True
+            try:
+                self._dump_standstill(obstacle_mask, init_p, theta0, target, now, f'{why} | {reach_said}')
+            except OSError as e:     # a diagnostic: it may not take the planner down with it
+                frame_log('WARN', f'standstill not written: {e}')
         self._scan_dense = still
-        return still, np.zeros((1, 3)), f'stop ({why})', True
+        out = still, np.zeros((1, 3)), f'stop ({why})', True
+        if stood_before:    # the first frame stood is not relieved yet (_scan_relief): not reused
+            self._scan_stood = dict(now=now, xy=np.array(init_p[:2], float), th=float(theta0),
+                                    target=np.asarray(target[:2], float), out=out)
+        return out
 
     def _dump_standstill(self, mask, init_p, theta0, target, now, why):
         """The planner's view of a standstill, as an .npz in stuck_dump_dir: the grid it plans
@@ -2130,7 +2221,9 @@ class PlanningNode(Node):
         gaps = mover_gaps(trajectories, centers, *self._circles)
         h = min(steps, int(round(MOVER_HARD_S / self._traj_dt)) + 1)
         hard = (gaps[:, :h] - radii[:, 0]).min(axis=2)
-        still = ~is_turn & (np.abs(params[:, 0]) < 1e-3) & (np.abs(params[:, 1]) < 1e-3)
+        # Still by the row's own poses: a sidestep's params (forward speed, yaw rate) are 0.
+        moved = np.abs(trajectories[:, :, :2] - trajectories[:, :1, :2]).max(axis=(1, 2)) > 1e-3
+        still = ~is_turn & ~moved & (np.abs(params[:, 1]) < 1e-3)
         floor = np.minimum(0.0, hard[:, 0])
         if still.any():
             floor = np.minimum(floor, hard[still, 1:].min(axis=1).max())
@@ -2245,11 +2338,60 @@ class PlanningNode(Node):
             return depth, odom
         return None
 
+    def _warm_up(self):
+        """Has numba compile (or load from its cache) what the planner's rarer ways run -- a body
+        pressed to a wall, a turn spot, a sidestep, a back-off -- on a made-up scene before the
+        first frame: else a robot stuck somewhere first waits seconds for it, after a code change
+        on a Jetson. The scene is then forgotten."""
+        keep = ('origin', 'resolution', '_scan_traj', '_scan_back', '_scan_still', '_scan_dense',
+                '_scan_raised', '_scan_fails', '_scan_escape_after', '_scan_episode', '_scan_stood',
+                '_scan_target', '_scan_frozen')
+        missing = object()
+        saved = {k: vars(self).get(k, missing) for k in keep}
+        overrides = {k: vars(self)[k] for k in ('unknown_cells', 'dynamic_cells') if k in vars(self)}
+        res, shape = 0.05, (120, 120)
+        try:
+            self.origin, self.resolution = np.array([-3.0, -3.0, 0.0]), res
+            self.unknown_cells = self.dynamic_cells = lambda: np.zeros(shape, bool)
+            front, rear, half_w = self._collision_fp
+            circ_fwd, circ_r = self._circles
+            xs = -3.0 + (np.arange(shape[0]) + 0.5) * res
+            ys = -3.0 + (np.arange(shape[1]) + 0.5) * res
+            mask = np.zeros(shape, bool)
+            # A wall along the left a little inside the circles' clearance, ending ahead; a box
+            # behind; the target behind on the right.
+            mask[np.ix_(xs <= 0.6, ys >= circ_r + self._circle_margin() - 0.03)] = True
+            mask[np.ix_((xs >= -rear - 0.35) & (xs <= -rear - 0.1), (ys >= -0.4) & (ys <= 0.2))] = True
+            body = (self.origin, res, np.zeros(2), np.array([1.0, 0.0]), front, rear, half_w)
+            esdf = esdf_off_the_body(mask, edt(~mask) * res, *body) - SCAN_FOOT_CLEARANCE_M
+            flat = np.zeros(shape)
+            target = np.array([-2.0, -0.8, 0.0])
+            checks = (esdf, esdf, flat, flat, flat, target, False)
+            for k in range(30):
+                self._plan_scan(np.zeros(3), 0.0, mask, body, target, PLAN_STEPS, 0.1 * k, checks)
+        finally:
+            for k in ('unknown_cells', 'dynamic_cells'):
+                vars(self).pop(k, None)
+            vars(self).update(overrides)
+            for k, v in saved.items():
+                if v is missing:
+                    vars(self).pop(k, None)
+                else:
+                    setattr(self, k, v)
+
+    def _warm_up_quietly(self):
+        try:
+            self._warm_up()
+        except Exception as e:      # the warm-up only saves time: it may not stop anything
+            frame_log('WARN', f'planner warm-up failed: {e!r}')
+
     def plan_forever(self):
         """The planning thread (a daemon): plan each ready frame as the inputs complete it.
         A failure while rclpy runs ends the process, as one raised in a callback ends
         rclpy.spin; a thread that died alone would leave a node that runs and never plans.
         One after shutdown is the publishers going away under it."""
+        # On a copy: its scene does not touch this node's state, and the frames need not wait.
+        threading.Thread(target=copy.copy(self)._warm_up_quietly, daemon=True).start()
         try:
             while True:
                 with self._inputs:

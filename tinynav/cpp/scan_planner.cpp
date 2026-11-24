@@ -355,7 +355,8 @@ std::vector<Eigen::Vector2d> grid_astar(const Grid &g, const Body &body, Eigen::
           const double along = std::atan2(d(1), d(0));
           const bool along_free = !occ(i, j, along);
           if (!along_free && occ(i, j, step) && !goal_faced) continue;
-          if (along_free && std::abs(wrap_angle(along - step)) < TURN_CHECK_RAD) yaw = along;
+          // The step's own heading only where the body holds it: else the way's, which passed.
+          if (along_free && (std::abs(wrap_angle(along - step)) < TURN_CHECK_RAD || occ(i, j, step))) yaw = along;
         }
         const double c = cost[cur] + std::hypot(di, dj) * g.res;
         if (c < cost[nb]) {

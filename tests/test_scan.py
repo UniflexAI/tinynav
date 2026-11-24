@@ -371,6 +371,21 @@ class NodeTest(unittest.TestCase):
         return (self.n.origin, RES, np.asarray(xy, float), np.array([np.cos(th), np.sin(th)]),
                 *ROBOT_CONFIG.footprint_from_control())
 
+    def _checks(self, mask, xy, th, target):
+        body = self._body(xy, th)
+        esdf = pn.esdf_off_the_body(mask, (distance_transform_edt(~mask) * RES).astype(np.float32),
+                                    *body) - pn.SCAN_FOOT_CLEARANCE_M
+        flat = np.zeros(SHAPE)
+        return (esdf, esdf, flat, flat, flat, np.asarray(target, float), False)
+
+    def _stub(self, way=None, turns=(), plan=None, kind='in map'):
+        """reach answering `way` with `turns` (None: no way), plan as given (default sb.plan)."""
+        r = dict(kind='none') if way is None else dict(kind=kind, point=way[-1], way=way, turns=list(turns))
+        self.reached = []
+        self.n._scan = types.SimpleNamespace(
+            evaluate=sb.evaluate, plan=plan or sb.plan,
+            reach=lambda *a, **k: self.reached.append(1) or r)
+
     def _frame(self, mask, xy, th, target, now):
         body = self._body(xy, th)
         # As the frame builds them: the footprint held SCAN_FOOT_CLEARANCE_M off the obstacles.
@@ -719,6 +734,98 @@ class NodeTest(unittest.TestCase):
         saids = [self._frame(np.zeros(SHAPE, bool), [0.0, 0.0], 0.0, [0.2, 0.0], 100.0 + 0.1 * k)[2]
                  for k in range(int(pn.SCAN_BACK_AFTER_S / 0.1) + 3)]
         self.assertNotIn('turn first', saids)
+
+    def test_a_right_angle_corner_far_on_is_driven_round_not_turned_to(self):
+        # A grid corner of reach's way 2 m on is no turn about to stop for: the B-spline rounds it.
+        way = np.r_[np.c_[np.arange(41) * 0.05, np.zeros(41)], np.c_[np.full(20, 2.0), np.arange(1, 21) * 0.05]]
+        self._stub(way, [40])
+        _, _, said, stopped = self._frame(np.zeros(SHAPE, bool), [0.0, 0.0], 0.0, [2.0, 1.0], 100.0)
+        self.assertFalse(stopped, said)
+        self.assertTrue(said.startswith('plan'), said)
+        self.assertNotIn('to turn', said)
+
+    def test_a_turn_about_far_on_is_planned_to_not_past(self):
+        way = np.r_[np.c_[np.arange(41) * 0.05, np.zeros(41)], np.c_[2.0 - np.arange(1, 11) * 0.05, np.arange(1, 11) * 0.05]]
+        self._stub(way, [40])
+        _, _, said, stopped = self._frame(np.zeros(SHAPE, bool), [0.0, 0.0], 0.0, [1.5, 0.5], 100.0)
+        self.assertFalse(stopped, said)
+        self.assertIn('to turn', said)
+
+    def test_a_turn_about_near_after_a_start_turn_is_planned_to_not_past(self):
+        # turns [0, k]: the escape is not this one's (the start's turn is the plan's), but the
+        # B-spline still may not be planned through the turn about at k.
+        way = np.r_[np.c_[-np.arange(7) * 0.05, np.zeros(7)], np.c_[-0.3 + np.arange(1, 27) * 0.05, np.zeros(26)]]
+        self._stub(way, [0, 6])
+        _, _, said, _ = self._frame(np.zeros(SHAPE, bool), [0.0, 0.0], 0.0, [1.0, 0.0], 100.0)
+        self.assertIn('to turn', said)
+
+    def test_the_moves_one_standstill_may_make_are_capped(self):
+        # No plan, the target off the nose: room is made for the turn to it, but not for ever.
+        self._stub(None, plan=lambda *a, **k: dict(ok=False, reason='no'))
+        started, prev = 0, ''
+        for k in range(200):
+            _, _, said, _ = self._frame(np.zeros(SHAPE, bool), [0.0, 0.0], 0.0, [-1.0, 1.0], 100.0 + 0.1 * k)
+            head = said.split(' (')[0]
+            if head != prev and head in ('turn spot', 'sidestep', 'turn first', 'back off'):
+                started += 1
+            prev = head
+        self.assertGreater(started, 0)
+        self.assertLessEqual(started, pn.SCAN_STANDSTILL_MOVES)
+
+    def test_the_escape_wait_does_not_hold_the_turn_in_place(self):
+        checks = self._checks(np.zeros(SHAPE, bool), [0.0, 0.0], 0.0, [-1.0, 0.0])
+        self.n._scan_escape_after = 1e9
+        out = self.n._scan_escape(np.zeros(3), 0.0, 2.0, checks, 100.0, 31)
+        self.assertIsNotNone(out)
+        self.assertEqual(out[2], 'turn first')
+
+    def test_a_standstill_that_cannot_be_written_does_not_stop_the_planner(self):
+        self._stub(None, plan=lambda *a, **k: dict(ok=False, reason='no'))
+        with tempfile.NamedTemporaryFile() as f:
+            self.n._stuck_dump_dir = os.path.join(f.name, 'sub')      # under a file: unwritable
+            for k in range(45):
+                _, _, said, _ = self._frame(_cell(), [0.0, 0.0], 0.0, [3.0, 0.0], 100.0 + 0.1 * k)
+        self.assertTrue(said.startswith(('stop', 'back off')), said)
+
+    def test_a_standstill_with_back_offs_is_still_written(self):
+        self._stub(None, plan=lambda *a, **k: dict(ok=False, reason='no'))
+        with tempfile.TemporaryDirectory() as d:
+            self.n._stuck_dump_dir = d
+            for k in range(70):      # past a back-off's 2.7 s
+                self._frame(_cell(), [0.0, 0.0], 0.0, [3.0, 0.0], 100.0 + 0.1 * k)
+            self.assertTrue([f for f in os.listdir(d) if f.endswith('.npz')])
+
+    def test_a_sidestep_into_someone_is_refused(self):
+        checks = self._checks(np.zeros(SHAPE, bool), [0.0, 0.0], 0.0, [3.0, 0.0])
+        self.n._mover_forecast = lambda times, now=None: (np.tile([[[0.0, 0.6]]], (1, len(times), 1)),
+                                                          np.full((1, len(times)), 0.25))
+        rows = pn.pose7_from(np.c_[np.zeros(11), np.arange(11) * 0.03], np.zeros(11), 0.0)[None]
+        self.assertEqual(self.n._scan_refusal(rows, 0.0, np.zeros(3), 0.0, *checks)[0], 'movers')
+
+    def test_stood_still_an_unchanged_frame_is_not_planned_again(self):
+        self._stub(None, plan=lambda *a, **k: dict(ok=False, reason='no'))
+        counts = []
+        for now in (100.0, 100.1, 100.15, 100.4):
+            before = len(self.reached)
+            self._frame(_cell(), [0.0, 0.0], 0.0, [3.0, 0.0], now)
+            counts.append(len(self.reached) - before)
+        self.assertEqual(counts[2], 0)
+        self.assertGreater(counts[3], 0)
+
+    def test_the_warm_up_runs_before_the_first_frame(self):
+        # At start no frame has set the grid's origin yet.
+        del self.n.origin
+        self.n._warm_up()
+        self.assertFalse(hasattr(self.n, 'origin'))
+
+    def test_the_warm_up_leaves_no_trace(self):
+        before = self.n.unknown_cells
+        self.n._warm_up()
+        self.assertIs(self.n.unknown_cells, before)
+        self.assertIsNone(self.n._scan_traj)
+        self.assertIsNone(self.n._scan_back)
+        self.assertIsNone(self.n._scan_still)
+        self.assertIsNone(self.n._scan_episode)
 
     @dilated
     def test_pressed_the_raise_never_grows_frame_to_frame(self):
