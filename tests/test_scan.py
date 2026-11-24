@@ -620,6 +620,18 @@ class NodeTest(unittest.TestCase):
             _, _, said, _ = self._frame(np.zeros(SHAPE, bool), [0.0, 0.0], 0.0, [-1.0, 0.0], now)
             self.assertTrue(said.startswith(('plan', 'commit', 'stop', 'turn', 'kept', 'back')), said)
 
+    def test_a_way_turning_at_the_start_and_on_is_not_turned_to_nowhere(self):
+        # turns [0, k]: the turn at the start is the plan's to make; a spot taken for the later one
+        # turned by nothing, frame after frame, and the stand-then-back-off clock never ran.
+        way = np.array([[0.0, 0.0], [-0.05, 0.0], [-0.10, 0.0], [-0.15, 0.0], [-0.10, 0.0], [-0.05, 0.0],
+                        [0.0, 0.0], [0.05, 0.0], [0.10, 0.0], [0.15, 0.0], [0.20, 0.0]])
+        self.n._scan = types.SimpleNamespace(
+            evaluate=sb.evaluate, plan=lambda *a, **k: dict(ok=False, reason='no'),
+            reach=lambda *a, **k: dict(kind='in map', point=way[-1], way=way, turns=[0, 3]))
+        saids = [self._frame(np.zeros(SHAPE, bool), [0.0, 0.0], 0.0, [0.2, 0.0], 100.0 + 0.1 * k)[2]
+                 for k in range(int(pn.SCAN_BACK_AFTER_S / 0.1) + 3)]
+        self.assertNotIn('turn first', saids)
+
     @dilated
     def test_pressed_the_raise_never_grows_frame_to_frame(self):
         # A frame further in than the last is not raised from where it now stands: the slack

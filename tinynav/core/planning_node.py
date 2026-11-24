@@ -1908,19 +1908,22 @@ class PlanningNode(Node):
             elif r['kind'] == 'fallback' or np.hypot(*(r['point'] - goal)) > self.resolution:
                 goal, goal_v, how = np.asarray(r['point'], float), np.zeros(2), f", {r['kind'].replace(' ', '-')}"
             way = r.get('way')
-            about = [k for k in r.get('turns', []) if k >= 1]
+            turns = list(r.get('turns', []))
+            about = [k for k in turns if k >= 1]
             if way is not None and about:
                 # A B-spline cannot turn about: driven straight on to where the body can make
-                # that turn (_scan_spot), else planned to the turn, at rest; the next plan
+                # that turn (_scan_spot) -- when the way leaves as the robot faces, the start's
+                # turn being the plan's --, else planned to the turn, at rest; the next plan
                 # starts with it, which the controller makes in place first.
                 k = about[0]
                 on = np.asarray(way[min(k + 4, len(way) - 1)], float) - way[k]
                 d = float(np.arctan2(on[1], on[0])) - theta0
-                spot = self._scan_drive_spot(init_p, theta0, float(np.arctan2(np.sin(d), np.cos(d))), checks,
-                                             now, n)
-                if spot is not None:
-                    self._scan_traj = None
-                    return spot
+                turn = float(np.arctan2(np.sin(d), np.cos(d)))
+                if turns[0] != 0 and abs(turn) > SCAN_TURN_CHECK_RAD:
+                    spot = self._scan_drive_spot(init_p, theta0, turn, checks, now, n)
+                    if spot is not None:
+                        self._scan_traj = None
+                        return spot
                 goal, goal_v, way, how = np.asarray(way[k], float), np.zeros(2), way[:k + 1], how + ', to turn'
 
         if goal is None:
