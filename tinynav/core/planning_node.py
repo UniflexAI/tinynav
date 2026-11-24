@@ -1673,6 +1673,18 @@ class PlanningNode(Node):
         return (tuple(unrelieved_people(f) for f in fields) + tuple(checks[2:]),
                 unrelieved_people(sdf), unrelieved_people(way_sdf))
 
+    def _scan_drive_spot(self, init_p, theta0, turn, checks, now, n):
+        """_plan_scan's return for driving _scan_spot's rows (a turn by `turn` where it stands, or
+        straight on to where it can make it), set to be driven on; None when there are none."""
+        rows, s = self._scan_spot(init_p, theta0, turn, checks)
+        if rows is None:
+            return None
+        what = 'turn first' if s == 0.0 else f"turn spot ({'ahead' if s > 0 else 'back'} {abs(s):.2f} m)"
+        self._scan_back, self._scan_still = (now, rows, what), None
+        rest = _hold_to(rows, n)[:, :n]
+        self._scan_dense = rest
+        return rest, self._scan_refusal(rest, 0.0, init_p, theta0, *checks)[1], what, False
+
     def _scan_spot(self, init_p, theta0, turn, checks):
         """(rows (1, S, 7), metres): the turn by `turn` (rad) where the robot stands, when it
         passes the checks (metres 0); else straight along the heading to the nearest place
@@ -1802,7 +1814,7 @@ class PlanningNode(Node):
                                  np.asarray(init_p[:2], float), pt, list(circ_fwd), circ_r, self._circle_margin(),
                                  SCAN_PARAMS['astar_max_expand'], float(theta0), yaw)
             if 'way' in r:
-                return np.asarray(r['point'], float), r['way']
+                return np.asarray(r['point'], float), r['way'], r.get('turns', [])
         return None
 
     def _plan_scan(self, init_p, theta0, obstacle_mask, body, target, num_steps, now, checks):
@@ -1813,7 +1825,9 @@ class PlanningNode(Node):
         it passes the checks; planned again -- from the robot, at the driven one's velocity and
         acceleration there (none when they lead away from the target), to the local target
         (_scan_local_target), or past it on the route when the grid holds no way there
-        (_scan_detour); tried again from random first guesses -- and checked; the driven
+        (_scan_detour) -- or, where reach's way turns about, straight on to where it can make
+        that turn (_scan_spot), else to the turn --; tried again from random first guesses --
+        and checked; the driven
         one while it has a way to go and its first SCAN_EMERGENCY_S pass the checks; when only
         the turn it starts with was refused, that turn where it stands, or straight on to where
         the body can turn about (_scan_spot); standing still, and after SCAN_BACK_AFTER_S backing straight off.
@@ -1886,7 +1900,7 @@ class PlanningNode(Node):
             if r is None or 'way' not in r:
                 detour = self._scan_detour(grid, init_p, theta0, goal, stretch)
                 if detour is not None:
-                    r = dict(kind='detour', point=detour[0], way=detour[1])
+                    r = dict(kind='detour', point=detour[0], way=detour[1], turns=detour[2])
                 elif r is None:
                     r = reach_goal()
             if r['kind'] == 'none':
@@ -1894,6 +1908,21 @@ class PlanningNode(Node):
             elif r['kind'] == 'fallback' or np.hypot(*(r['point'] - goal)) > self.resolution:
                 goal, goal_v, how = np.asarray(r['point'], float), np.zeros(2), f", {r['kind'].replace(' ', '-')}"
             way = r.get('way')
+            about = [k for k in r.get('turns', []) if k >= 1]
+            if way is not None and about:
+                # A B-spline cannot turn about: driven straight on to where the body can make
+                # that turn (_scan_spot), else planned to the turn, at rest; the next plan
+                # starts with it, which the controller makes in place first.
+                k = about[0]
+                on = np.asarray(way[min(k + 4, len(way) - 1)], float) - way[k]
+                d = float(np.arctan2(on[1], on[0])) - theta0
+                spot = self._scan_drive_spot(init_p, theta0, float(np.arctan2(np.sin(d), np.cos(d))), checks,
+                                             now, n)
+                if spot is not None:
+                    self._scan_traj = None
+                    return spot
+                goal, goal_v, way, how = np.asarray(way[k], float), np.zeros(2), way[:k + 1], how + ', to turn'
+
         if goal is None:
             why = why or 'target occupied'
         else:
@@ -1953,14 +1982,9 @@ class PlanningNode(Node):
                 return row, p, f'kept ({why})', False
         self._scan_traj = None
         if spot_turn is not None:
-            rows, s = self._scan_spot(init_p, theta0, spot_turn, checks)
-            if rows is not None:
-                what = ('turn first' if s == 0.0
-                        else f"turn spot ({'ahead' if s > 0 else 'back'} {abs(s):.2f} m)")
-                self._scan_back, self._scan_still = (now, rows, what), None
-                rest = _hold_to(rows, n)[:, :n]
-                self._scan_dense = rest
-                return rest, self._scan_refusal(rest, 0.0, init_p, theta0, *checks)[1], what, False
+            spot = self._scan_drive_spot(init_p, theta0, spot_turn, checks, now, n)
+            if spot is not None:
+                return spot
         still = np.repeat(pose7_from(init_p[None, :2], [theta0], init_p[2])[None], n, axis=1)
         if self._scan_still is None:
             self._scan_still = now

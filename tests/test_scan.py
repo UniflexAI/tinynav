@@ -598,6 +598,29 @@ class NodeTest(unittest.TestCase):
             self.assertFalse(said.startswith('plan'), said)
 
     @dilated
+    def test_pressed_with_the_target_behind_it_plans_on_to_where_it_turns(self):
+        # The go2 rig, 2026-11-24: every plan past reach's turn about started with that turn.
+        for now in (100.0, 100.1, 100.2):
+            row, _, said, stopped = self._frame(_pressed_short_boxed(), [0.0, 0.0], 0.0, [-3.0, -0.8], now)
+        self.assertFalse(stopped, said)
+        self.assertTrue(said.startswith('turn spot (ahead') or 'to turn' in said, said)
+        self.assertGreater(row[0, -1, 0], 0.0)
+
+    def test_a_target_behind_in_the_open_is_planned_without_a_cut(self):
+        _, _, said, stopped = self._frame(np.zeros(SHAPE, bool), [0.0, 0.0], 0.0, [-1.0, 0.0], 100.0)
+        self.assertFalse(stopped, said)
+        self.assertNotIn('to turn', said)
+
+    def test_a_turn_a_cell_on_still_drives_or_stands(self):
+        way = np.array([[0.0, 0.0], [0.05, 0.0], [0.0, 0.0], [-0.5, 0.0], [-1.0, 0.0]])
+        self.n._scan = types.SimpleNamespace(
+            evaluate=sb.evaluate, plan=sb.plan,
+            reach=lambda *a, **k: dict(kind='in map', point=way[-1], way=way, turns=[1]))
+        for now in (100.0, 100.1, 100.2):
+            _, _, said, _ = self._frame(np.zeros(SHAPE, bool), [0.0, 0.0], 0.0, [-1.0, 0.0], now)
+            self.assertTrue(said.startswith(('plan', 'commit', 'stop', 'turn', 'kept', 'back')), said)
+
+    @dilated
     def test_pressed_the_raise_never_grows_frame_to_frame(self):
         # A frame further in than the last is not raised from where it now stands: the slack
         # would let it in a little deeper every frame.
