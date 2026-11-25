@@ -202,16 +202,16 @@ class CirclesTest(unittest.TestCase):
     def test_the_circles_cover_the_footprint(self):
         for cfg in (B2_CONFIG, GO2_CONFIG, G1_CONFIG):
             for n in (1, 2, 4):
-                fwd, r = cfg.__class__(**{**cfg.__dict__, 'body_circles': n}).circles()
+                off, r = cfg.__class__(**{**cfg.__dict__, 'body_circles': n}).circles()
                 xs, ys = np.meshgrid(np.linspace(-cfg.rear_len, cfg.front_len, 41),
                                      np.linspace(-cfg.half_width, cfg.half_width, 11))
-                d = np.hypot(xs[..., None] - fwd, ys[..., None]).min(axis=-1)
+                d = np.hypot(xs[..., None] - off[:, 0], ys[..., None] - off[:, 1]).min(axis=-1)
                 self.assertTrue(np.all(d <= r + 1e-9), (cfg.name, n))
 
     def test_b2_takes_four(self):
-        fwd, r = B2_CONFIG.circles()
+        off, r = B2_CONFIG.circles()
         # The body 0.44 ahead, 0.65 behind, 0.25 a side: four 0.2725 m slices.
-        np.testing.assert_allclose(fwd, [-0.51375, -0.24125, 0.03125, 0.30375])
+        np.testing.assert_allclose(off, [[-0.51375, 0.0], [-0.24125, 0.0], [0.03125, 0.0], [0.30375, 0.0]])
         self.assertAlmostEqual(r, 0.285, places=3)
 
 
@@ -252,10 +252,10 @@ class PlannerTest(unittest.TestCase):
         return np.array(rows), np.array(params), np.ones(len(rows), dtype=bool)
 
     def test_a_turn_that_swings_the_body_into_someone_is_refused(self):
-        circ_fwd, circ_r = pn.ROBOT_CONFIG.circles()
+        circ, circ_r = pn.ROBOT_CONFIG.circles()
         # Standing off the front corner the turn toward them swings through.
-        y = -(circ_r + mc.spec('person').radius + 0.12)
-        _feed(self.n, [{1: (circ_fwd[-1], y)}] * 20)
+        y = circ[-1, 1] - (circ_r + mc.spec('person').radius + 0.12)
+        _feed(self.n, [{1: (circ[-1, 0], y)}] * 20)
         trajs, params, is_turn = self._turns([-45.0, 45.0])
         right = int(np.argmin([pn.heading_of_pose7(t[-1]) for t in trajs]))
         refused, cost = self.n.mover_costs(trajs, params, is_turn)

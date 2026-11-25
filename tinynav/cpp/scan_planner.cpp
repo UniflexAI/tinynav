@@ -79,23 +79,50 @@ struct Grid {
   }
 };
 
-// The body as circles along its long axis: centres at `fwd` (m) ahead of the control centre,
-// each needing `r` + `margin` (m) of distance. Off the grid counts as occupied.
+// The body as equal circles: centres at offsets `off` (m; rows forward, left) from the control
+// centre in the body frame, each needing `r` + `margin` (m) of distance. Off the grid counts as
+// occupied.
 struct Body {
-  std::vector<double> fwd;
+  Eigen::MatrixX2d off;
   double r, margin;
+
+  int size() const { return static_cast<int>(off.rows()); }
+  // The farthest centre from the control centre (m).
+  double reach() const { return off.rowwise().norm().maxCoeff(); }
 };
+
+Body make_body(const Eigen::MatrixXd &circ, double r, double margin) {
+  if (circ.cols() != 2 || circ.rows() == 0) throw std::runtime_error("circ must be (n, 2) offsets, n >= 1");
+  return Body{circ, r, margin};
+}
+
+// Circle k's centre for the body at `p` facing `u` = (cos yaw, sin yaw).
+Eigen::Vector2d centre(const Body &b, int k, const Eigen::Vector2d &p, const Eigen::Vector2d &u) {
+  return p + b.off(k, 0) * u + b.off(k, 1) * Eigen::Vector2d(-u(1), u(0));
+}
+
+// The one per-circle test, on a distance grid `g`: the circle at `c` keeps `need` (m), or --
+// given `c0`, where it was a pose before -- gets no nearer than there. Off the grid it fails.
+bool keeps(const Grid &g, const Eigen::Vector2d &c, double need, const Eigen::Vector2d *c0 = nullptr) {
+  if (!g.inside(c)) return false;
+  const double d = g.at(c);
+  // A body sliding along what it is pressed to reads the same distance to rounding.
+  return d >= need || (c0 && g.inside(*c0) && d >= g.at(*c0) - 1e-9);
+}
+
+// The seen rule on `u`, the distance to the nearest unseen cell: the circle at `c` on a seen
+// cell, and its radius `r` off unseen ones or no nearer them than at `c0`.
+bool seen_circle(const Grid &u, const Eigen::Vector2d &c, const Eigen::Vector2d &c0, double r) {
+  return u.inside(c) && u.at(c) > 0.0 && keeps(u, c, r, &c0);
+}
 
 // `outside_free`: off the grid counts as free instead -- the virtual layer of a hypothesis way.
 bool occupied(const Grid &g, const Body &b, const Eigen::Vector2d &p, double yaw, bool outside_free = false) {
   const Eigen::Vector2d u(std::cos(yaw), std::sin(yaw));
-  for (double f : b.fwd) {
-    const Eigen::Vector2d c = p + f * u;
-    if (!g.inside(c)) {
-      if (outside_free) continue;
-      return true;
-    }
-    if (g.at(c) < b.r + b.margin) return true;
+  for (int k = 0; k < b.size(); k++) {
+    const Eigen::Vector2d c = centre(b, k, p, u);
+    if (outside_free && !g.inside(c)) continue;
+    if (!keeps(g, c, b.r + b.margin)) return true;
   }
   return false;
 }
@@ -242,9 +269,7 @@ struct Spin {
   // From `from` (where the body stands clear) to `to`, the short way round.
   bool clear(double from, double to) {
     if (whole < 0) {
-      double reach = 0.0;
-      for (double f : b.fwd) reach = std::max(reach, std::abs(f));
-      whole = g.inside(p) && g.at(p) >= reach + b.r + b.margin + g.res;
+      whole = g.inside(p) && g.at(p) >= b.reach() + b.r + b.margin + g.res;
     }
     if (whole) return true;
     const double end = from + wrap_angle(to - from);
@@ -666,16 +691,16 @@ struct Optimizer {
       const double yaw = dn2 >= 1e-8 ? std::atan2(d(1), d(0)) : cp_yaw(i);
       const Eigen::Vector2d u(std::cos(yaw), std::sin(yaw)), n(-u(1), u(0));
       const Eigen::Vector2d dyaw_dd = dn2 >= 1e-8 ? Eigen::Vector2d(Eigen::Vector2d(-d(1), d(0)) / dn2) : Eigen::Vector2d(0, 0);
-      for (double f : body.fwd) {
+      for (int k = 0; k < body.size(); k++) {
         Eigen::Vector2d gs;
-        const double e = need - g.at(P.col(i) + f * u, &gs);
+        const double e = need - g.at(centre(body, k, P.col(i), u), &gs);
         if (e <= 0) continue;
         double de;
         if (e < dem) cost += e * e * e, de = 3 * e * e;
         else cost += a * e * e + b * e + c3, de = 2 * a * e + b;
         const Eigen::Vector2d gc = -de * gs;           // d cost / d circle centre
         grad.col(i) += gc;
-        const double gyaw = gc.dot(f * n);             // d cost / d yaw
+        const double gyaw = gc.dot(body.off(k, 0) * n - body.off(k, 1) * u);   // d cost / d yaw
         grad.col(i + 1) += gyaw * dyaw_dd;
         grad.col(i - 1) -= gyaw * dyaw_dd;
       }
@@ -704,8 +729,8 @@ struct Optimizer {
         Eigen::Vector2d m;
         double r;
         if (!movers.at(k, t, m, r)) continue;
-        for (double f : body.fwd) {
-          const Eigen::Vector2d off = P.col(i) + f * u - m;
+        for (int c = 0; c < body.size(); c++) {
+          const Eigen::Vector2d off = centre(body, c, P.col(i), u) - m;
           const double dist = off.norm();
           const double e = r + body.r + pp.dyn_margin - dist;
           if (e <= 0 || dist < 1e-9) continue;
@@ -714,7 +739,7 @@ struct Optimizer {
           else cost += a * e * e + b * e + c3, de = 2 * a * e + b;
           const Eigen::Vector2d gc = -de * off / dist;
           grad.col(i) += gc;
-          const double gyaw = gc.dot(f * n);
+          const double gyaw = gc.dot(body.off(c, 0) * n - body.off(c, 1) * u);
           grad.col(i + 1) += gyaw * dyaw_dd;
           grad.col(i - 1) -= gyaw * dyaw_dd;
         }
@@ -875,14 +900,14 @@ struct Optimizer {
 };
 
 py::dict plan(const SdfArray &sdf, double ox, double oy, double res, Eigen::Vector2d start_p, Eigen::Vector2d start_v,
-              Eigen::Vector2d start_a, Eigen::Vector2d target_p, Eigen::Vector2d target_v, std::vector<double> circ_fwd,
+              Eigen::Vector2d start_a, Eigen::Vector2d target_p, Eigen::Vector2d target_v, Eigen::MatrixXd circ,
               double circ_r, double margin, py::dict params, bool random_init, int failures, unsigned seed,
               double budget_ms, bool debug, Eigen::MatrixXd init_way, Eigen::VectorXd mover_times,
               py::array_t<double, py::array::c_style | py::array::forcecast> mover_centres, Eigen::MatrixXd mover_radii) {
   const Clock::time_point t_start = Clock::now();
   if (sdf.ndim() != 2) throw std::runtime_error("the distance grid must be 2-D");
   const Grid g{sdf.data(), static_cast<int>(sdf.shape(0)), static_cast<int>(sdf.shape(1)), res, ox, oy};
-  const Body body{circ_fwd, circ_r, margin};
+  const Body body = make_body(circ, circ_r, margin);
   Params pp;
   pp.max_vel = params["max_vel"].cast<double>();
   pp.max_acc = params["max_acc"].cast<double>();
@@ -1070,11 +1095,11 @@ py::dict plan(const SdfArray &sdf, double ox, double oy, double res, Eigen::Vect
 // robot's heading, when it is given, and may end facing `goal_yaw` when that is (grid_astar);
 // it comes with `turns`, the indices of its points the robot turns about in (0: where it stands).
 py::dict reach(const SdfArray &sdf, double ox, double oy, double res, Eigen::Vector2d start, Eigen::Vector2d target,
-               std::vector<double> circ_fwd, double circ_r, double margin, int max_expand, double start_yaw,
+               Eigen::MatrixXd circ, double circ_r, double margin, int max_expand, double start_yaw,
                double goal_yaw) {
   if (sdf.ndim() != 2) throw std::runtime_error("the distance grid must be 2-D");
   const Grid g{sdf.data(), static_cast<int>(sdf.shape(0)), static_cast<int>(sdf.shape(1)), res, ox, oy};
-  const Body body{circ_fwd, circ_r, margin};
+  const Body body = make_body(circ, circ_r, margin);
   py::dict out;
   std::vector<int> turns;
   auto way = grid_astar(g, body, start, target, max_expand, false, start_yaw, goal_yaw, &turns);
@@ -1148,7 +1173,7 @@ double to_route(const Eigen::MatrixXd &route, const Eigen::Vector2d &p) {
 }
 
 py::dict escape(const SdfArray &sdf, const SdfArray &unseen, double ox, double oy, double res, Eigen::Vector3d start,
-                Eigen::Vector2d target, Eigen::MatrixXd route, std::vector<double> circ_fwd, double circ_r,
+                Eigen::Vector2d target, Eigen::MatrixXd route, Eigen::MatrixXd circ, double circ_r,
                 double margin, double radius, bool sidestep, int max_expand, int goal_checks, int goal_expand,
                 double budget_ms) {
   const auto t0 = std::chrono::steady_clock::now();
@@ -1160,9 +1185,8 @@ py::dict escape(const SdfArray &sdf, const SdfArray &unseen, double ox, double o
     throw std::runtime_error("the distance grids must be 2-D and alike");
   const Grid g{sdf.data(), static_cast<int>(sdf.shape(0)), static_cast<int>(sdf.shape(1)), res, ox, oy};
   const Grid u{unseen.data(), g.nx, g.ny, res, ox, oy};
-  const Body body{circ_fwd, circ_r, margin};
-  double reach_m = 0.0;
-  for (double f : circ_fwd) reach_m = std::max(reach_m, std::abs(f));
+  const Body body = make_body(circ, circ_r, margin);
+  const double reach_m = body.reach();
   const Eigen::Vector2d p0 = start.head<2>();
   const double yaw0 = start(2);
   py::dict out;
@@ -1183,21 +1207,17 @@ py::dict escape(const SdfArray &sdf, const SdfArray &unseen, double ox, double o
   auto clearance = [&](const Eigen::Vector2d &p, double yaw) {
     const Eigen::Vector2d f(std::cos(yaw), std::sin(yaw));
     double c = std::numeric_limits<double>::infinity();
-    for (double k : circ_fwd) {
-      const Eigen::Vector2d q = p + k * f;
+    for (int k = 0; k < body.size(); k++) {
+      const Eigen::Vector2d q = centre(body, k, p, f);
       c = std::min(c, g.inside(q) ? g.at(q) - circ_r - margin : -1.0);
     }
     return c;
   };
-  // Each circle on a seen cell, and its radius off unseen ones or no nearer them than at `from`.
+  // seen_circle for every circle, from `from` to `p` facing `yaw`.
   auto seen = [&](const Eigen::Vector2d &p, const Eigen::Vector2d &from, double yaw) {
     const Eigen::Vector2d f(std::cos(yaw), std::sin(yaw));
-    for (double k : circ_fwd) {
-      const Eigen::Vector2d q = p + k * f, q0 = from + k * f;
-      if (!u.inside(q)) return false;
-      const double d = u.at(q);
-      if (d <= 0.0 || (d < circ_r && !(u.inside(q0) && d >= u.at(q0)))) return false;
-    }
+    for (int k = 0; k < body.size(); k++)
+      if (!seen_circle(u, centre(body, k, p, f), centre(body, k, from, f), circ_r)) return false;
     return true;
   };
   // The states: cells of a window round the start, times the headings.
@@ -1324,11 +1344,54 @@ py::dict escape(const SdfArray &sdf, const SdfArray &unseen, double ox, double o
   return out;
 }
 
+// A step "not forward": more than NOT_FORWARD_RAD off the nose (the camera sees +-41.5 deg) and
+// longer than STILL_M -- a held pose or a turn in place is neither.
+constexpr double NOT_FORWARD_RAD = M_PI / 4;
+constexpr double STILL_M = 1e-3;
+
+// Whether the body can drive the rows `poses` (S, 3: x, y, heading), pose 0 where it stands and
+// not judged: {ok, index: the first pose failing (-1: none), why: "collides", "unseen" or ""}.
+// A pose collides when a circle is short of `circ_r` + `margin` on `sdf` and nearer than at the
+// pose before (keeps: a pressed body may leave or slide along what it touches), or off the grid.
+// A not-forward step keeps the escape's seen rule (seen_circle) on `unseen`, the distance to the
+// nearest unseen cell. Poses, not the sweep between them: rows come every traj_dt.
+py::dict rows_clear(const SdfArray &sdf, const SdfArray &unseen, double ox, double oy, double res,
+                    Eigen::MatrixXd poses, Eigen::MatrixXd circ, double circ_r, double margin) {
+  if (sdf.ndim() != 2 || unseen.ndim() != 2 || unseen.shape(0) != sdf.shape(0) || unseen.shape(1) != sdf.shape(1))
+    throw std::runtime_error("the distance grids must be 2-D and alike");
+  if (poses.cols() != 3) throw std::runtime_error("poses must be (S, 3): x, y, heading");
+  const Grid g{sdf.data(), static_cast<int>(sdf.shape(0)), static_cast<int>(sdf.shape(1)), res, ox, oy};
+  const Grid u{unseen.data(), g.nx, g.ny, res, ox, oy};
+  const Body body = make_body(circ, circ_r, margin);
+  py::dict out;
+  out["ok"] = true, out["index"] = -1, out["why"] = "";
+  auto fail = [&](int k, const char *why) {
+    out["ok"] = false, out["index"] = k, out["why"] = why;
+    return out;
+  };
+  for (int k = 1; k < poses.rows(); k++) {
+    const Eigen::Vector2d from = poses.row(k - 1).head<2>().transpose(), p = poses.row(k).head<2>().transpose();
+    const double yaw0 = poses(k - 1, 2), yaw = poses(k, 2);
+    const Eigen::Vector2d f0(std::cos(yaw0), std::sin(yaw0)), f(std::cos(yaw), std::sin(yaw));
+    for (int c = 0; c < body.size(); c++) {
+      const Eigen::Vector2d c0 = centre(body, c, from, f0);
+      if (!keeps(g, centre(body, c, p, f), circ_r + margin, &c0)) return fail(k, "collides");
+    }
+    const Eigen::Vector2d d = p - from;
+    const double mid = yaw0 + 0.5 * wrap_angle(yaw - yaw0);
+    if (d.norm() <= STILL_M || d.dot(Eigen::Vector2d(std::cos(mid), std::sin(mid))) >= d.norm() * std::cos(NOT_FORWARD_RAD))
+      continue;
+    for (int c = 0; c < body.size(); c++)
+      if (!seen_circle(u, centre(body, c, p, f), centre(body, c, from, f0), circ_r)) return fail(k, "unseen");
+  }
+  return out;
+}
+
 // (cost, gradient (N, 2)) of the body term alone at control points `ctrl` (N, 2): for tests.
 py::tuple body_cost(const SdfArray &sdf, double ox, double oy, double res, Eigen::MatrixXd ctrl,
-                    std::vector<double> circ_fwd, double circ_r, double margin, py::dict params) {
+                    Eigen::MatrixXd circ, double circ_r, double margin, py::dict params) {
   const Grid g{sdf.data(), static_cast<int>(sdf.shape(0)), static_cast<int>(sdf.shape(1)), res, ox, oy};
-  const Body body{circ_fwd, circ_r, margin};
+  const Body body = make_body(circ, circ_r, margin);
   Params pp{};
   pp.lambda_body = params["lambda_body"].cast<double>();
   pp.body_clear = params["body_clear"].cast<double>();
@@ -1342,12 +1405,12 @@ py::tuple body_cost(const SdfArray &sdf, double ox, double oy, double res, Eigen
 
 // (cost, gradient (N, 2)) of the movers' term alone at control points `ctrl` (N, 2), knot
 // interval ts: for tests.
-py::tuple dyn_cost(Eigen::MatrixXd ctrl, double ts, std::vector<double> circ_fwd, double circ_r, py::dict params,
+py::tuple dyn_cost(Eigen::MatrixXd ctrl, double ts, Eigen::MatrixXd circ, double circ_r, py::dict params,
                    Eigen::VectorXd mover_times, py::array_t<double, py::array::c_style | py::array::forcecast> mover_centres,
                    Eigen::MatrixXd mover_radii) {
   const float zero = 0.0f;
   const Grid g{&zero, 1, 1, 1.0, 0.0, 0.0};
-  const Body body{circ_fwd, circ_r, 0.0};
+  const Body body = make_body(circ, circ_r, 0.0);
   Params pp{};
   pp.lambda_dyn = params["lambda_dyn"].cast<double>();
   pp.dyn_margin = params["dyn_margin"].cast<double>();
@@ -1387,23 +1450,25 @@ py::tuple evaluate(Eigen::MatrixXd ctrl, double ts, Eigen::VectorXd times) {
 PYBIND11_MODULE(tinynav_scan_bind, m) {
   m.doc() = "SCAN-Planner's B-spline local trajectory, in the plane";
   m.def("plan", &plan, py::arg("sdf"), py::arg("ox"), py::arg("oy"), py::arg("res"), py::arg("start_p"),
-        py::arg("start_v"), py::arg("start_a"), py::arg("target_p"), py::arg("target_v"), py::arg("circ_fwd"),
+        py::arg("start_v"), py::arg("start_a"), py::arg("target_p"), py::arg("target_v"), py::arg("circ"),
         py::arg("circ_r"), py::arg("margin"), py::arg("params"), py::arg("random_init") = false,
         py::arg("failures") = 0, py::arg("seed") = 0u, py::arg("budget_ms") = 0.0, py::arg("debug") = false,
         py::arg("init_way") = Eigen::MatrixXd(0, 2), py::arg("mover_times") = Eigen::VectorXd(0),
         py::arg("mover_centres") = py::array_t<double>(std::vector<py::ssize_t>{0, 0, 2}),
         py::arg("mover_radii") = Eigen::MatrixXd(0, 0));
   m.def("reach", &reach, py::arg("sdf"), py::arg("ox"), py::arg("oy"), py::arg("res"), py::arg("start"),
-        py::arg("target"), py::arg("circ_fwd"), py::arg("circ_r"), py::arg("margin"), py::arg("max_expand"),
+        py::arg("target"), py::arg("circ"), py::arg("circ_r"), py::arg("margin"), py::arg("max_expand"),
         py::arg("start_yaw") = std::numeric_limits<double>::quiet_NaN(),
         py::arg("goal_yaw") = std::numeric_limits<double>::quiet_NaN());
   m.def("escape", &escape, py::arg("sdf"), py::arg("unseen"), py::arg("ox"), py::arg("oy"), py::arg("res"),
-        py::arg("start"), py::arg("target"), py::arg("route"), py::arg("circ_fwd"), py::arg("circ_r"),
+        py::arg("start"), py::arg("target"), py::arg("route"), py::arg("circ"), py::arg("circ_r"),
         py::arg("margin"), py::arg("radius"), py::arg("sidestep"), py::arg("max_expand"), py::arg("goal_checks"),
         py::arg("goal_expand"), py::arg("budget_ms") = 0.0);
+  m.def("rows_clear", &rows_clear, py::arg("sdf"), py::arg("unseen"), py::arg("ox"), py::arg("oy"), py::arg("res"),
+        py::arg("poses"), py::arg("circ"), py::arg("circ_r"), py::arg("margin"));
   m.def("evaluate", &evaluate, py::arg("ctrl"), py::arg("ts"), py::arg("times"));
-  m.def("dyn_cost", &dyn_cost, py::arg("ctrl"), py::arg("ts"), py::arg("circ_fwd"), py::arg("circ_r"), py::arg("params"),
+  m.def("dyn_cost", &dyn_cost, py::arg("ctrl"), py::arg("ts"), py::arg("circ"), py::arg("circ_r"), py::arg("params"),
         py::arg("mover_times"), py::arg("mover_centres"), py::arg("mover_radii"));
   m.def("body_cost", &body_cost, py::arg("sdf"), py::arg("ox"), py::arg("oy"), py::arg("res"), py::arg("ctrl"),
-        py::arg("circ_fwd"), py::arg("circ_r"), py::arg("margin"), py::arg("params"));
+        py::arg("circ"), py::arg("circ_r"), py::arg("margin"), py::arg("params"));
 }

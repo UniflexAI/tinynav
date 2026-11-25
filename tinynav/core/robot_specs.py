@@ -42,11 +42,19 @@ class ObstacleConfig:
 
 
 def circles_over(front_len, rear_len, half_w, n):
-    """(forward offsets (n,), radius) of `n` equal circles along the long axis whose union
-    covers the rectangle front_len / rear_len / half_w about the control centre: each covers
-    an equal length of it, the radius reaching that slice's corners."""
-    seg = (front_len + rear_len) / n
-    return -rear_len + seg * (np.arange(n) + 0.5), float(np.hypot(seg / 2.0, half_w))
+    """(offsets (n, 2) [forward, left] in the body frame, radius) of `n` equal circles whose
+    union covers the rectangle front_len / rear_len / half_w about the control centre: laid
+    along its longer side, each covers an equal slice of it, the radius reaching that slice's
+    corners, half the shorter side away from the circles' axis."""
+    length, width = front_len + rear_len, 2.0 * half_w
+    along = np.arange(n) + 0.5
+    if length >= width:
+        seg = length / n
+        off = np.stack([-rear_len + seg * along, np.zeros(n)], axis=1)
+        return off, float(np.hypot(seg / 2.0, half_w))
+    seg = width / n
+    off = np.stack([np.full(n, (front_len - rear_len) / 2.0), -half_w + seg * along], axis=1)
+    return off, float(np.hypot(seg / 2.0, length / 2.0))
 
 @dataclass
 class RobotConfig:
@@ -139,8 +147,8 @@ class RobotConfig:
         return self.front_len * front, self.rear_len * rear, self.half_width * width
 
     def circles(self):
-        """circles_over the collision footprint: footprint_scale shrinks them as it does
-        the grid check."""
+        """circles_over the collision footprint, (offsets (n, 2) [forward, left], radius):
+        footprint_scale shrinks them as it does the grid check."""
         return circles_over(*self.collision_footprint(), self.body_circles)
 
     @property

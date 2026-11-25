@@ -655,13 +655,21 @@ SCAN_UNDILATED = ROBOT_CONFIG.scan_side_clearance is not None
 
 
 def scan_circle_margin(circ_r, half_w):
-    """SCAN_CIRCLE_MARGIN_M for circles of radius `circ_r` over a footprint `half_w` a side:
-    the side clearance less what a circle stands proud of that side."""
+    """SCAN_CIRCLE_MARGIN_M for circles of radius `circ_r` over a footprint `half_w` to either
+    side of their axis (circles_across): the side clearance less what a circle stands proud of
+    that side."""
     return ROBOT_CONFIG.scan_side_clearance - (circ_r - half_w) if SCAN_UNDILATED else SCAN_MARGIN_M
 
 
+def circles_across(front, rear, half_w):
+    """The outline's half-extent across its circles' axis (circles_over lays them along the
+    longer side)."""
+    return min(half_w, (front + rear) / 2.0)
+
+
 #: The rig's, at its own footprint_scale; the node's is over the outline in use (_circle_margin).
-SCAN_CIRCLE_MARGIN_M = scan_circle_margin(ROBOT_CONFIG.circles()[1], ROBOT_CONFIG.collision_footprint()[2])
+SCAN_CIRCLE_MARGIN_M = scan_circle_margin(ROBOT_CONFIG.circles()[1],
+                                          circles_across(*ROBOT_CONFIG.collision_footprint()))
 SCAN_FOOT_CLEARANCE_M = ROBOT_CONFIG.scan_side_clearance if SCAN_UNDILATED else 0.0
 #: How the planner drives it (SCAN's FSM): planned again once the robot is SCAN_REPLAN_M (m) from
 #: where the trajectory started (fsm/thresh_replan) and not within SCAN_NO_REPLAN_M (m) of its
@@ -870,16 +878,18 @@ MOVER_SOFT_M = 0.5
 MOVER_S_PER_S = 4.0
 
 
-def mover_gaps(trajectories, centers, circ_fwd, circ_r):
-    """(N, S, K) distance (m) from the body's circles (RobotConfig.circles) at each pose
-    of `trajectories` (N, S, 7: control centre, camera orientation) to each mover's
-    forecast centre at the same step (centers (K, S, 2)), less the circles' radius:
-    take a disc's radius off it for the clearance, negative where they overlap."""
+def mover_gaps(trajectories, centers, circ, circ_r):
+    """(N, S, K) distance (m) from the body's circles (RobotConfig.circles: offsets (C, 2)
+    and radius) at each pose of `trajectories` (N, S, 7: control centre, camera orientation)
+    to each mover's forecast centre at the same step (centers (K, S, 2)), less the circles'
+    radius: take a disc's radius off it for the clearance, negative where they overlap."""
     q = trajectories[..., 3:]
     fwd = np.stack([2.0 * (q[..., 0] * q[..., 2] + q[..., 3] * q[..., 1]),
                     2.0 * (q[..., 1] * q[..., 2] - q[..., 3] * q[..., 0])], axis=-1)
     fwd /= np.maximum(np.linalg.norm(fwd, axis=-1, keepdims=True), 1e-9)
-    body = trajectories[..., None, :2] + fwd[..., None, :] * circ_fwd[:, None]       # N S C 2
+    left = np.stack([-fwd[..., 1], fwd[..., 0]], axis=-1)
+    body = (trajectories[..., None, :2] + fwd[..., None, :] * circ[:, :1]
+            + left[..., None, :] * circ[:, 1:])                                     # N S C 2
     d = np.linalg.norm(body[:, :, :, None] - centers.transpose(1, 0, 2)[None, :, None], axis=-1)
     return d.min(axis=2) - circ_r
 
@@ -1345,7 +1355,7 @@ class PlanningNode(Node):
         """scan_circle_margin over the outline in use. Read at each use, as SCAN_UNDILATED is."""
         if not SCAN_UNDILATED:
             return SCAN_CIRCLE_MARGIN_M
-        return scan_circle_margin(self._circles[1], self._collision_fp[2])
+        return scan_circle_margin(self._circles[1], circles_across(*self._collision_fp))
 
     def poi_change_callback(self, msg):
         self.target_pose = None
@@ -1692,11 +1702,11 @@ class PlanningNode(Node):
         cells) closing in would otherwise raise the grid round themselves frame after frame."""
         origin, res, c, fwd, front, rear, half_w = body
         c, fwd = np.asarray(c[:2], float), np.asarray(fwd[:2], float)
-        circ_fwd, circ_r = self._circles
+        circ, circ_r = self._circles
         reach = float(np.hypot(max(front, rear), half_w))
         off_fwd, off_lat = footprint_lattice(front, rear, half_w, ROBOT_CONFIG.safety_radius)
         foot = c + np.outer(off_fwd, fwd) + np.outer(off_lat, [-fwd[1], fwd[0]])
-        circles = c + np.outer(circ_fwd, fwd)
+        circles = c + circ @ np.array([fwd, [-fwd[1], fwd[0]]])
 
         def cells(points):
             i = np.floor((points[:, 0] - origin[0]) / res).astype(int)
@@ -1846,12 +1856,12 @@ class PlanningNode(Node):
         self._escape_said = 'search'
         length = float(sum(self._collision_fp[:2]))
         radius = max(2.5, 2.5 * length) if e['round'] > 1 else max(1.5, 1.5 * length)
-        circ_fwd, circ_r = self._circles
+        circ, circ_r = self._circles
         route = self._route_in_world()
         t0 = time.monotonic()
         r = self._scan.escape(grid, distance_to_unseen(self.unknown_cells(), self.resolution), float(self.origin[0]),
                               float(self.origin[1]), self.resolution, np.r_[here, theta0], np.asarray(goal, float),
-                              np.zeros((0, 2)) if route is None else np.asarray(route, float), list(circ_fwd), circ_r,
+                              np.zeros((0, 2)) if route is None else np.asarray(route, float), circ, circ_r,
                               self._circle_margin(), radius=radius, sidestep=ROBOT_CONFIG.max_lateral_vel > 0,
                               max_expand=ESCAPE_MAX_EXPAND, goal_checks=ESCAPE_GOAL_CHECKS,
                               goal_expand=SCAN_PARAMS['astar_max_expand'], budget_ms=ESCAPE_BUDGET_MS)
@@ -2019,8 +2029,8 @@ class PlanningNode(Node):
     def _scan_free(self, sdf, p, yaw):
         """Whether the body's circles at `p` facing `yaw` keep SCAN_CIRCLE_MARGIN_M beyond their
         radius on the grid `sdf` (the occupancy tinynav_scan_bind.plan holds them to)."""
-        circ_fwd, circ_r = self._circles
-        c = np.asarray(p, float)[None] + np.outer(circ_fwd, [np.cos(yaw), np.sin(yaw)])
+        circ, circ_r = self._circles
+        c = np.asarray(p, float)[None] + circ @ np.array([[np.cos(yaw), np.sin(yaw)], [-np.sin(yaw), np.cos(yaw)]])
         i = np.floor((c[:, 0] - self.origin[0]) / self.resolution).astype(int)
         j = np.floor((c[:, 1] - self.origin[1]) / self.resolution).astype(int)
         inside = (i >= 0) & (i < sdf.shape[0]) & (j >= 0) & (j < sdf.shape[1])
@@ -2059,8 +2069,8 @@ class PlanningNode(Node):
         such cell within its reach (pressed, its own may not be) --, 0 for none. A centre stands
         clear of what its nearest circle keeps off: a way of the body's (tinynav_scan_bind.reach)
         runs within one stretch, so a target in another has none."""
-        circ_fwd, circ_r = self._circles
-        lab, _ = label(sdf >= circ_r + self._circle_margin() - float(np.min(np.abs(circ_fwd))))
+        circ, circ_r = self._circles
+        lab, _ = label(sdf >= circ_r + self._circle_margin() - float(np.min(np.hypot(*circ.T))))
         c = self._scan_cell(sdf, init_p[:2])
         if c is None:
             return lab, 0
@@ -2091,7 +2101,7 @@ class PlanningNode(Node):
         lab, own = stretch
         if route is None or len(route) < 2 or not own:
             return None
-        circ_fwd, circ_r = self._circles
+        circ, circ_r = self._circles
         end = float(np.hypot(*np.diff(route, axis=0).T).sum())
         tries = 0
         steps = np.arange(polyline_progress(route, np.asarray(goal, float)) + SCAN_DETOUR_STEP_M,
@@ -2105,7 +2115,7 @@ class PlanningNode(Node):
                 continue
             tries += 1
             r = self._scan.reach(sdf, float(self.origin[0]), float(self.origin[1]), self.resolution,
-                                 np.asarray(init_p[:2], float), pt, list(circ_fwd), circ_r, self._circle_margin(),
+                                 np.asarray(init_p[:2], float), pt, circ, circ_r, self._circle_margin(),
                                  SCAN_PARAMS['astar_max_expand'], float(theta0), yaw)
             if 'way' in r:
                 return np.asarray(r['point'], float), r['way'], r.get('turns', [])
@@ -2193,7 +2203,7 @@ class PlanningNode(Node):
         mover_times, mover_centres, mover_radii = self._scan_movers()
         goal, goal_v, _ = self._scan_local_target(sdf, init_p, target)
         aim = goal
-        circ_fwd, circ_r = self._circles
+        circ, circ_r = self._circles
         how, way, spot_turn, reach_said = '', None, None, 'reach not run'
 
         if goal is not None:
@@ -2201,7 +2211,7 @@ class PlanningNode(Node):
 
             def reach_goal():
                 return self._scan.reach(grid, float(self.origin[0]), float(self.origin[1]), self.resolution,
-                                        np.asarray(init_p[:2], float), np.asarray(goal, float), list(circ_fwd),
+                                        np.asarray(init_p[:2], float), np.asarray(goal, float), circ,
                                         circ_r, self._circle_margin(), SCAN_PARAMS['astar_max_expand'],
                                         float(theta0))
             stretch = self._scan_stretch(grid, init_p)
@@ -2294,7 +2304,7 @@ class PlanningNode(Node):
                     break
                 random_init = guess == 'random'
                 out = self._scan.plan(sdf, float(self.origin[0]), float(self.origin[1]), self.resolution,
-                                      np.asarray(init_p[:2], float), v0, a0, goal, goal_v, list(circ_fwd),
+                                      np.asarray(init_p[:2], float), v0, a0, goal, goal_v, circ,
                                       circ_r, self._circle_margin(), SCAN_PARAMS, random_init, self._scan_fails,
                                       self._scan_fails + attempt, left,
                                       init_way=way if guess == 'way' else np.zeros((0, 2)),
@@ -2376,8 +2386,9 @@ class PlanningNode(Node):
     def _dump_standstill(self, mask, init_p, theta0, target, now, why):
         """The planner's view of a standstill, as an .npz in stuck_dump_dir: the grid it plans
         on and the unknown cells (packed bits), the grid's origin and resolution, the pose
-        (x, y, heading), the target, the route in this frame, the body's circles and margin,
-        why it stands, and the escape's round, state and last search (JSON)."""
+        (x, y, heading), the target, the route in this frame, the body's circles (forward, left,
+        radius each) and margin, why it stands, and the escape's round, state and last search
+        (JSON)."""
         route = self._route_in_world()
         name = os.path.join(self._stuck_dump_dir, time.strftime('stuck_%Y%m%d_%H%M%S') + f'_{now:.1f}.npz')
         os.makedirs(self._stuck_dump_dir, exist_ok=True)
@@ -2386,7 +2397,8 @@ class PlanningNode(Node):
                             resolution=float(self.resolution), pose=np.r_[init_p[:2], theta0],
                             target=np.asarray(target, float),
                             route=np.zeros((0, 2)) if route is None else np.asarray(route, float),
-                            circles=np.r_[self._circles[0], self._circles[1]], margin=self._circle_margin(),
+                            circles=np.c_[self._circles[0], np.full(len(self._circles[0]), self._circles[1])],
+                            margin=self._circle_margin(),
                             collision_fp=np.asarray(self._collision_fp, float), why=why,
                             escape=json.dumps({} if self._escape is None else dict(
                                 round=self._escape['round'], state=self._escape['state'], last=self._escape['last'])))
@@ -2544,13 +2556,13 @@ class PlanningNode(Node):
             self.origin, self.resolution = np.array([-3.0, -3.0, 0.0]), res
             self.unknown_cells = self.dynamic_cells = lambda: np.zeros(shape, bool)
             front, rear, half_w = self._collision_fp
-            circ_fwd, circ_r = self._circles
+            circ, circ_r = self._circles
             xs = -3.0 + (np.arange(shape[0]) + 0.5) * res
             ys = -3.0 + (np.arange(shape[1]) + 0.5) * res
             mask = np.zeros(shape, bool)
             # A wall along the left a little inside the circles' clearance, ending ahead; a box
             # behind; the target behind on the right.
-            mask[np.ix_(xs <= 0.6, ys >= circ_r + self._circle_margin() - 0.03)] = True
+            mask[np.ix_(xs <= 0.6, ys >= circ[:, 1].max() + circ_r + self._circle_margin() - 0.03)] = True
             mask[np.ix_((xs >= -rear - 0.35) & (xs <= -rear - 0.1), (ys >= -0.4) & (ys <= 0.2))] = True
             body = (self.origin, res, np.zeros(2), np.array([1.0, 0.0]), front, rear, half_w)
             esdf = esdf_off_the_body(mask, edt(~mask) * res, *body) - SCAN_FOOT_CLEARANCE_M

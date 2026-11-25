@@ -954,7 +954,7 @@ def test_a_new_scale_reaches_the_checks_and_compiles_nothing(monkeypatch):
     assert node._circles[1] == pytest.approx(circles_over(0.42, 0.42, 0.18, _BODY.body_circles)[1])
     margin = node._circle_margin()
     _send(node, 'width', 0.6)
-    fwd, r = node._circles
+    _, r = node._circles
     assert r == pytest.approx(circles_over(0.42, 0.42, 0.6 * 0.18, _BODY.body_circles)[1])
     if planning_node.SCAN_UNDILATED:
         # The side clearance is kept off the scaled side, not the body's.

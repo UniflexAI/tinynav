@@ -22,7 +22,7 @@ from geometry_msgs.msg import PoseStamped
 
 from tinynav.core import planning_node as pn
 from tinynav.platforms.cmd_vel_control import CmdVelControlNode
-from tinynav.core.robot_specs import ROBOT_CONFIG
+from tinynav.core.robot_specs import ROBOT_CONFIG, circles_over
 
 try:
     from tinynav import tinynav_scan_bind as sb
@@ -31,7 +31,14 @@ except ImportError:
 
 RES, OX, OY = 0.05, -2.0, -3.0
 SHAPE = (200, 120)          # x -2..8, y -3..3
-CIRC_FWD, CIRC_R = ROBOT_CONFIG.circles()
+CIRC, CIRC_R = ROBOT_CONFIG.circles()
+
+
+def _centres(p, yaw, circ=CIRC):
+    """The circles' centres (..., n, 2) of a body at `p` (..., 2) facing `yaw` (...)."""
+    c, s = np.cos(yaw)[..., None, None], np.sin(yaw)[..., None, None]
+    rot = np.concatenate([np.concatenate([c, s], -1), np.concatenate([-s, c], -1)], -2)   # rows: fwd, lat
+    return np.asarray(p, float)[..., None, :] + circ @ rot
 
 
 def _box(mask, x0, x1, y0, y1):
@@ -91,7 +98,7 @@ def _sdf(mask):
 def _plan(mask, start, target, v0=(0.0, 0.0), random_init=False, seed=0, **kw):
     params = dict(pn.SCAN_PARAMS, **dict(dict(max_vel=0.5), **kw))
     return sb.plan(_sdf(mask), OX, OY, RES, np.asarray(start, float), np.asarray(v0, float), np.zeros(2),
-                   np.asarray(target, float), np.zeros(2), list(CIRC_FWD), CIRC_R, pn.SCAN_MARGIN_M, params,
+                   np.asarray(target, float), np.zeros(2), CIRC, CIRC_R, pn.SCAN_MARGIN_M, params,
                    random_init, 0, seed)
 
 
@@ -102,8 +109,7 @@ def _body_clear(mask, ctrl, ts, duration):
     yaw = np.arctan2(v[:, 1], v[:, 0])
     sdf = _sdf(mask)
     worst = np.inf
-    for f in CIRC_FWD:
-        c = p + f * np.stack([np.cos(yaw), np.sin(yaw)], axis=1)
+    for c in _centres(p, yaw).transpose(1, 0, 2):
         i = np.clip(((c[:, 0] - OX) / RES).astype(int), 0, SHAPE[0] - 1)
         j = np.clip(((c[:, 1] - OY) / RES).astype(int), 0, SHAPE[1] - 1)
         worst = min(worst, float((sdf[i, j] - CIRC_R).min()))
@@ -144,7 +150,7 @@ class PlanTest(unittest.TestCase):
 
     def _reach(self, mask, start, target):
         return sb.reach(_sdf(mask), OX, OY, RES, np.asarray(start, float), np.asarray(target, float),
-                        list(CIRC_FWD), CIRC_R, pn.SCAN_MARGIN_M, 100000, 0.0)
+                        CIRC, CIRC_R, pn.SCAN_MARGIN_M, 100000, 0.0)
 
     def test_reach_an_open_target_as_it_is(self):
         r = self._reach(_corridor(), [0.0, 0.0], [4.5, 0.0])
@@ -179,7 +185,7 @@ class PlanTest(unittest.TestCase):
     def test_out_of_its_budget_it_fails(self):
         params = dict(pn.SCAN_PARAMS, max_vel=0.5)
         out = sb.plan(_sdf(_corridor()), OX, OY, RES, np.zeros(2), np.zeros(2), np.zeros(2), np.array([4.5, 0.0]),
-                      np.zeros(2), list(CIRC_FWD), CIRC_R, pn.SCAN_MARGIN_M, params, False, 0, 0, 1e-3)
+                      np.zeros(2), CIRC, CIRC_R, pn.SCAN_MARGIN_M, params, False, 0, 0, 1e-3)
         self.assertFalse(out['ok'])
         self.assertEqual(out['reason'], 'time budget')
 
@@ -188,10 +194,10 @@ class PlanTest(unittest.TestCase):
         # Facing along the wall, short of radius + margin: on the A* way's grid (raised by the cap
         # near the start, _scan_relief) a way starting out as the robot heads gets off it.
         sdf = pn.start_relief(_sdf(_pressed()), _sdf(_pressed()), np.array([OX, OY]), RES, np.zeros(2),
-                              np.outer(CIRC_FWD, [1.0, 0.0]), np.inf, 0.2,
+                              CIRC, np.inf, 0.2,
                               float(np.hypot(max(ROBOT_CONFIG.front_len, ROBOT_CONFIG.rear_len),
                                              ROBOT_CONFIG.half_width)), pn.SCAN_RELIEF_M)[0]
-        r = sb.reach(sdf, OX, OY, RES, np.zeros(2), np.array([3.0, -0.2]), list(CIRC_FWD), CIRC_R,
+        r = sb.reach(sdf, OX, OY, RES, np.zeros(2), np.array([3.0, -0.2]), CIRC, CIRC_R,
                      pn.SCAN_MARGIN_M, 100000, 0.0)
         self.assertEqual(r['kind'], 'in map')
 
@@ -200,11 +206,11 @@ class PlanTest(unittest.TestCase):
         # A way off backing, or turning about by the wall, is one the robot cannot drive.
         m = _pressed_short_boxed()
         sdf = pn.start_relief(_sdf(m), _sdf(m), np.array([OX, OY]), RES, np.zeros(2),
-                              np.outer(CIRC_FWD, [1.0, 0.0]), np.inf,
+                              CIRC, np.inf,
                               ROBOT_CONFIG.obstacle.dilation_cells * RES + pn.SCAN_MARGIN_M,
                               float(np.hypot(max(ROBOT_CONFIG.front_len, ROBOT_CONFIG.rear_len),
                                              ROBOT_CONFIG.half_width)), pn.SCAN_RELIEF_M)[0]
-        r = sb.reach(sdf, OX, OY, RES, np.zeros(2), np.array([-1.5, -0.2]), list(CIRC_FWD), CIRC_R,
+        r = sb.reach(sdf, OX, OY, RES, np.zeros(2), np.array([-1.5, -0.2]), CIRC, CIRC_R,
                      pn.SCAN_MARGIN_M, 100000, 0.0)
         self.assertEqual(r['kind'], 'in map')
         k = r['turns'][0]
@@ -229,14 +235,14 @@ class PlanTest(unittest.TestCase):
         ctrl += rng.normal(0, 0.02, ctrl.shape)
         prm = dict(lambda_body=1.0, body_clear=0.1)
         args = (sdf, OX, OY, RES)
-        cost, grad = sb.body_cost(*args, ctrl, list(CIRC_FWD), CIRC_R, pn.SCAN_MARGIN_M, prm)
+        cost, grad = sb.body_cost(*args, ctrl, CIRC, CIRC_R, pn.SCAN_MARGIN_M, prm)
         self.assertGreater(cost, 0.0)
         num = np.zeros_like(ctrl)
         for i in range(3, len(ctrl) - 3):
             for j in range(2):
                 e = np.zeros_like(ctrl); e[i, j] = 1e-5
-                num[i, j] = (sb.body_cost(*args, ctrl + e, list(CIRC_FWD), CIRC_R, pn.SCAN_MARGIN_M, prm)[0]
-                             - sb.body_cost(*args, ctrl - e, list(CIRC_FWD), CIRC_R, pn.SCAN_MARGIN_M, prm)[0]) / 2e-5
+                num[i, j] = (sb.body_cost(*args, ctrl + e, CIRC, CIRC_R, pn.SCAN_MARGIN_M, prm)[0]
+                             - sb.body_cost(*args, ctrl - e, CIRC, CIRC_R, pn.SCAN_MARGIN_M, prm)[0]) / 2e-5
         np.testing.assert_allclose(grad[3:-3], num[3:-3], rtol=0.05, atol=1e-3)
 
     def _walker(self, x0=2.0, y0=-1.2, vx=0.0, vy=0.5, r=0.35):
@@ -250,7 +256,7 @@ class PlanTest(unittest.TestCase):
         ctrl = np.stack([np.linspace(0.0, 3.4, 18), 0.05 * np.sin(np.linspace(0, 3, 18))], axis=1)
         ctrl += rng.normal(0, 0.02, ctrl.shape)
         prm = dict(lambda_dyn=1.0, dyn_margin=0.1)
-        f = lambda c: sb.dyn_cost(c, 0.4, list(CIRC_FWD), CIRC_R, prm, times, centres, radii)
+        f = lambda c: sb.dyn_cost(c, 0.4, CIRC, CIRC_R, prm, times, centres, radii)
         cost, grad = f(ctrl)
         self.assertGreater(cost, 0.0)
         num = np.zeros_like(ctrl)
@@ -266,7 +272,7 @@ class PlanTest(unittest.TestCase):
 
         def plan(params, walker):
             out = sb.plan(sdf, OX, OY, RES, np.zeros(2), np.zeros(2), np.zeros(2), np.array([4.0, 0.0]),
-                          np.zeros(2), list(CIRC_FWD), CIRC_R, pn.SCAN_MARGIN_M, params, False, 0, 0, 0.0,
+                          np.zeros(2), CIRC, CIRC_R, pn.SCAN_MARGIN_M, params, False, 0, 0, 0.0,
                           mover_times=walker[0], mover_centres=walker[1], mover_radii=walker[2])
             self.assertTrue(out['ok'], out.get('reason'))
             return out
@@ -276,8 +282,7 @@ class PlanTest(unittest.TestCase):
             p, v, _ = sb.evaluate(out['ctrl'], out['ts'], t)
             yaw = np.arctan2(v[:, 1], v[:, 0])
             m = np.stack([x0 + 0 * t, y0 + 0.5 * t], axis=1)
-            return min(float(np.hypot(*(p + f * np.stack([np.cos(yaw), np.sin(yaw)], 1) - m).T).min())
-                       for f in CIRC_FWD) - CIRC_R - 0.35
+            return float(np.hypot(*(_centres(p, yaw) - m[:, None]).T).min()) - CIRC_R - 0.35
 
         # Someone walking across the way at 0.5 m/s, on it where the robot is 2 s on.
         free = plan(dict(base, lambda_dyn=0.0), self._walker())
@@ -302,19 +307,19 @@ def _wrap(a):
 
 def _turn_reach():
     """How far round a turn in place sweeps the circles' clearance."""
-    return float(np.max(np.abs(CIRC_FWD))) + CIRC_R + pn.SCAN_CIRCLE_MARGIN_M
+    return float(np.max(np.hypot(*CIRC.T))) + CIRC_R + pn.SCAN_CIRCLE_MARGIN_M
 
 
 def _side():
     """A wall's face from the body's axis a little past what its circles keep off when straight."""
-    return CIRC_R + pn.SCAN_CIRCLE_MARGIN_M + 0.06
+    return float(np.max(np.abs(CIRC[:, 1]))) + CIRC_R + pn.SCAN_CIRCLE_MARGIN_M + 0.06
 
 
 def _pocket():
     """The robot at the origin facing +x, walls left, right and ahead too close for a turn in
     place; open behind once the rear is 0.2 m past the side walls' ends."""
     m = np.zeros(SHAPE, bool)
-    nose = float(np.max(CIRC_FWD)) + _side()
+    nose = float(np.max(CIRC[:, 0])) + _side()
     _box(m, nose, nose + 0.2, -1.0, 1.0)
     _box(m, -0.2, nose + 0.2, _side(), 1.0)
     return _box(m, -0.2, nose + 0.2, -1.0, -_side())
@@ -347,7 +352,7 @@ class EscapeTest(unittest.TestCase):
         sdf = _sdf(mask) if sdf is None else sdf
         unknown = np.zeros(mask.shape, bool) if seen is None else ~seen
         r = sb.escape(sdf, pn.distance_to_unseen(unknown, res), origin[0], origin[1], res,
-                      np.asarray(start, float), np.asarray(target, float), np.zeros((0, 2)), list(CIRC_FWD),
+                      np.asarray(start, float), np.asarray(target, float), np.zeros((0, 2)), CIRC,
                       CIRC_R, pn.SCAN_CIRCLE_MARGIN_M, radius, sidestep, 200000, pn.ESCAPE_GOAL_CHECKS, 100000)
         if r['kind'] == 'found':
             self.assertEqual(len(r['moves']), len(r['poses']) - 1)
@@ -394,15 +399,14 @@ class EscapeTest(unittest.TestCase):
             return
         far = pn.distance_to_unseen(~seen, RES)
 
-        def at(pose, f):
-            c = pose[:2] + f * np.array([np.cos(pose[2]), np.sin(pose[2])])
-            i, j = np.floor((c - [OX, OY]) / RES).astype(int)
+        def at(pose):
+            i, j = np.floor((_centres(pose[:2], pose[2]) - [OX, OY]) / RES).astype(int).T
             return far[i, j]
         for mv, a, b in zip(r['moves'], r['poses'][:-1], r['poses'][1:]):
             if mv in ('back', 'left', 'right'):
-                for f in CIRC_FWD:
-                    self.assertGreater(at(b, f), 0.0, (mv, b))
-                    self.assertTrue(at(b, f) >= CIRC_R - RES or at(b, f) >= at(a, f) - 1e-6, (mv, b))
+                for da, db in zip(at(a), at(b)):
+                    self.assertGreater(db, 0.0, (mv, b))
+                    self.assertTrue(db >= CIRC_R - RES or db >= da - 1e-6, (mv, b))
 
     def test_escape_with_a_circle_near_unseen_cells_still_sidesteps_away_along_them(self):
         # 15:15 with the cells behind the tail unseen: the rear circle within its radius of them
@@ -412,7 +416,7 @@ class EscapeTest(unittest.TestCase):
         xs = origin[0] + (np.arange(mask.shape[0]) + 0.5) * RES
         ys = origin[1] + (np.arange(mask.shape[1]) + 0.5) * RES
         along = (xs[:, None] - start[0]) * fwd[0] + (ys[None, :] - start[1]) * fwd[1]
-        seen = along > min(CIRC_FWD) - CIRC_R + 0.1
+        seen = along > min(CIRC[:, 0]) - CIRC_R + 0.1
         r = self._escape(mask, start, target, seen=seen, sdf=sdf, origin=origin)
         self.assertEqual(r['kind'], 'found', r)
         self.assertIn('left', r['moves'])
@@ -437,7 +441,7 @@ class EscapeTest(unittest.TestCase):
         # On the relieved grid, as reach gets it (test_reach_from_pressed_with_the_target_behind...).
         m = _pressed_short_boxed()
         sdf = pn.start_relief(_sdf(m), _sdf(m), np.array([OX, OY]), RES, np.zeros(2),
-                              np.outer(CIRC_FWD, [1.0, 0.0]), np.inf,
+                              CIRC, np.inf,
                               ROBOT_CONFIG.obstacle.dilation_cells * RES + pn.SCAN_MARGIN_M,
                               float(np.hypot(max(ROBOT_CONFIG.front_len, ROBOT_CONFIG.rear_len),
                                              ROBOT_CONFIG.half_width)), pn.SCAN_RELIEF_M)[0]
@@ -447,19 +451,144 @@ class EscapeTest(unittest.TestCase):
     def test_escape_stops_at_its_budget(self):
         mask, sdf, origin, start, target = self._rig_1515()
         r = sb.escape(sdf, pn.distance_to_unseen(np.zeros(mask.shape, bool), RES), origin[0], origin[1], RES,
-                      start, target, np.zeros((0, 2)), list(CIRC_FWD), CIRC_R, pn.SCAN_CIRCLE_MARGIN_M, 1.5, True,
+                      start, target, np.zeros((0, 2)), CIRC, CIRC_R, pn.SCAN_CIRCLE_MARGIN_M, 1.5, True,
                       200000, 5, 100000, 1e-6)
         self.assertEqual(r['kind'], 'none')
         self.assertTrue(r['budget'])
 
     def test_escape_keeps_to_its_radius(self):
         # Nose to the end of a corridor 2 m long: out of it, it turns about.
-        nose = float(np.max(CIRC_FWD)) + _side()
+        nose = float(np.max(CIRC[:, 0])) + _side()
         m = _box(_narrow(0.0, 2.0 + nose + 0.2), 2.0 + nose, 2.0 + nose + 0.2, -3, 3)
         self.assertEqual(self._escape(m, [2.0, 0.0, 0.0], [-1.5, 0.0], radius=1.5)['kind'], 'none')
         r = self._escape(m, [2.0, 0.0, 0.0], [-1.5, 0.0], radius=3.0)
         self.assertEqual(r['kind'], 'found')
         self.assertLessEqual(np.hypot(*(r['poses'][:, :2] - [2.0, 0.0]).T).max(), 3.0 + 1e-6)
+
+
+def _cell_centre(x, y):
+    """The centre of the grid cell holding (x, y)."""
+    return OX + (np.floor((x - OX) / RES) + 0.5) * RES, OY + (np.floor((y - OY) / RES) + 0.5) * RES
+
+
+def _unseen_behind(x):
+    """Unseen cells where x < `x`, the rest seen."""
+    unseen = np.zeros(SHAPE, bool)
+    unseen[OX + (np.arange(SHAPE[0]) + 0.5) * RES < x] = True
+    return unseen
+
+
+class CircleTest(unittest.TestCase):
+    """circles_over's layout, and tinynav_scan_bind.rows_clear: the circles along rows of poses."""
+    SIDE = np.array([[0.0, -0.2], [0.0, 0.2]])      # two circles side by side
+    AXIS = np.array([[-0.2, 0.0], [0.2, 0.0]])      # two along the nose
+
+    def test_circles_lie_along_the_longer_side(self):
+        off, r = circles_over(0.15, 0.15, 0.25, 2)                 # g1: wider than long
+        np.testing.assert_allclose(off, [[0.0, -0.125], [0.0, 0.125]], atol=1e-9)
+        self.assertAlmostEqual(r, np.hypot(0.125, 0.15), places=9)
+
+    def test_circles_along_a_long_body_are_unchanged(self):
+        off, r = circles_over(0.34, 0.36, 0.17, 2)                 # go2
+        np.testing.assert_allclose(off, [[-0.185, 0.0], [0.165, 0.0]], atol=1e-9)
+        self.assertAlmostEqual(r, np.hypot(0.175, 0.17), places=9)
+
+    def test_a_scale_that_makes_the_outline_wider_turns_the_circles(self):
+        off, _ = circles_over(0.34 * 0.3, 0.36 * 0.3, 0.17, 2)    # 0.21 long, 0.34 wide
+        self.assertTrue(np.allclose(off[:, 0], off[0, 0]) and off[0, 1] < 0 < off[1, 1])
+
+    def _rows_clear(self, poses, circ, r, margin, mask=None, unseen=None):
+        mask = np.zeros(SHAPE, bool) if mask is None else mask
+        unseen = np.zeros(SHAPE, bool) if unseen is None else unseen
+        return sb.rows_clear(_sdf(mask), pn.distance_to_unseen(unseen, RES), OX, OY, RES,
+                             np.asarray(poses, float), circ, r, margin)
+
+    def _assert_fails(self, out, index, why):
+        self.assertEqual((out['ok'], out['index'], out['why']), (False, index, why))
+
+    def _assert_ok(self, out):
+        self.assertEqual((out['ok'], out['index'], out['why']), (True, -1, ''))
+
+    @unittest.skipUnless(sb is not None, 'tinynav_scan_bind is not built')
+    def test_rows_clear_sees_an_obstacle_beside_a_lateral_circle(self):
+        # Circles at lat +-0.2, r 0.1; an obstacle cell 0.33 m left of where the rows end.
+        x, y = _cell_centre(0.0, 0.33)
+        mask = np.zeros(SHAPE, bool)
+        mask[int((x - OX) / RES), int((y - OY) / RES)] = True
+        facing_x = [[x - 0.5, 0.0, 0.0], [x, 0.0, 0.0]]
+        self._assert_fails(self._rows_clear(facing_x, self.SIDE, 0.1, 0.05, mask), 1, 'collides')
+        facing_y = [[x, -0.5, np.pi / 2], [x, 0.0, np.pi / 2]]
+        self._assert_ok(self._rows_clear(facing_y, self.SIDE, 0.1, 0.05, mask))
+
+    @unittest.skipUnless(sb is not None, 'tinynav_scan_bind is not built')
+    def test_rows_clear_lets_a_pressed_start_move_away(self):
+        # A wall whose cells start at y 0.175: the circles at y 0 read 0.175, 0.02 under 0.195.
+        mask = _box(np.zeros(SHAPE, bool), -2, 8, 0.16, 3)
+        away = [[0.0, -0.02 * k, 0.0] for k in range(4)]
+        self._assert_ok(self._rows_clear(away, self.AXIS, 0.145, 0.05, mask))
+        along = [[0.05 * k, 0.0, 0.0] for k in range(4)]
+        self._assert_ok(self._rows_clear(along, self.AXIS, 0.145, 0.05, mask))
+        closer = [[0.0, 0.02 * k, 0.0] for k in range(4)]
+        self._assert_fails(self._rows_clear(closer, self.AXIS, 0.145, 0.05, mask), 1, 'collides')
+
+    @unittest.skipUnless(sb is not None, 'tinynav_scan_bind is not built')
+    def test_rows_clear_refuses_backing_onto_unseen_cells(self):
+        # Unseen cells from 0.3 m behind, the rear circle at -0.2 with r 0.15: within its radius.
+        unseen = _unseen_behind(-0.3)
+        back = [[-0.05 * k, 0.0, 0.0] for k in range(4)]
+        self._assert_fails(self._rows_clear(back, self.AXIS, 0.15, 0.0, unseen=unseen), 1, 'unseen')
+        forward = [[-0.05 * k, 0.0, np.pi] for k in range(4)]
+        self._assert_ok(self._rows_clear(forward, self.AXIS, 0.15, 0.0, unseen=unseen))
+        left = [[0.0, 0.05 * k, 0.0] for k in range(4)]             # sideways, getting no nearer
+        self._assert_ok(self._rows_clear(left, self.AXIS, 0.15, 0.0, unseen=unseen))
+
+    @unittest.skipUnless(sb is not None, 'tinynav_scan_bind is not built')
+    def test_rows_clear_lets_a_turn_in_place_sweep_unseen_cells(self):
+        # Facing +y, turning right to face +x and drifting back under a millimetre a step: the
+        # rear circle nearer the unseen cells behind at every step, ending 0.1 m off them.
+        turn = [[-0.0008 * k, 0.0, h] for k, h in enumerate(np.linspace(np.pi / 2, 0.0, 10))]
+        self._assert_ok(self._rows_clear(turn, self.AXIS, 0.15, 0.0, unseen=_unseen_behind(-0.3)))
+
+    @unittest.skipUnless(sb is not None, 'tinynav_scan_bind is not built')
+    def test_rows_clear_does_not_judge_a_held_row_as_moving(self):
+        # Facing -x, forward until the front circle is 0.05 m off unseen cells, then held there.
+        rows = [[-0.025 * k, 0.0, np.pi] for k in range(3)] + [[-0.05, 0.0, np.pi]] * 10
+        self._assert_ok(self._rows_clear(rows, self.AXIS, 0.15, 0.0, unseen=_unseen_behind(-0.3)))
+
+    @unittest.skipUnless(sb is not None, 'tinynav_scan_bind is not built')
+    def test_rows_clear_counts_off_grid_circles_as_colliding(self):
+        # The grid ends at x 8: the front circle, 0.2 ahead, leaves it at pose 3.
+        rows = [[7.65 + 0.05 * k, 0.0, 0.0] for k in range(3)] + [[7.85, 0.0, 0.0]]
+        self._assert_fails(self._rows_clear(rows, self.AXIS, 0.1, 0.0), 3, 'collides')
+
+    @unittest.skipUnless(sb is not None, 'tinynav_scan_bind is not built')
+    def test_the_body_and_movers_gradients_hold_with_circles_off_the_axis(self):
+        circ = np.array([[0.05, -0.2], [0.05, 0.2]])
+        sdf = _sdf(_corridor())
+        times = np.arange(0.0, 3.0 + 1e-9, 0.1)
+        centres = np.ascontiguousarray(np.stack([1.6 + 0 * times, -0.6 + 0.4 * times], axis=1)[None])
+        radii = np.full((1, len(times)), 0.35)
+
+        def body(c):
+            return sb.body_cost(sdf, OX, OY, RES, c, circ, 0.15, 0.05, dict(lambda_body=1.0, body_clear=0.1))
+
+        def movers(c):
+            return sb.dyn_cost(c, 0.4, circ, 0.15, dict(lambda_dyn=1.0, dyn_margin=0.1), times, centres, radii)
+        rng = np.random.default_rng(1)
+        s = np.sin(np.linspace(0, 3, 12))
+        # Along the box, the right circle deep in its clearance; across the walker.
+        for f, ctrl in ((body, np.stack([np.linspace(0.8, 3.6, 12), 0.5 + 0.1 * s], axis=1)),
+                        (movers, np.stack([np.linspace(0.0, 3.4, 12), 0.05 * s], axis=1))):
+            ctrl = ctrl + rng.normal(0, 0.02, ctrl.shape)
+            cost, grad = f(ctrl)
+            self.assertGreater(cost, 0.0)
+            num = np.zeros_like(ctrl)
+            for i in range(3, len(ctrl) - 3):
+                for j in range(2):
+                    e = np.zeros_like(ctrl)
+                    e[i, j] = 1e-5
+                    num[i, j] = (f(ctrl + e)[0] - f(ctrl - e)[0]) / 2e-5
+            np.testing.assert_allclose(grad[3:-3], num[3:-3], rtol=0.05, atol=1e-3)
 
 
 @dilated
@@ -475,15 +604,15 @@ class ReliefTest(unittest.TestCase):
 
     def test_the_raise_is_the_shortfall_near_the_start_and_none_far_off(self):
         sdf = _sdf(_pressed())
-        pts = np.outer(CIRC_FWD, [1.0, 0.0])
+        pts = CIRC
         need = CIRC_R + pn.SCAN_MARGIN_M
         out, raised = pn.start_relief(sdf, sdf, self.ORIGIN, RES, np.zeros(2), pts, need, 0.2, 0.6, 0.3)
         self.assertGreater(raised, 0.0)
 
         def at(f, x, y):
             return float(f[int((x - OX) / RES), int((y - OY) / RES)])
-        for x in CIRC_FWD:
-            self.assertGreaterEqual(at(out, x, 0.0), need)          # the start passes
+        for x, y in CIRC:
+            self.assertGreaterEqual(at(out, x, y), need)            # the start passes
         self.assertEqual(at(out, 3.0, 0.0), at(sdf, 3.0, 0.0))      # far off, as it was
 
     def test_the_slack_is_capped(self):
@@ -508,7 +637,7 @@ class ReliefTest(unittest.TestCase):
 
     def test_an_infinite_need_raises_by_the_cap(self):
         sdf = _sdf(_pressed())
-        _, raised = pn.start_relief(sdf, sdf, self.ORIGIN, RES, np.zeros(2), np.outer(CIRC_FWD, [1.0, 0.0]),
+        _, raised = pn.start_relief(sdf, sdf, self.ORIGIN, RES, np.zeros(2), CIRC,
                                     np.inf, 0.2, 0.6, 0.3)
         self.assertEqual(raised, 0.2)
 
