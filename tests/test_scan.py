@@ -6,6 +6,7 @@ image built before it does not have.
 """
 from __future__ import annotations
 
+import json
 import os
 import tempfile
 import time
@@ -330,6 +331,12 @@ def _narrow(x0, x1, mask=None):
     m = np.zeros(SHAPE, bool) if mask is None else mask
     _box(m, x0, x1, _side(), 3)
     return _box(m, x0, x1, -3, -_side())
+
+
+def _bind(**over):
+    """tinynav_scan_bind as the planner calls it, the functions in `over` in its place."""
+    return types.SimpleNamespace(**dict(dict(escape=sb.escape, escape_smooth=sb.escape_smooth, evaluate=sb.evaluate,
+                                             rows_clear=sb.rows_clear, plan=sb.plan, reach=sb.reach), **over))
 
 
 def _escape_way(moves, start=(0.0, 0.0, 0.0)):
@@ -851,9 +858,7 @@ class NodeTest(unittest.TestCase):
         """reach answering `way` with `turns` (None: no way), plan as given (default sb.plan)."""
         r = dict(kind='none') if way is None else dict(kind=kind, point=way[-1], way=way, turns=list(turns))
         self.reached = []
-        self.n._scan = types.SimpleNamespace(
-            escape=sb.escape, evaluate=sb.evaluate, rows_clear=sb.rows_clear, plan=plan or sb.plan,
-            reach=lambda *a, **k: self.reached.append(1) or r)
+        self.n._scan = _bind(plan=plan or sb.plan, reach=lambda *a, **k: self.reached.append(1) or r)
 
     def _no_plan(self, escape=None):
         """reach finding no way and every plan failing; the escape search `escape` (default
@@ -974,8 +979,7 @@ class NodeTest(unittest.TestCase):
         mask = np.zeros(SHAPE, bool)
         self._frame(mask, [0.0, 0.0], 0.0, [2.0, 0.0], 100.0)
         self.n._scan_traj['t'] = self.n._scan_traj['duration']
-        self.n._scan = types.SimpleNamespace(escape=sb.escape, evaluate=sb.evaluate, rows_clear=sb.rows_clear,
-                                             reach=sb.reach, plan=lambda *a, **k: dict(ok=False, reason='no'))
+        self.n._scan = _bind(plan=lambda *a, **k: dict(ok=False, reason='no'))
         _, _, said, stopped = self._frame(mask, [2.0, 0.0], 0.0, [4.0, 0.0], 103.0)
         self.assertTrue(stopped, said)
 
@@ -1094,9 +1098,7 @@ class NodeTest(unittest.TestCase):
 
     def test_a_turn_a_cell_on_still_drives_or_stands(self):
         way = np.array([[0.0, 0.0], [0.05, 0.0], [0.0, 0.0], [-0.5, 0.0], [-1.0, 0.0]])
-        self.n._scan = types.SimpleNamespace(
-            escape=sb.escape, evaluate=sb.evaluate, rows_clear=sb.rows_clear, plan=sb.plan,
-            reach=lambda *a, **k: dict(kind='in map', point=way[-1], way=way, turns=[1]))
+        self.n._scan = _bind(reach=lambda *a, **k: dict(kind='in map', point=way[-1], way=way, turns=[1]))
         for now in (100.0, 100.1, 100.2):
             _, _, said, _ = self._frame(np.zeros(SHAPE, bool), [0.0, 0.0], 0.0, [-1.0, 0.0], now)
             self.assertTrue(said.startswith(('plan', 'commit', 'stop', 'escape', 'kept', 'back')), said)
@@ -1104,8 +1106,7 @@ class NodeTest(unittest.TestCase):
     def test_every_attempts_reason_is_said(self):
         # The last attempt's reason alone ('time budget', mostly, on the rig) hid what failed.
         reasons = iter(['solver -1005', 'start in an obstacle', 'solver -1008', 'solver -1005'])
-        self.n._scan = types.SimpleNamespace(escape=sb.escape, evaluate=sb.evaluate, rows_clear=sb.rows_clear,
-                                             reach=sb.reach, plan=lambda *a, **k: dict(ok=False, reason=next(reasons)))
+        self.n._scan = _bind(plan=lambda *a, **k: dict(ok=False, reason=next(reasons)))
         _, _, said, stopped = self._frame(np.zeros(SHAPE, bool), [0.0, 0.0], 0.0, [2.0, 0.0], 100.0)
         self.assertTrue(stopped, said)
         for why in ('solver -1005', 'start in an obstacle', 'solver -1008'):
@@ -1122,8 +1123,7 @@ class NodeTest(unittest.TestCase):
         def plan(*a, **k):
             calls.append(1)
             return dict(ok=False, reason='no')
-        self.n._scan = types.SimpleNamespace(escape=sb.escape, evaluate=sb.evaluate, rows_clear=sb.rows_clear,
-                                             reach=reach, plan=plan)
+        self.n._scan = _bind(reach=reach, plan=plan)
         self._frame(np.zeros(SHAPE, bool), [0.0, 0.0], 0.0, [2.0, 0.0], 100.0)
         self.assertTrue(calls)
 
@@ -1157,11 +1157,11 @@ class NodeTest(unittest.TestCase):
             if not stopped:
                 break
         self.assertFalse(stopped, said)
+        # The search's first move is left; driven smoothed, the turn after it blends in, so the
+        # body ends left of where it stood rather than stepping there first.
         self.assertTrue(said.startswith('escape (left'), said)
         left = np.array([-np.sin(th), np.cos(th)])
-        step = int(np.ceil(0.1 / (min(pn.SCAN_SPOT_SPEED, ROBOT_CONFIG.max_lateral_vel) * self.n._traj_dt)))
-        self.assertGreater(float((row[0, step, :2] - c) @ left), 0.05)
-        np.testing.assert_allclose([pn.heading_of_pose7(q) for q in row[0, :step + 1]], th, atol=1e-6)
+        self.assertGreater(float((row[0, -1, :2] - c) @ left), 0.1)
 
     def test_a_turn_about_with_no_room_is_not_planned_to(self):
         # A corridor no turn about fits in: driven to reach's turn, the robot would stand there
@@ -1171,9 +1171,7 @@ class NodeTest(unittest.TestCase):
         m = _box(_box(np.zeros(SHAPE, bool), -2, 8, y, 3), -2, 8, -3, -y)
         out = np.c_[np.arange(21) * 0.05, np.zeros(21)]
         way = np.r_[out, out[::-1][1:] - [0.0, 0.0]]
-        self.n._scan = types.SimpleNamespace(
-            escape=sb.escape, evaluate=sb.evaluate, rows_clear=sb.rows_clear, plan=sb.plan,
-            reach=lambda *a, **k: dict(kind='in map', point=way[-1], way=way, turns=[20]))
+        self.n._scan = _bind(reach=lambda *a, **k: dict(kind='in map', point=way[-1], way=way, turns=[20]))
         for k in range(3):
             _, _, said, _ = self._frame(m, [0.0, 0.0], 0.0, [-1.0, 0.0], 100.0 + 0.1 * k)
             self.assertNotIn('to turn', said)
@@ -1185,8 +1183,7 @@ class NodeTest(unittest.TestCase):
             self.n._stuck_dump_dir = d
             self.n.unknown_cells = lambda: np.ones(SHAPE, bool)     # no backing off: nothing seen
             self.n._route_in_world = lambda: np.array([[0.0, 0.0], [2.0, 0.0]])
-            self.n._scan = types.SimpleNamespace(escape=sb.escape, evaluate=sb.evaluate, rows_clear=sb.rows_clear,
-                                                 reach=sb.reach, plan=lambda *a, **k: dict(ok=False, reason='no'))
+            self.n._scan = _bind(plan=lambda *a, **k: dict(ok=False, reason='no'))
             for k in range(50):
                 self._frame(np.zeros(SHAPE, bool), [0.0, 0.0], 0.0, [2.0, 0.0], 100.0 + 0.1 * k)
             files = os.listdir(d)
@@ -1203,10 +1200,8 @@ class NodeTest(unittest.TestCase):
         # turned by nothing, frame after frame, and the stand-then-back-off clock never ran.
         way = np.array([[0.0, 0.0], [-0.05, 0.0], [-0.10, 0.0], [-0.15, 0.0], [-0.10, 0.0], [-0.05, 0.0],
                         [0.0, 0.0], [0.05, 0.0], [0.10, 0.0], [0.15, 0.0], [0.20, 0.0]])
-        self.n._scan = types.SimpleNamespace(
-            escape=sb.escape, evaluate=sb.evaluate, rows_clear=sb.rows_clear,
-            plan=lambda *a, **k: dict(ok=False, reason='no'),
-            reach=lambda *a, **k: dict(kind='in map', point=way[-1], way=way, turns=[0, 3]))
+        self.n._scan = _bind(plan=lambda *a, **k: dict(ok=False, reason='no'),
+                             reach=lambda *a, **k: dict(kind='in map', point=way[-1], way=way, turns=[0, 3]))
         saids = [self._frame(np.zeros(SHAPE, bool), [0.0, 0.0], 0.0, [0.2, 0.0], 100.0 + 0.1 * k)[2]
                  for k in range(int(pn.ESCAPE_AFTER_S / 0.1) + 3)]
         self.assertNotIn('turn first', saids)
@@ -1349,6 +1344,95 @@ class NodeTest(unittest.TestCase):
         self.assertEqual(self.radii[:pn.ESCAPE_RESEARCHES + 1], [first] * (pn.ESCAPE_RESEARCHES + 1))
         self.assertEqual(self.radii[pn.ESCAPE_RESEARCHES + 1], self._radius(True))
 
+    def test_a_found_escape_drives_the_smoothed_rows(self):
+        mask, c, th, target = self._rig_1515()
+        self._no_plan()
+        said = self._run(mask, target, 100.0, 100.2, xy=c, th=th)[-1]
+        self.assertTrue(said.startswith('escape (') and said.endswith('; smooth)'), said)
+        smooth = self.n._escape['last']['smooth']
+        self.assertEqual((smooth['ok'], smooth['why']), (True, ''), smooth)
+        rows = self.n._scan_back[1]
+        self.assertEqual(rows.shape[1], int(np.ceil(smooth['duration'] / self.n._traj_dt - 1e-9)) + 1)
+
+    def test_a_failed_smoothing_drives_the_move_chain(self):
+        way = _escape_way(['back'] * 3)
+        self._no_plan(lambda *a, **k: way)
+        self.n._scan.escape_smooth = lambda *a, **k: dict(ok=False, why='solver', poses=np.zeros((0, 3)),
+                                                          duration=0.0, ms=0.5, iters=7)
+        said = self._run(np.zeros(SHAPE, bool), [3.0, 0.0], 100.0, 101.0, until='escape (')[-1]
+        self.assertTrue(said.endswith('; chain: solver)'), said)
+        np.testing.assert_allclose(self.n._scan_back[1], self.n._escape_rows(way['poses'], way['moves'], 0.0))
+        self.assertEqual(self.n._escape['last']['smooth'], dict(ok=False, why='solver', ms=0.5, iters=7, duration=0.0))
+
+    def test_smoothed_rows_the_gate_refuses_fall_back_to_the_chain(self):
+        # Smoothed through _cell's wall at the nose: the gate refuses them, the moves back pass.
+        way = _escape_way(['back'] * 3)
+        self._no_plan(lambda *a, **k: way)
+        through = np.c_[np.arange(13) * 0.1, np.zeros(13), np.zeros(13)]
+        self.n._scan.escape_smooth = lambda *a, **k: dict(ok=True, why='', poses=through, duration=1.2, ms=1.0,
+                                                          iters=40)
+        said = self._run(_cell(), [3.0, 0.0], 100.0, 101.0, until='escape (')[-1]
+        self.assertEqual(said, 'escape (back 0.30; chain: gate)')
+        np.testing.assert_allclose(self.n._scan_back[1], self.n._escape_rows(way['poses'], way['moves'], 0.0))
+        self.assertEqual(self.n._escape['last']['smooth']['why'], 'gate')
+
+    def test_a_refused_smooth_drive_researches_like_a_move_chain(self):
+        # Someone steps in under way: the smoothed moves are refused as a move chain's are.
+        self._no_plan(lambda *a, **k: _escape_way(['back'] * 3))
+        refusal, refuse = self.n._scan_refusal, [False]
+
+        def refusing(row, *a):
+            if refuse[0] and self.n._scan_back is not None:
+                return 'movers', refusal(row, *a)[1]
+            return refusal(row, *a)
+        self.n._scan_refusal = refusing
+        saids = self._run(np.zeros(SHAPE, bool), [3.0, 0.0], 100.0, 104.0, until='escape (')
+        self.assertEqual(saids[-1], 'escape (back 0.30; smooth)')
+        t, refuse[0] = 100.0 + 0.1 * len(saids), True
+        researches = []
+        for k in range(20):
+            said = self._frame(np.zeros(SHAPE, bool), [0.0, 0.0], 0.0, [3.0, 0.0], t + 0.1 * k)[2]
+            if said.startswith('escape ('):
+                self.assertTrue(said.endswith('; smooth)'), said)
+                researches.append(self.n._escape['researches'])
+            if 'refused under way' in said:
+                break
+        self.assertEqual(researches, list(range(1, pn.ESCAPE_RESEARCHES + 1)))
+        self.assertIn('escape refused under way', said)
+        self.assertEqual(self.n._escape['round'], 2)
+
+    def test_a_footprint_grown_mid_escape_refuses_and_researches(self):
+        # Backing toward a wall 0.57 m behind the rear: clear for the body, not for it x1.3.
+        wall = _box(np.zeros(SHAPE, bool), -2, -1.0, -3, 3)
+        answers = iter([_escape_way(['back'] * 5)])
+        self._no_plan(lambda *a, **k: next(answers, None) or _escape_way(['forward'] * 3))
+        saids = self._run(wall, [3.0, 0.0], 100.0, 101.0, until='escape (')
+        self.assertEqual(saids[-1], 'escape (back 0.50; smooth)')
+        t = 100.0 + 0.1 * len(saids)
+        self.assertEqual(self._frame(wall, [0.0, 0.0], 0.0, [3.0, 0.0], t)[2], saids[-1])
+        self.n._use_footprint_scale((1.3, 1.3, 1.3))
+        said = self._frame(wall, [0.0, 0.0], 0.0, [3.0, 0.0], t + 0.1)[2]
+        self.assertTrue(said.startswith('escape (forward 0.30'), said)
+        self.assertEqual(self.n._escape['researches'], 1)
+        self.assertEqual(len(self.radii), 2)
+
+    def test_the_dump_and_log_carry_the_smoothing(self):
+        mask, c, th, target = self._rig_1515()
+        self._no_plan()
+        logged = []
+        with mock.patch.object(pn, 'frame_log', lambda level, text: logged.append(text)):
+            self._run(mask, target, 100.0, 100.2, xy=c, th=th)
+        searched = [s for s in logged if s.startswith('escape search')]
+        self.assertTrue(searched, logged)
+        self.assertRegex(searched[-1], r'smooth: ok [\d.]+ ms \d+ it [\d.]+ s')
+        with tempfile.TemporaryDirectory() as d:
+            self.n._stuck_dump_dir = d
+            self.n._dump_standstill(mask, np.r_[c, 0.0], th, target, 100.2, 'test')
+            z = np.load(os.path.join(d, os.listdir(d)[0]))
+            smooth = json.loads(str(z['escape']))['last']['smooth']
+        self.assertEqual(set(smooth), {'ok', 'why', 'ms', 'iters', 'duration'})
+        self.assertTrue(smooth['ok'])
+
     def test_three_failed_rounds_give_up_until_the_target_changes(self):
         self._no_plan(lambda *a, **k: dict(kind='none', expanded=0, checks=0, budget=False))
         saids = self._run(np.zeros(SHAPE, bool), [3.0, 0.0], 100.0, 106.0)
@@ -1357,8 +1441,7 @@ class NodeTest(unittest.TestCase):
         self.assertEqual(self.n._escape_said, 'give_up')
         self._run(np.zeros(SHAPE, bool), [3.0, 0.0], 106.0, 110.0)
         self.assertEqual(len(self.radii), pn.ESCAPE_ROUNDS)          # no timer
-        self.n._scan = types.SimpleNamespace(escape=sb.escape, evaluate=sb.evaluate, rows_clear=sb.rows_clear,
-                                             reach=sb.reach, plan=sb.plan)
+        self.n._scan = _bind()
         _, _, said, _ = self._frame(np.zeros(SHAPE, bool), [0.0, 0.0], 0.0, [3.0, 2.0], 110.0)
         self.assertTrue(said.startswith('plan'), said)
         self.assertIsNone(self.n._escape_said)
@@ -1382,8 +1465,7 @@ class NodeTest(unittest.TestCase):
         self._no_plan(lambda *a, **k: _escape_way(['back'] * 5))
         saids = self._run(np.zeros(SHAPE, bool), [3.0, 0.0], 100.0, 104.0, until='escape (')
         self.assertTrue(saids[-1].startswith('escape ('), saids[-3:])
-        self.n._scan = types.SimpleNamespace(escape=sb.escape, evaluate=sb.evaluate, rows_clear=sb.rows_clear,
-                                             reach=sb.reach, plan=sb.plan)
+        self.n._scan = _bind()
         _, _, said, _ = self._frame(np.zeros(SHAPE, bool), [0.0, 0.0], 0.0, [0.0, 2.0], 100.0 + 0.1 * len(saids))
         self.assertTrue(said.startswith('plan'), said)
 
@@ -1482,8 +1564,8 @@ class NodeTest(unittest.TestCase):
         self.assertFalse(stopped, said)
         self.assertTrue(said.startswith('escape (forward'), said)
         self.assertGreater(p[0, 0], 0.0)
-        self.assertGreater(row[0, -1, 0], 0.0)                      # straight on along +x
-        np.testing.assert_allclose(row[0, :, 1], 0.0, atol=1e-9)
+        self.assertGreater(row[0, -1, 0], 0.0)                      # on along +x, smoothed within its tube
+        self.assertLessEqual(np.abs(row[0, :, 1]).max(), pn.ESCAPE_TUBE_M)
         _, _, said2, _ = self._frame(m, [0.05, 0.0], 0.0, [-3.0, 0.0], 100.3)
         self.assertEqual(said2, said)                                  # driven on while it passes
 

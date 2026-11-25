@@ -330,6 +330,12 @@ def _escape_label(moves):
     return ', '.join(f'{k} {a:+.0f}' if k == 'turn' else f'{k} {a:.2f}' for k, a in runs)
 
 
+def _smooth_label(info):
+    """The escape's smoothing for the log: 'smooth: ok 3.1 ms 120 it 2.4 s' or 'fallback(<why>)'."""
+    how = 'ok' if info['ok'] else f"fallback({info['why']})"
+    return f"smooth: {how} {info['ms']:.1f} ms {info['iters']} it {info['duration']:.1f} s"
+
+
 def esdf_off_the_body(obstacle_mask, ESDF_map, origin, resolution, center_xy, fwd_xy,
                       front_len, rear_len, half_w):
     """ESDF_map, or, when the body already stands on obstacle cells, the ESDF with
@@ -489,10 +495,11 @@ SCAN_TURN_CHECK_RAD = 0.2
 #: with a circle within one grid cell of its clearance (_scan_pressed), the relieved grid
 #: (_scan_relief) SCAN's first --, a few forward,
 #: back, sidestep and turn moves to where SCAN drives on are searched for within max(1.5 m,
-#: 1.5 body lengths), max(2.5 m, 2.5 body lengths) from the second round, and driven at
-#: SCAN_SPOT_SPEED. Where the search finds the start already free to go, it turns in place
-#: toward the grid's way, a turn over SCAN_TURN_CHECK_RAD that passes the gate, driven as its
-#: moves are; else that round fails. A round fails too when the search finds nothing, nothing
+#: 1.5 body lengths), max(2.5 m, 2.5 body lengths) from the second round, and driven smoothed
+#: or at SCAN_SPOT_SPEED (ESCAPE_SMOOTH_BUDGET_MS below). Where the search finds the start
+#: already free to go, it turns in place toward the grid's way, a turn over SCAN_TURN_CHECK_RAD
+#: that passes the gate, driven as its moves are; else that round fails. A round fails too
+#: when the search finds nothing, nothing
 #: it finds passes the checks, or the moves under way are refused more than ESCAPE_RESEARCHES
 #: times; stood again within ESCAPE_AGAIN_M (m) of the last escape's start or end, that one
 #: failed too. ESCAPE_ROUNDS failed, it gives up until the target moves SCAN_TARGET_MOVED_M or
@@ -510,6 +517,12 @@ ESCAPE_LOOK_S = 1.0
 ESCAPE_GOAL_CHECKS = 12
 ESCAPE_MAX_EXPAND = 30000
 ESCAPE_BUDGET_MS = 25.0
+#: The escape's moves are driven as one smooth trajectory (tinynav_scan_bind.escape_smooth,
+#: _escape_smooth_rows) kept within ESCAPE_TUBE_M (m) of the searched path, solved within
+#: ESCAPE_SMOOTH_BUDGET_MS so search and smoothing fit one frame; when it fails, or the gate
+#: refuses it, the moves themselves are.
+ESCAPE_SMOOTH_BUDGET_MS = 15.0
+ESCAPE_TUBE_M = 0.10
 #: A body that starts pressed into its clearance (start_relief): the raise fades over
 #: SCAN_RELIEF_M (m) past the body's reach; it is SCAN_RELIEF_SLACK_M (m) more than the
 #: shortfall -- room for the tail a long body swings in as it turns off a wall it lies along,
@@ -1635,9 +1648,10 @@ class PlanningNode(Node):
     def _escape_step(self, init_p, theta0, goal, grid, unseen, way_grid, now, n):
         """(_plan_scan's return, or None to stand; what to add to why it stands): the escape's
         next step (ESCAPE_AFTER_S & co.) searched on `way_grid` toward the local target `goal` -- a
-        search, the look toward unseen cells it asks for, its moves or, the start free to go, the
-        turn toward the way set to be driven --, or nothing while it waits, has given up, or has no
-        goal. `grid` and `unseen` are the gate's (_scan_refusal)."""
+        search, the look toward unseen cells it asks for, its moves (smoothed, _escape_smooth_rows,
+        when that passes the gate) or, the start free to go, the turn toward the way set to be
+        driven --, or nothing while it waits, has given up, or has no goal. `grid` and `unseen`
+        are the gate's (_scan_refusal)."""
         e = self._escape
         if e is None:
             e = self._escape = dict(target=np.asarray(self._scan_target[:2], float), round=1, state=None,
@@ -1689,9 +1703,11 @@ class PlanningNode(Node):
         moves = list(r.get('moves', []))
         e['last'] = dict(kind=r['kind'], round=e['round'], radius=radius, moves=moves, ms=round(ms, 2),
                          expanded=int(r.get('expanded', 0)), budget=bool(r.get('budget', False)))
-        frame_log('INFO', f"escape search: round {e['round']} radius {radius:.1f} m: {r['kind']}, "
-                          f"expanded {r.get('expanded')}, checks {r.get('checks')}, {ms:.1f} ms"
-                          f"{', budget' if r.get('budget') else ''}, moves {_escape_label(moves)}")
+        searched = (f"escape search: round {e['round']} radius {radius:.1f} m: {r['kind']}, "
+                    f"expanded {r.get('expanded')}, checks {r.get('checks')}, {ms:.1f} ms"
+                    f"{', budget' if r.get('budget') else ''}, moves {_escape_label(moves)}")
+        if r['kind'] != 'found':
+            frame_log('INFO', searched)
         if r['kind'] == 'start':
             turn = float(np.arctan2(np.sin(r['way_yaw'] - theta0), np.cos(r['way_yaw'] - theta0)))
             rows = self._scan_spin(init_p, theta0, turn, grid, unseen) if abs(turn) > SCAN_TURN_CHECK_RAD else None
@@ -1712,12 +1728,21 @@ class PlanningNode(Node):
             return failed(r['kind'])
         for poses, moves in [(r['poses'], r['moves'])] + list(r.get('others', [])):
             poses = np.asarray(poses, float)
-            rows = self._escape_rows(poses, moves, init_p[2])
-            if self._scan_refusal(rows, 0.0, init_p, theta0, grid, unseen)[0] is None:
-                e.update(state='drive', start=here, end=poses[-1, :2].copy())
-                self._scan_episode = None
-                return self._escape_drive(rows, f'escape ({_escape_label(moves)})', init_p, theta0, grid, unseen,
-                                          now, n), ''
+            rows, smooth = self._escape_smooth_rows(poses, moves, init_p[2], way_grid, unseen)
+            if rows is not None and self._scan_refusal(rows, 0.0, init_p, theta0, grid, unseen)[0] is not None:
+                rows, smooth = None, dict(smooth, ok=False, why='gate')
+            e['last']['smooth'] = smooth
+            how = 'smooth'
+            if rows is None:
+                how, rows = f"chain: {smooth['why']}", self._escape_rows(poses, moves, init_p[2])
+                if self._scan_refusal(rows, 0.0, init_p, theta0, grid, unseen)[0] is not None:
+                    continue
+            frame_log('INFO', f'{searched}, {_smooth_label(smooth)}')
+            e.update(state='drive', start=here, end=poses[-1, :2].copy())
+            self._scan_episode = None
+            return self._escape_drive(rows, f'escape ({_escape_label(moves)}; {how})', init_p, theta0, grid,
+                                      unseen, now, n), ''
+        frame_log('INFO', f'{searched}, {_smooth_label(smooth)}')
         return failed('refused')
 
     def _escape_drive(self, rows, what, init_p, theta0, grid, unseen, now, n):
@@ -1727,6 +1752,25 @@ class PlanningNode(Node):
         rest = _hold_to(rows, n)[:, :n]
         self._scan_dense = rest
         return rest, self._scan_refusal(rest, 0.0, init_p, theta0, grid, unseen)[1], what, False
+
+    def _escape_smooth_rows(self, poses, moves, z, grid, unseen):
+        """(rows (1, S, 7) every traj_dt, or None; info: ok, why, ms, iters, duration): the escape's
+        `poses` (M, 3) and `moves` as one trajectory from rest to rest (tinynav_scan_bind.escape_smooth)
+        on `grid`, the grid the search ran on, at the escape's speeds. None when it fails, `why`
+        says how. The rows are not gated: the caller runs them through _scan_refusal."""
+        circ, circ_r = self._circles
+        out = self._scan.escape_smooth(
+            grid, unseen, float(self.origin[0]), float(self.origin[1]), self.resolution, poses, list(moves), circ,
+            circ_r, self._circle_margin(), v_fwd=ROBOT_CONFIG.traj_max_vel, v_back=SCAN_SPOT_SPEED,
+            v_side=SCAN_SPOT_SPEED, acc=ROBOT_CONFIG.traj_max_acc,
+            w_max=min(SCAN_MAX_VYAW, ROBOT_CONFIG.max_angular_vel), lat_max=ROBOT_CONFIG.max_lateral_vel,
+            tube=ESCAPE_TUBE_M, dt=self._traj_dt, budget_ms=ESCAPE_SMOOTH_BUDGET_MS)
+        info = dict(ok=bool(out['ok']), why=str(out['why']), ms=round(float(out['ms']), 2), iters=int(out['iters']),
+                    duration=float(out['duration']))
+        if not info['ok']:
+            return None, info
+        p = np.asarray(out['poses'], float)
+        return pose7_from(p[:, :2], p[:, 2], z)[None], info
 
     def _escape_rows(self, poses, moves, z):
         """(1, S, 7) rows through the escape's `poses` (M, 3) every traj_dt: translations at
@@ -2190,8 +2234,8 @@ class PlanningNode(Node):
         """The planner's view of a standstill, as an .npz in stuck_dump_dir: the grid it plans
         on and the unknown cells (packed bits), the grid's origin and resolution, the pose
         (x, y, heading), the target, the route in this frame, the body's circles (forward, left,
-        radius each) and margin, why it stands, and the escape's round, state and last search
-        (JSON)."""
+        radius each) and margin, why it stands, and the escape's round, state and last search with
+        its smoothing (JSON)."""
         route = self._route_in_world()
         name = os.path.join(self._stuck_dump_dir, time.strftime('stuck_%Y%m%d_%H%M%S') + f'_{now:.1f}.npz')
         os.makedirs(self._stuck_dump_dir, exist_ok=True)
