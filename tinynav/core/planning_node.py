@@ -561,10 +561,12 @@ def _ramp(v, prev, step):
 
 
 @njit(cache=True, nogil=True)
-def controller_drive(pos, heads, p0, theta0, kp_yaw, kp_pos, threshold, w_max, vx_max, vy_max, acc, spin_acc, dt):
+def controller_drive(pos, heads, p0, theta0, v0, kp_yaw, kp_pos, threshold, w_max, vx_max, vy_max, acc, spin_acc,
+                     dt):
     """(positions (M, 2), headings (M,)), M at most 3 S: the rows `pos` (S, 2) facing `heads`
     (S,), one every `dt`, as cmd_vel_control's _track_dense then _gentle drive them, a tick
-    every `dt` from rest at `p0` facing `theta0`, the speeds integrated.
+    every `dt` from `p0` facing `theta0` at the body-frame speed `v0` (forward, left; m/s), not
+    turning, the speeds integrated.
 
     Each tick the heading is P-controlled by `kp_yaw` to the row's at the clock, at most
     `w_max`; past `threshold` the body turns where it stands with the clock stood. Else the
@@ -581,7 +583,7 @@ def controller_drive(pos, heads, p0, theta0, kp_yaw, kp_pos, threshold, w_max, v
     x, y, yaw = p0[0], p0[1], theta0
     out_p[0, 0], out_p[0, 1] = x, y
     out_h[0] = yaw
-    vx, vy, wz = 0.0, 0.0, 0.0
+    vx, vy, wz = v0[0], v0[1], 0.0
     cap = max(vx_max, vy_max)
     m, k = 1, 0
     while m < M:
@@ -1421,13 +1423,14 @@ class PlanningNode(Node):
         turn = float(np.arctan2(np.sin(heads[0] - theta0), np.cos(heads[0] - theta0)))
         return rows, turn, dense
 
-    def _scan_executed(self, row, theta0, init_p):
-        """The pose rows `row` (1, S, 7) as cmd_vel_control drives them from rest at the robot's
-        pose `init_p` facing `theta0` (controller_drive): each traj_dt it turns toward the row's
-        heading by SCAN_KP_YAW times the error, at most its yaw-rate limit, past
-        SCAN_HEADING_THRESHOLD where it stands with the row's clock stood; else it is asked for
-        the row's velocity plus SCAN_KP_POS times the position error, and _gentle ramps the
-        speeds and steps the less sideways the faster it turns. (1, S', 7), S' at most 3 S.
+    def _scan_executed(self, row, theta0, init_p, v0=(0.0, 0.0)):
+        """The pose rows `row` (1, S, 7) as cmd_vel_control drives them from the robot's pose
+        `init_p` facing `theta0`, moving at the body-frame speed `v0` (forward, left; m/s) and not
+        turning (controller_drive): each traj_dt it turns toward the row's heading by SCAN_KP_YAW
+        times the error, at most its yaw-rate limit, past SCAN_HEADING_THRESHOLD where it stands
+        with the row's clock stood; else it is asked for the row's velocity plus SCAN_KP_POS times
+        the position error, and _gentle ramps the speeds and steps the less sideways the faster
+        it turns. (1, S', 7), S' at most 3 S.
 
         **The body is where the controller puts it, not where the rows face.** A trajectory
         that bends faster than the robot can turn leaves its heading behind, and the controller
@@ -1435,9 +1438,9 @@ class PlanningNode(Node):
         steps sideways while turning fast leaves the body behind."""
         out_p, out_h = controller_drive(
             np.ascontiguousarray(row[0, :, :2]), np.ascontiguousarray(heading_of_pose7(row[0].T)),
-            np.array(init_p[:2], dtype=float), float(theta0), SCAN_KP_YAW, SCAN_KP_POS, SCAN_HEADING_THRESHOLD,
-            min(SCAN_MAX_VYAW, ROBOT_CONFIG.max_angular_vel), ROBOT_CONFIG.traj_max_vel, ROBOT_CONFIG.max_lateral_vel,
-            SCAN_MAX_LINEAR_ACC, SCAN_SPIN_ACC, self._traj_dt)
+            np.array(init_p[:2], dtype=float), float(theta0), np.array(v0, dtype=float), SCAN_KP_YAW, SCAN_KP_POS,
+            SCAN_HEADING_THRESHOLD, min(SCAN_MAX_VYAW, ROBOT_CONFIG.max_angular_vel), ROBOT_CONFIG.traj_max_vel,
+            ROBOT_CONFIG.max_lateral_vel, SCAN_MAX_LINEAR_ACC, SCAN_SPIN_ACC, self._traj_dt)
         return pose7_from(out_p, out_h, row[0, 0, 2])[None]
 
     def _scan_refusal(self, row, turn, init_p, theta0, grid, unseen):
@@ -1458,7 +1461,9 @@ class PlanningNode(Node):
                                         np.c_[rows[0, :, :2], heading_of_pose7(rows[0].T)], circ, circ_r,
                                         self._gate_margin())
             return out['why'] or None
-        faced = row
+        # The robot moves as the rows start (SCAN plans them on from the trajectory it drives);
+        # from rest it would lag and cut a bend's inside. A large turn starts from a standstill.
+        faced, v0 = row, np.array([d @ fwd, fwd[0] * d[1] - fwd[1] * d[0]]) / self._traj_dt
         if abs(turn) > SCAN_TURN_CHECK_RAD:
             # A B2's body sweeps 0.6 m about its centre: the turn is checked as rows of its own.
             angles = theta0 + np.linspace(0.0, turn, max(2, int(np.ceil(abs(turn) / 0.1)) + 1))
@@ -1474,7 +1479,8 @@ class PlanningNode(Node):
             # on read as backing.
             faced = row.copy()
             faced[0, 0] = pose7_from(row[0, :1, :2], [theta0 + turn], row[0, 0, 2])[0]
-        driven = self._scan_executed(faced, theta0, init_p)
+            v0 = np.zeros(2)
+        driven = self._scan_executed(faced, theta0, init_p, v0)
         for rows in (faced, driven):
             refusal = why(rows)
             if refusal:

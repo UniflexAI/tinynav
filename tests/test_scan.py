@@ -1475,6 +1475,18 @@ class NodeTest(unittest.TestCase):
             self.assertIsNone(self.n._scan_refusal(row, turn, np.zeros(3), 0.0, grid,
                                                    pn.distance_to_unseen(unseen, RES))[0])
 
+    def test_the_rows_are_driven_at_their_first_steps_speed_unless_turned_to_first(self):
+        # 0.5 m/s along +x from the robot facing 30 deg left of it: driven from 0.43 forward and
+        # 0.25 right; turned to first (a turn over SCAN_TURN_CHECK_RAD), from a standstill.
+        grid, unseen = self._gate(np.zeros(SHAPE, bool), [0.0, 0.0], 0.0)
+        k = np.arange(11)
+        row = pn.pose7_from(np.c_[0.05 * k, np.zeros(11)], np.zeros(11), 0.0)[None]
+        th = np.pi / 6
+        for turn, v0 in ((0.0, [0.5 * np.cos(th), -0.5 * np.sin(th)]), (np.pi / 2, [0.0, 0.0])):
+            with mock.patch.object(self.n, '_scan_executed', wraps=self.n._scan_executed) as executed:
+                self.n._scan_refusal(row, turn, np.zeros(3), th, grid, unseen)
+            np.testing.assert_allclose(executed.call_args.args[3], v0, atol=1e-9)
+
 
 
 @unittest.skipUnless(sb is not None, 'tinynav_scan_bind is not built')
@@ -1541,17 +1553,19 @@ class TrackTest(unittest.TestCase):
         self.assertEqual(self.frozen, [True])
         self.assertEqual(self.c.exec_time, 0.0)
 
-    def _driven(self, xy, heads, theta0=0.0):
+    def _driven(self, xy, heads, theta0=0.0, v0=(0.0, 0.0)):
         """(positions, headings): planning_node.controller_drive on these rows with this
-        controller's gains and limits, from rest at the first row's place facing `theta0`."""
+        controller's gains and limits, from the first row's place facing `theta0` at the
+        body-frame speed `v0`."""
         c, xy = self.c, np.asarray(xy, float)
-        return pn.controller_drive(xy, np.asarray(heads, float), xy[0].copy(), theta0, c.scan_kp_yaw, c.scan_kp_pos,
-                                   c.scan_heading_threshold, c.scan_max_vyaw, c.scan_max_vx, c.scan_max_vy,
-                                   c.max_linear_acc, SCAN_SPIN_ACC, c.planner_dt)
+        return pn.controller_drive(xy, np.asarray(heads, float), xy[0].copy(), theta0, np.asarray(v0, float),
+                                   c.scan_kp_yaw, c.scan_kp_pos, c.scan_heading_threshold, c.scan_max_vyaw,
+                                   c.scan_max_vx, c.scan_max_vy, c.max_linear_acc, SCAN_SPIN_ACC, c.planner_dt)
 
     def test_the_model_drives_as_the_controller_does(self):
-        # _gentle(_track_dense) ticked from rest without the chassis floors, its commands
-        # integrated as the model does: the same poses. A clock of 1/8 s keeps exec_time exact.
+        # _gentle(_track_dense) ticked without the chassis floors from what was sent last, its
+        # commands integrated as the model does: the same poses. A clock of 1/8 s keeps
+        # exec_time exact.
         for name in ('min_effective_linear_speed', 'min_effective_angular_speed', 'min_effective_spin_speed'):
             setattr(self.c, name, 0.0)
         self.c.planner_dt = dt = 0.125
@@ -1559,7 +1573,8 @@ class TrackTest(unittest.TestCase):
         xy = np.c_[0.04 * k, 0.15 * np.sin(k / 6.0)]
         heads = np.r_[np.zeros(3), np.full(10, 1.2), np.linspace(1.2, -0.3, 17)]
         self._dense(xy, heads)
-        out_p, out_h = self._driven(xy, heads)
+        self.c.prev_cmd.linear.x, self.c.prev_cmd.linear.y = 0.2, 0.05
+        out_p, out_h = self._driven(xy, heads, v0=(0.2, 0.05))
         x, y, yaw = 0.0, 0.0, 0.0
         for m in range(1, len(out_p)):
             self._robot(x, y, yaw)
@@ -1582,17 +1597,38 @@ class TrackTest(unittest.TestCase):
         out_p, _ = self._driven(xy, np.minimum(w * dt * k, np.pi / 2))
         self.assertLess(out_p[10, 1], 0.5 * xy[10, 1])
 
-    def test_driven_straight_rows_match_the_old_model(self):
-        # Forward 1 m at 0.5 m/s, then held: the body stays on the rows' line facing along it,
-        # never passes their end, and ends at it.
+    def test_driven_straight_rows_at_their_speed_keep_up_with_them(self):
+        # Forward 1 m at 0.5 m/s, then held, the body already at 0.5 m/s: on the rows' line facing
+        # along it, tick for tick never behind them and at most one row step ahead (the P term
+        # chases the pose the clock has just moved to), never past their end, and ends at it.
         k = np.arange(51)
         xy = np.c_[np.minimum(0.05 * k, 1.0), np.zeros(51)]
-        out_p, out_h = self._driven(xy, np.zeros(51))
+        out_p, out_h = self._driven(xy, np.zeros(51), v0=(0.5, 0.0))
         np.testing.assert_allclose(out_h, 0.0, atol=1e-12)
         np.testing.assert_allclose(out_p[:, 1], 0.0, atol=1e-12)
-        self.assertTrue((np.diff(out_p[:, 0]) >= -1e-12).all())
+        ahead = out_p[:, 0] - xy[:len(out_p), 0]
+        self.assertGreaterEqual(ahead[:20].min(), -1e-9)
+        self.assertLessEqual(ahead.max(), 0.05)
         self.assertLessEqual(out_p[:, 0].max(), 1.0 + 1e-9)
         self.assertAlmostEqual(out_p[-1, 0], 1.0, delta=0.02)
+
+    def test_driven_round_a_bend_at_speed_holds_to_it(self):
+        # 0.6 m straight, a 90 deg arc of radius 0.6 m, 0.6 m straight, at 0.6 m/s: the body
+        # already at the rows' speed keeps within 0.02 m inside the arc; from rest it lags and
+        # its position term cuts the arc's inside by more than 0.05 m.
+        v, r, dt = 0.6, 0.6, self.c.planner_dt
+        arc = np.pi / 2 * r
+        s = np.minimum(np.arange(60) * v * dt, 1.2 + arc)
+        a = np.clip((s - 0.6) / r, 0.0, np.pi / 2)
+        xy = np.c_[np.minimum(s, 0.6) + r * np.sin(a), r - r * np.cos(a) + np.maximum(s - 0.6 - arc, 0.0)]
+        centre = np.array([0.6, r])
+
+        def cut(out_p):
+            rel = out_p - centre
+            on = (rel[:, 0] > 0.0) & (rel[:, 1] < 0.0)            # beside the arc
+            return float((r - np.hypot(*rel[on].T)).max())
+        self.assertLess(cut(self._driven(xy, a, v0=(v, 0.0))[0]), 0.02)
+        self.assertGreater(cut(self._driven(xy, a)[0]), 0.05)
 
     def test_a_driven_reversal_starts_from_zero(self):
         # Forward 0.2 m, then back 0.2 m, facing +x: where the driven speed changes sign, the
