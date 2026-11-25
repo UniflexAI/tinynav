@@ -15,7 +15,7 @@ from scipy.ndimage import distance_transform_edt, binary_dilation
 from tinynav.core.planning_node import (run_raycasting_loopy, build_route_fields, score_trajectories_by_ESDF,
                            ARRIVE_M, ARRIVE_TICKS, ARRIVE_TICK_S,
                            footprint_lattice, footprint_cells, esdf_off_the_body, PlanningNode, ROBOT_CONFIG,
-                           route_left_at, route_blocked_ahead, REVERSE_SEEN_STEPS)
+                           route_left_at, route_blocked_ahead, distance_to_unseen)
 
 @njit
 def run_raycasting(depth_image, T_cam_to_world, grid_shape, fx, fy, cx, cy, origin, step, resolution):
@@ -661,31 +661,25 @@ def test_the_pose_it_starts_from_does_not_veto_backing_out_of_it():
 
 
 def test_a_reverse_row_is_held_to_where_the_camera_has_been():
-    """ESDF_back marks the cells behind as unknown: standing still is scored on the
-    map, which is clear, and only the reverse row is refused."""
-    path_dist, remaining, route_heading = _flat_fields(_SHAPE)
-    q = matrix_to_quat(np.array([[0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]))
-    here = [0.0, 0.0, 0.0, q[0], q[1], q[2], q[3]]
-    rows = np.array([[list(here) for _ in range(31)],
-                     [[-0.03 * k] + here[1:] for k in range(31)]])  # the reverse vocabulary
-    params = np.array([[0.0, 0.0], [-0.3, 0.0]])
-    rear_held = -(0.03 * REVERSE_SEEN_STEPS + ROBOT_CONFIG.rear_len)
+    """The cells behind unseen: standing still passes, and backing is refused wherever in the
+    row its circles reach them (rows_clear's seen rule), not only in its first steps."""
+    sb = pytest.importorskip('tinynav.tinynav_scan_bind')
+    standing = np.zeros((31, 3))
+    reverse = np.c_[-0.03 * np.arange(31), np.zeros(31), np.zeros(31)]   # the reverse vocabulary
+    rear_held = -(0.03 * 5 + ROBOT_CONFIG.rear_len)
     clear = np.full(_SHAPE, 3.0, dtype=np.float32)
+    circ, r = ROBOT_CONFIG.circles()
+
+    def why(poses, unknown):
+        return sb.rows_clear(clear, distance_to_unseen(unknown, _RES), float(_ORIGIN[0]), float(_ORIGIN[1]), _RES,
+                             poses, circ, r, 0.0)['why']
     unknown = np.zeros(_SHAPE, dtype=bool)
+    assert why(reverse, unknown) == '', 'on the map alone the reverse row is clear'
     unknown[:_cell((rear_held + 0.1, 0.0))[0], :] = True   # unseen where the rear gets to
-    back = distance_transform_edt(~unknown).astype(np.float32) * _RES
-    grid = _Grid(_ORIGIN, _RES)
-    args = (rows, params, clear, path_dist, remaining, route_heading, np.zeros(3), False)
-    scores = grid.score_trajectories(*args)[0]
-    assert scores[1] < float('inf'), 'on the map alone the reverse row is clear'
-    scores = grid.score_trajectories(*args, ESDF_back=back)[0]
-    assert scores[0] < float('inf') and scores[1] == float('inf'), scores
-    # Only the row's first REVERSE_SEEN_STEPS are held to it; the next plan asks again.
+    assert why(standing, unknown) == '' and why(reverse, unknown) == 'unseen'
     unknown[:] = False
     unknown[:_cell((rear_held - 0.2, 0.0))[0], :] = True   # ... and only past it
-    back = distance_transform_edt(~unknown).astype(np.float32) * _RES
-    scores = grid.score_trajectories(*args, ESDF_back=back)[0]
-    assert scores[1] < float('inf'), 'the unseen cells are past what is held to it'
+    assert why(reverse, unknown) == 'unseen', 'the whole row is held to it'
 
 
 def test_but_a_blocked_rear_still_refuses_the_reverse_row():

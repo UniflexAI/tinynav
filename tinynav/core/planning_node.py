@@ -514,12 +514,6 @@ def _footprint_cells(grid_xy_shape, origin, resolution, center_xy, fwd_xy, front
     return out
 
 
-#: How much of a reverse row has to be over cells the camera has seen: 0.5 s at the
-#: trajectories' 0.1 s step, 0.075 m at 0.15 m/s. The next plan asks again a tenth of a
-#: second later, so the robot backs as far as the seen floor goes and no further.
-REVERSE_SEEN_STEPS = 5
-
-
 def edt(free):
     """scipy's distance_transform_edt(free) on a 2D mask, as float32 cells: each True
     cell's Euclidean distance to the nearest False one, 0 on the False ones. OpenCV's
@@ -1357,6 +1351,12 @@ class PlanningNode(Node):
             return SCAN_CIRCLE_MARGIN_M
         return scan_circle_margin(self._circles[1], circles_across(*self._collision_fp))
 
+    def _gate_margin(self):
+        """The margin (m) beyond their radius the gate (_scan_refusal) holds the circles to:
+        _circle_margin() where the type keeps a side clearance (SCAN_UNDILATED), else none -- a
+        circle may not overlap an obstacle, the planning margin being headroom for tracking."""
+        return self._circle_margin() if SCAN_UNDILATED else 0.0
+
     def poi_change_callback(self, msg):
         self.target_pose = None
         self._global_route_map_xy = None  # the cached route led to the old target
@@ -1620,35 +1620,43 @@ class PlanningNode(Node):
             SCAN_KP_YAW, SCAN_HEADING_THRESHOLD, min(SCAN_MAX_VYAW, ROBOT_CONFIG.max_angular_vel), self._traj_dt)
         return pose7_from(out_p, out_h, row[0, 0, 2])[None]
 
-    def _scan_refusal(self, row, turn, init_p, theta0, ESDF_map, ESDF_back, path_dist_map, remaining_map,
-                      route_heading_map, target, has_route):
-        """What refuses the pose rows `row` (1, S, 7) -- the turn in place by `turn` (rad) when
-        it is over SCAN_TURN_CHECK_RAD, and the rows both as they face and as the controller
-        drives them (_scan_executed): the footprint on the ESDF and the movers' hard check -- or
-        None; and the rows' params."""
+    def _scan_refusal(self, row, turn, init_p, theta0, grid, unseen):
+        """What refuses the pose rows `row` (1, S, 7) -- 'turn collides' or 'turn movers' for the
+        turn in place by `turn` (rad) when it is over SCAN_TURN_CHECK_RAD; 'collides', 'unseen' or
+        'movers' for the rows as they face and as the controller drives them (_scan_executed) --
+        or None; and the rows' params. The circles are held to _gate_margin() on `grid`, the
+        signed distance SCAN plans on this frame, and to the seen rule on `unseen`
+        (distance_to_unseen) where they move other than forward (tinynav_scan_bind.rows_clear)."""
         d = row[0, 1, :2] - row[0, 0, :2]
         fwd = np.array([np.cos(theta0), np.sin(theta0)])
         h = np.unwrap(heading_of_pose7(row[0, :2].T))
         p = np.array([[float(d @ fwd) / self._traj_dt, (h[1] - h[0]) / self._traj_dt, (h[1] - h[0]) / self._traj_dt]])
-        checks = (ESDF_map, path_dist_map, remaining_map, route_heading_map, target, has_route, ESDF_back)
+        circ, circ_r = self._circles
+
+        def why(rows):
+            out = self._scan.rows_clear(grid, unseen, float(self.origin[0]), float(self.origin[1]), self.resolution,
+                                        np.c_[rows[0, :, :2], heading_of_pose7(rows[0].T)], circ, circ_r,
+                                        self._gate_margin())
+            return out['why'] or None
         if abs(turn) > SCAN_TURN_CHECK_RAD:
             # A B2's body sweeps 0.6 m about its centre: the turn is checked as rows of its own.
             angles = theta0 + np.linspace(0.0, turn, max(2, int(np.ceil(abs(turn) / 0.1)) + 1))
             spin = _hold_to(pose7_from(np.repeat(init_p[None, :2], len(angles), axis=0), angles, init_p[2])[None],
                             row.shape[1])
-            tp = np.array([[0.0, np.sign(turn), np.sign(turn)]])
-            if not np.isfinite(self.score_trajectories(spin, tp, *checks)[0][0]):
+            if why(spin):
                 return 'turn collides', p
+            tp = np.array([[0.0, np.sign(turn), np.sign(turn)]])
             if self.mover_costs(spin, tp, np.ones(1, dtype=bool))[0][0]:
                 return 'turn movers', p
-        # Both at once, held to one length: the movers' check looks MOVER_HORIZON_S ahead only.
         driven = self._scan_executed(row, theta0)
+        for rows in (row, driven):
+            refusal = why(rows)
+            if refusal:
+                return refusal, p
+        # Both at once, held to one length: the movers' check looks MOVER_HORIZON_S ahead only.
         n = max(row.shape[1], driven.shape[1])
         both = np.concatenate([_hold_to(row, n), _hold_to(driven, n)])
-        p2 = np.repeat(p, 2, axis=0)
-        if not np.isfinite(self.score_trajectories(both, p2, *checks)[0]).all():
-            return 'collides', p
-        if self.mover_costs(both, p2, np.zeros(2, dtype=bool))[0].any():
+        if self.mover_costs(both, np.repeat(p, 2, axis=0), np.zeros(2, dtype=bool))[0].any():
             return 'movers', p
         return None, p
 
@@ -1688,13 +1696,13 @@ class PlanningNode(Node):
         return times, np.ascontiguousarray(centres, dtype=np.float64), np.ascontiguousarray(radii, dtype=np.float64)
 
     def _scan_relief(self, obstacle_mask, body, checks):
-        """(checks, sdf, way_sdf) where the body stands pressed into what it is held to:
-        _scan_refusal's map arguments and the planner's signed distance raised by its own
-        shortfall (start_relief) -- the footprint's on the dilated mask and on the seen cells,
-        the circles' by SCAN_CIRCLE_MARGIN_M on the planner's -- and the planner's raised by the cap
-        itself, for the A* way (reach) alone: a long body leaving a wall it lies along swings
-        its tail in first, which the trajectory may do by a little and an eight-way grid
-        search only by a lot. `checks` as given and None, None otherwise.
+        """(sdf, way_sdf) where the body stands pressed into what it is held to: the planner's
+        signed distance raised by its circles' own shortfall of _circle_margin() (start_relief),
+        which the gate (_scan_refusal) reads too, and the same raised by the cap itself, for the
+        A* way (reach) alone: a long body leaving a wall it lies along swings its tail in first,
+        which the trajectory may do by a little and an eight-way grid search only by a lot.
+        None, None otherwise. `checks` are _plan_scan's: checks[0] is the distance off the
+        obstacles less SCAN_FOOT_CLEARANCE_M.
 
         **Only a body stood still is relieved**, and only until it is clear: one driving past an
         obstacle within its circles' bulge is also short, and relieved there it would trade the
@@ -1704,8 +1712,6 @@ class PlanningNode(Node):
         c, fwd = np.asarray(c[:2], float), np.asarray(fwd[:2], float)
         circ, circ_r = self._circles
         reach = float(np.hypot(max(front, rear), half_w))
-        off_fwd, off_lat = footprint_lattice(front, rear, half_w, ROBOT_CONFIG.safety_radius)
-        foot = c + np.outer(off_fwd, fwd) + np.outer(off_lat, [-fwd[1], fwd[0]])
         circles = c + circ @ np.array([fwd, [-fwd[1], fwd[0]]])
 
         def cells(points):
@@ -1713,63 +1719,36 @@ class PlanningNode(Node):
             j = np.floor((points[:, 1] - origin[1]) / res).astype(int)
             inside = (i >= 0) & (i < obstacle_mask.shape[0]) & (j >= 0) & (j < obstacle_mask.shape[1])
             return i[inside], j[inside]
-        # Pressed at all -- a circle short on the ESDF the checks use, or the footprint on a
-        # dilated cell -- before any distance transform: most frames are not.
-        if not ((checks[0][cells(circles)] + SCAN_FOOT_CLEARANCE_M < circ_r + self._circle_margin() + res).any()
-                or (checks[0][cells(foot)] < 1e-3).any()):
+        # Pressed at all -- a circle short on the distance -- before any distance transform: most
+        # frames are not.
+        if not (checks[0][cells(circles)] + SCAN_FOOT_CLEARANCE_M < circ_r + self._circle_margin() + res).any():
             self._scan_raised = {}
-            return checks, None, None
+            return None, None
         if not self._scan_raised and self._scan_still is None:
-            return checks, None, None
+            return None, None
 
-        def signed(mask):
-            return ((edt(~mask) - edt(mask)) * res).astype(np.float32)
-
-        def off_the_body(mask, plain):
-            # sdf_off_the_body, which is `plain` itself when the body stands on none of `mask`.
-            under = mask & footprint_cells(mask.shape, origin, res, c, fwd, front + res, rear + res, half_w + res)
-            return plain if not under.any() else sdf_off_the_body(mask, *body)
-
-        # What the checks keep beyond touching: the dilation the mask has (none undilated),
-        # and the footprint's clearance off it.
+        # What the circles keep beyond touching: the dilation the mask has (none undilated).
         dil_cells = 0 if SCAN_UNDILATED else self.obstacle_config.dilation_cells
-        dil = dil_cells * res
-        skirt = dil + SCAN_FOOT_CLEARANCE_M
         dyn = self.dynamic_cells()
         if dil_cells > 0 and dyn.any():
             dyn = dilate_cross(dyn, dil_cells)
         dyn &= obstacle_mask
         static = obstacle_mask & ~dyn if dyn.any() else obstacle_mask
-        people = None if static is obstacle_mask else sdf_off_the_body(dyn, *body)
-
-        def unrelieved_people(field):
-            return field if people is None or field is None else np.minimum(field, people)
-
-        # Each raise at most what it was the frame before, while the body stays pressed.
-        def cap(key, most):
-            return min(most, self._scan_raised.get(key, most))
-
-        raised = {}
-        plain = signed(static)
-        off = off_the_body(static, plain)
-        sdf, raised['circles'] = start_relief(off, plain, origin, res, c, circles, circ_r + self._circle_margin(),
-                                              cap('circles', dil + self._circle_margin()), reach, SCAN_RELIEF_M)
-        way_sdf = start_relief(off, plain, origin, res, c, circles, np.inf,
-                               cap('circles', dil + self._circle_margin()), reach, SCAN_RELIEF_M)[0] \
-            if raised['circles'] > 0.0 else off
-        foot_cap = max(0.0, skirt - SCAN_MARGIN_M)
-        f0, raised['foot'] = start_relief(off - SCAN_FOOT_CLEARANCE_M, plain - SCAN_FOOT_CLEARANCE_M, origin, res,
-                                          c, foot, 1e-3, cap('foot', foot_cap), reach, SCAN_RELIEF_M)
-        fields = [f0, checks[1]]
-        if checks[1] is not None:
-            behind = static | self.unknown_cells()
-            plain_back = signed(behind)
-            fields[1], raised['back'] = start_relief(off_the_body(behind, plain_back) - SCAN_FOOT_CLEARANCE_M,
-                                                     plain_back - SCAN_FOOT_CLEARANCE_M, origin, res, c, foot, 1e-3,
-                                                     cap('back', foot_cap), reach, SCAN_RELIEF_M)
-        self._scan_raised = {k: v for k, v in raised.items() if v > 0.0}
-        return (tuple(unrelieved_people(f) for f in fields) + tuple(checks[2:]),
-                unrelieved_people(sdf), unrelieved_people(way_sdf))
+        plain = ((edt(~static) - edt(static)) * res).astype(np.float32)
+        # sdf_off_the_body, which is `plain` itself when the body stands on none of `static`.
+        under = static & footprint_cells(static.shape, origin, res, c, fwd, front + res, rear + res, half_w + res)
+        off = plain if not under.any() else sdf_off_the_body(static, *body)
+        # At most what it was the frame before, while the body stays pressed.
+        cap = min(dil_cells * res + self._circle_margin(), self._scan_raised.get('circles', np.inf))
+        sdf, raised = start_relief(off, plain, origin, res, c, circles, circ_r + self._circle_margin(), cap, reach,
+                                   SCAN_RELIEF_M)
+        way_sdf = start_relief(off, plain, origin, res, c, circles, np.inf, cap, reach, SCAN_RELIEF_M)[0] \
+            if raised > 0.0 else off
+        self._scan_raised = {'circles': raised} if raised > 0.0 else {}
+        if static is not obstacle_mask:
+            people = sdf_off_the_body(dyn, *body)
+            sdf, way_sdf = np.minimum(sdf, people), np.minimum(way_sdf, people)
+        return sdf, way_sdf
 
     def _scan_standstill(self, now, xy=None):
         """The standstill under way (since, where, moves made, the target, whether written), begun
@@ -1786,7 +1765,7 @@ class PlanningNode(Node):
             ep['xy'] = np.array(xy, float)
         return ep
 
-    def _scan_escape(self, init_p, theta0, turn, checks, now, n, spin=True, aim=False):
+    def _scan_escape(self, init_p, theta0, turn, grid, unseen, now, n, spin=True, aim=False):
         """_plan_scan's return for the move that makes room for a turn by `turn` (rad): the turn
         where it stands (when `spin`), else -- not within SCAN_ESCAPE_WAIT_S of a search that found
         nothing -- straight on or back to where it can make it (_scan_spot), else a step sideways
@@ -1795,15 +1774,15 @@ class PlanningNode(Node):
         episode = self._scan_standstill(now)
         if aim and episode['aim_moves'] >= SCAN_AIM_MOVES:
             return None
-        rows, what = (self._scan_spin(init_p, theta0, turn, checks), 'turn first') if spin else (None, '')
+        rows, what = (self._scan_spin(init_p, theta0, turn, grid, unseen), 'turn first') if spin else (None, '')
         if rows is None:
             if now < self._scan_escape_after:
                 return None
-            rows, s = self._scan_spot(init_p, theta0, turn, checks, spin=False)
+            rows, s = self._scan_spot(init_p, theta0, turn, grid, unseen, spin=False)
             if rows is not None:
                 what = f"turn spot ({'ahead' if s > 0 else 'back'} {abs(s):.2f} m)"
             else:
-                rows, what = self._scan_sidestep(init_p, theta0, turn, checks)
+                rows, what = self._scan_sidestep(init_p, theta0, turn, grid, unseen)
             if rows is None:
                 self._scan_escape_after = now + SCAN_ESCAPE_WAIT_S
                 return None
@@ -1811,13 +1790,14 @@ class PlanningNode(Node):
         self._scan_back, self._scan_still = (now, rows, what), None
         rest = _hold_to(rows, n)[:, :n]
         self._scan_dense = rest
-        return rest, self._scan_refusal(rest, 0.0, init_p, theta0, *checks)[1], what, False
+        return rest, self._scan_refusal(rest, 0.0, init_p, theta0, grid, unseen)[1], what, False
 
-    def _escape_step(self, init_p, theta0, goal, checks, grid, now, n):
+    def _escape_step(self, init_p, theta0, goal, grid, unseen, way_grid, now, n):
         """(_plan_scan's return, or None to stand; what to add to why it stands): the escape's
-        next step (ESCAPE_AFTER_S & co.) on the grid `grid` toward the local target `goal` -- a
+        next step (ESCAPE_AFTER_S & co.) searched on `way_grid` toward the local target `goal` -- a
         search, the look toward unseen cells it asks for, or its moves set to be driven --, or
-        nothing while it waits, has given up, or has no goal."""
+        nothing while it waits, has given up, or has no goal. `grid` and `unseen` are the gate's
+        (_scan_refusal)."""
         e = self._escape
         if e is None:
             e = self._escape = dict(target=np.asarray(self._scan_target[:2], float), round=1, state=None,
@@ -1859,8 +1839,8 @@ class PlanningNode(Node):
         circ, circ_r = self._circles
         route = self._route_in_world()
         t0 = time.monotonic()
-        r = self._scan.escape(grid, distance_to_unseen(self.unknown_cells(), self.resolution), float(self.origin[0]),
-                              float(self.origin[1]), self.resolution, np.r_[here, theta0], np.asarray(goal, float),
+        r = self._scan.escape(way_grid, unseen, float(self.origin[0]), float(self.origin[1]), self.resolution,
+                              np.r_[here, theta0], np.asarray(goal, float),
                               np.zeros((0, 2)) if route is None else np.asarray(route, float), circ, circ_r,
                               self._circle_margin(), radius=radius, sidestep=ROBOT_CONFIG.max_lateral_vel > 0,
                               max_expand=ESCAPE_MAX_EXPAND, goal_checks=ESCAPE_GOAL_CHECKS,
@@ -1876,28 +1856,30 @@ class PlanningNode(Node):
             e.update(state=None, after=now + SCAN_ESCAPE_WAIT_S)
             return None, 'escape: free to go'
         if r['kind'] == 'unknown' and not e['looked']:
-            rows, turn = self._escape_look(init_p, theta0, float(r['look_yaw']), checks)
+            rows, turn = self._escape_look(init_p, theta0, float(r['look_yaw']), grid, unseen)
             if rows is not None:
                 e.update(looked=True, state='look')
-                return self._escape_drive(rows, f'look ({np.degrees(turn):+.0f})', init_p, theta0, checks, now, n), ''
+                return self._escape_drive(rows, f'look ({np.degrees(turn):+.0f})', init_p, theta0, grid, unseen,
+                                          now, n), ''
         if r['kind'] != 'found':
             return failed(r['kind'])
         for poses, moves in [(r['poses'], r['moves'])] + list(r.get('others', [])):
             poses = np.asarray(poses, float)
             rows = self._escape_rows(poses, moves, init_p[2])
-            if self._scan_refusal(rows, 0.0, init_p, theta0, *checks)[0] is None:
+            if self._scan_refusal(rows, 0.0, init_p, theta0, grid, unseen)[0] is None:
                 e.update(state='drive', start=here, end=poses[-1, :2].copy())
                 self._scan_episode = None
-                return self._escape_drive(rows, f'escape ({_escape_label(moves)})', init_p, theta0, checks, now, n), ''
+                return self._escape_drive(rows, f'escape ({_escape_label(moves)})', init_p, theta0, grid, unseen,
+                                          now, n), ''
         return failed('refused')
 
-    def _escape_drive(self, rows, what, init_p, theta0, checks, now, n):
+    def _escape_drive(self, rows, what, init_p, theta0, grid, unseen, now, n):
         """_plan_scan's return for the escape's rows (1, S, 7), set to be driven on (_scan_back)."""
         self._scan_back, self._scan_still = (now, rows, what), None
         self._escape_said = 'look' if what.startswith('look') else 'drive'
         rest = _hold_to(rows, n)[:, :n]
         self._scan_dense = rest
-        return rest, self._scan_refusal(rest, 0.0, init_p, theta0, *checks)[1], what, False
+        return rest, self._scan_refusal(rest, 0.0, init_p, theta0, grid, unseen)[1], what, False
 
     def _escape_rows(self, poses, moves, z):
         """(1, S, 7) rows through the escape's `poses` (M, 3) every traj_dt: translations at
@@ -1920,29 +1902,29 @@ class PlanningNode(Node):
                 heads += [a[2]] * len(s)
         return pose7_from(np.array(pts), np.array(heads), z)[None]
 
-    def _escape_look(self, init_p, theta0, look_yaw, checks):
+    def _escape_look(self, init_p, theta0, look_yaw, grid, unseen):
         """(rows (1, S, 7), turn (rad)): the largest turn in place toward `look_yaw` that passes
-        the checks (unseen cells are no obstacle to them), in sixths, at least 10 deg, then held
+        the gate (unseen cells are no obstacle to a turn), in sixths, at least 10 deg, then held
         ESCAPE_LOOK_S; (None, 0) when none does."""
         full = float(np.arctan2(np.sin(look_yaw - theta0), np.cos(look_yaw - theta0)))
         for turn in full * np.arange(6, 0, -1) / 6:
             if abs(turn) < np.radians(10):
                 break
-            rows = self._scan_spin(init_p, theta0, turn, checks)
+            rows = self._scan_spin(init_p, theta0, turn, grid, unseen)
             if rows is not None:
                 hold = int(round(ESCAPE_LOOK_S / self._traj_dt))
                 return np.concatenate([rows, np.repeat(rows[:, -1:], hold, axis=1)], axis=1), turn
         return None, 0.0
 
-    def _scan_sidestep(self, init_p, theta0, turn, checks):
+    def _scan_sidestep(self, init_p, theta0, turn, grid, unseen):
         """(rows (1, S, 7), what): facing as it does, to the nearest place SCAN_SIDESTEP_M off to
         the left, right, back-left or back-right where the body can turn all the way round, else
-        the nearest where it can turn by `turn` (rad), the way there passing the checks on cells
-        the camera has seen -- each place first screened by the distance there being the body's
-        reach --; (None, '') when none of the first SCAN_SIDESTEP_CHECKS such places does. A place
-        the one turn alone passes from may leave the plan's own turn refused, and it steps again.
-        cmd_vel_control walks it sideways."""
-        esdf = checks[0]
+        the nearest where it can turn by `turn` (rad), the way there passing the gate
+        (_scan_refusal on `grid`, `unseen`) -- each place first screened by the distance there,
+        less SCAN_FOOT_CLEARANCE_M, being the body's reach --; (None, '') when none of the first
+        SCAN_SIDESTEP_CHECKS such places does. A place the one turn alone passes from may leave
+        the plan's own turn refused, and it steps again. cmd_vel_control walks it sideways."""
+        esdf = grid - SCAN_FOOT_CLEARANCE_M
         front, rear, half_w = self._collision_fp
         reach = float(np.hypot(max(front, rear), half_w))
         c, s = np.cos(theta0), np.sin(theta0)
@@ -1962,45 +1944,40 @@ class PlanningNode(Node):
                 k = max(1, int(np.ceil(d / (SCAN_SPOT_SPEED * self._traj_dt))))
                 rows = pose7_from(init_p[:2] + np.outer(np.arange(k + 1) / k * d, u), np.full(k + 1, theta0),
                                   init_p[2])[None]
-                refusal, p7 = self._scan_refusal(rows, 0.0, init_p, theta0, *checks)
-                if refusal is None and checks[1] is not None and not np.isfinite(
-                        self.score_trajectories(rows, p7, checks[1], *checks[2:])[0][0]):
-                    refusal = 'unseen'
-                if refusal is not None:
+                if self._scan_refusal(rows, 0.0, init_p, theta0, grid, unseen)[0] is not None:
                     continue
                 there = np.r_[p, init_p[2]]
-                if self._scan_turns_round(there, theta0, checks):
+                if self._scan_turns_round(there, theta0, grid, unseen):
                     return rows, f'sidestep ({name} {d:.2f} m)'
                 if fallback[0] is None and self._scan_refusal(rows[:, -1:].repeat(2, axis=1), turn, there,
-                                                              theta0, *checks)[0] is None:
+                                                              theta0, grid, unseen)[0] is None:
                     fallback = rows, f'sidestep ({name} {d:.2f} m)'
         return fallback
 
-    def _scan_turns_round(self, p, theta0, checks):
-        """Whether the body at `p` can turn all the way round: as the rows are checked, and as
-        reach holds the circles (else reach still finds no way from there, and it steps again)."""
-        sdf = checks[0] + SCAN_FOOT_CLEARANCE_M
-        return (all(self._scan_free(sdf, p[:2], theta0 + a) for a in np.linspace(0.0, 2 * np.pi, 36, endpoint=False))
-                and self._scan_spin(p, theta0, 2 * np.pi, checks) is not None)
+    def _scan_turns_round(self, p, theta0, grid, unseen):
+        """Whether the body at `p` can turn all the way round: as the gate holds the circles on
+        `grid`, and as reach does (else reach still finds no way from there, and it steps again)."""
+        return (all(self._scan_free(grid, p[:2], theta0 + a) for a in np.linspace(0.0, 2 * np.pi, 36, endpoint=False))
+                and self._scan_spin(p, theta0, 2 * np.pi, grid, unseen) is not None)
 
-    def _scan_spin(self, init_p, theta0, turn, checks):
+    def _scan_spin(self, init_p, theta0, turn, grid, unseen):
         """(1, S, 7) rows turning by `turn` (rad) where the robot stands, when they pass the
-        checks; else None."""
+        gate (_scan_refusal on `grid`, `unseen`); else None."""
         w = min(SCAN_MAX_VYAW, ROBOT_CONFIG.max_angular_vel) * self._traj_dt
         heads = theta0 + np.linspace(0.0, turn, max(2, int(np.ceil(abs(turn) / w)) + 1))
         rows = pose7_from(np.repeat(init_p[None, :2], len(heads), axis=0), heads, init_p[2])[None]
-        return rows if self._scan_refusal(rows, 0.0, init_p, theta0, *checks)[0] is None else None
+        return rows if self._scan_refusal(rows, 0.0, init_p, theta0, grid, unseen)[0] is None else None
 
-    def _scan_spot(self, init_p, theta0, turn, checks, spin=True):
+    def _scan_spot(self, init_p, theta0, turn, grid, unseen, spin=True):
         """(rows (1, S, 7), metres): the turn by `turn` (rad) where the robot stands, when `spin`
-        and it passes the checks (metres 0); else straight along the heading to the nearest place
-        within SCAN_SPOT_M -- ahead, else behind on seen cells -- where the footprint clears the
-        dilated mask turned all the way about and the turn passes the checks, the way there
-        passing them too. (None, 0) when there is none."""
-        rows = self._scan_spin(init_p, theta0, turn, checks) if spin else None
+        and it passes the gate (_scan_refusal on `grid`, `unseen`; metres 0); else straight along
+        the heading to the nearest place within SCAN_SPOT_M -- ahead, else behind -- where the
+        footprint, SCAN_FOOT_CLEARANCE_M off the obstacles, clears them turned all the way about
+        and the turn passes the gate, the way there passing it too. (None, 0) when there is none."""
+        rows = self._scan_spin(init_p, theta0, turn, grid, unseen) if spin else None
         if rows is not None:
             return rows, 0.0
-        esdf, res = checks[0], self.resolution
+        esdf, res = grid - SCAN_FOOT_CLEARANCE_M, self.resolution
         front, rear, half_w = self._collision_fp
         about = float(np.hypot(max(front, rear), half_w)) + 2 * res
         fwd = np.array([np.cos(theta0), np.sin(theta0)])
@@ -2015,14 +1992,10 @@ class PlanningNode(Node):
                 k = max(1, int(np.ceil(s / (SCAN_SPOT_SPEED * self._traj_dt))))
                 pos = init_p[:2] + sign * np.outer(np.arange(k + 1) / k * s, fwd)
                 rows = pose7_from(pos, np.full(k + 1, theta0), init_p[2])[None]
-                refusal, p7 = self._scan_refusal(rows, 0.0, init_p, theta0, *checks)
-                if refusal is None and sign < 0 and checks[1] is not None and not np.isfinite(
-                        self.score_trajectories(rows, p7, checks[1], *checks[2:])[0][0]):
-                    refusal = 'unseen'
-                if refusal is not None:
+                if self._scan_refusal(rows, 0.0, init_p, theta0, grid, unseen)[0] is not None:
                     break           # the way there is blocked: nothing further along this side
                 there = np.r_[p, init_p[2]]
-                if self._scan_refusal(rows[:, -1:].repeat(2, axis=1), turn, there, theta0, *checks)[0] is None:
+                if self._scan_refusal(rows[:, -1:].repeat(2, axis=1), turn, there, theta0, grid, unseen)[0] is None:
                     return rows, sign * s
         return None, 0.0
 
@@ -2138,8 +2111,9 @@ class PlanningNode(Node):
         ESCAPE_AFTER_S into a standstill the escape's moves instead (_escape_step) --; standing
         still. A standstill makes room for the turn to the target at most SCAN_AIM_MOVES times,
         and is written out SCAN_DUMP_AFTER_S into it. A body pressed into its clearance is held
-        to no more than it starts with (_scan_relief).
-        `checks` are _scan_refusal's map arguments after the row."""
+        to no more than it starts with (_scan_relief). Every check is the gate (_scan_refusal) on
+        the grid planned on this frame. `checks` are the frame's maps, checks[0] the distance off
+        `obstacle_mask` less SCAN_FOOT_CLEARANCE_M."""
         n = num_steps
         self._scan_target = target
         e = self._escape
@@ -2157,14 +2131,19 @@ class PlanningNode(Node):
             self._scan_stood = stood
             self._scan_dense = stood['out'][0]
             return stood['out']
-        checks, relieved, way_sdf = self._scan_relief(obstacle_mask, body, checks)
+        relieved, way_sdf = self._scan_relief(obstacle_mask, body, checks)
+        # The obstacles alone: the tracked movers are the movers' term's (FAPP's), forecast in time.
+        # checks[0] is the distance less SCAN_FOOT_CLEARANCE_M: the distance is that plus it.
+        sdf = relieved if relieved is not None else sdf_off_the_body(
+            obstacle_mask, *body, outside=checks[0] + SCAN_FOOT_CLEARANCE_M)
+        unseen = distance_to_unseen(self.unknown_cells(), self.resolution)
         if self._scan_back is not None:
             t0, rows, what = self._scan_back
             k = int(round((now - t0) / self._traj_dt))
             escaping = what.startswith(('escape', 'look')) and self._escape is not None
             if k < rows.shape[1] - 1:
                 rest = _hold_to(rows[:, k:], n)
-                refusal, p = self._scan_refusal(rest, 0.0, init_p, theta0, *checks)
+                refusal, p = self._scan_refusal(rest, 0.0, init_p, theta0, sdf, unseen)
                 if refusal is None:
                     self._scan_dense = rest
                     if escaping:
@@ -2182,7 +2161,7 @@ class PlanningNode(Node):
             traj['now'] = now
             row, turn, dense = self._scan_rows(traj, traj['t'], init_p, theta0, n)
             where = self._scan.evaluate(traj['ctrl'], traj['ts'], np.array([traj['t'], traj['duration']]))[0]
-            refusal, p = self._scan_refusal(row, turn, init_p, theta0, *checks)
+            refusal, p = self._scan_refusal(row, turn, init_p, theta0, sdf, unseen)
             replan = (refusal is not None
                       or traj['t'] >= traj['duration'] - 1e-2
                       or (np.hypot(*(where[0] - traj['start'])) > SCAN_REPLAN_M
@@ -2196,10 +2175,6 @@ class PlanningNode(Node):
             why = refusal or ''
         reasons = [why] if why else []
         found = None
-        # The obstacles alone: the tracked movers are the movers' term's (FAPP's), forecast in time.
-        # The checks' grid is the distance less SCAN_FOOT_CLEARANCE_M: the distance is that plus it.
-        sdf = relieved if relieved is not None else sdf_off_the_body(
-            obstacle_mask, *body, outside=checks[0] + SCAN_FOOT_CLEARANCE_M)
         mover_times, mover_centres, mover_radii = self._scan_movers()
         goal, goal_v, _ = self._scan_local_target(sdf, init_p, target)
         aim = goal
@@ -2260,7 +2235,7 @@ class PlanningNode(Node):
                 into, out_of = np.subtract(way[k], way[k - 1]), np.subtract(way[k + 1], way[k])
                 bend = abs(float(np.arctan2(into[0] * out_of[1] - into[1] * out_of[0], into @ out_of)))
                 if near and turns[0] != 0 and abs(turn) > SCAN_TURN_CHECK_RAD:
-                    escape = self._scan_escape(init_p, theta0, turn, checks, now, n)
+                    escape = self._scan_escape(init_p, theta0, turn, sdf, unseen, now, n)
                     if escape is not None:
                         self._scan_traj = None
                         return escape
@@ -2272,7 +2247,7 @@ class PlanningNode(Node):
                     at = np.r_[np.asarray(way[k], float), init_p[2]]
                     h_in = float(np.arctan2(into[1], into[0]))
                     d = float(np.arctan2(out_of[1], out_of[0])) - h_in
-                    if self._scan_spin(at, h_in, float(np.arctan2(np.sin(d), np.cos(d))), checks) is not None:
+                    if self._scan_spin(at, h_in, float(np.arctan2(np.sin(d), np.cos(d))), sdf, unseen) is not None:
                         goal, goal_v, way, how = at[:2], np.zeros(2), way[:k + 1], how + ', to turn'
                     else:
                         goal = None
@@ -2316,7 +2291,7 @@ class PlanningNode(Node):
                 cand = dict(ctrl=out['ctrl'], ts=out['ts'], duration=out['duration'], t=0.0, now=now,
                             start=np.asarray(init_p[:2], float), target=np.asarray(target[:2], float))
                 row, turn, dense = self._scan_rows(cand, 0.0, init_p, theta0, n)
-                refusal, p = self._scan_refusal(row, turn, init_p, theta0, *checks)
+                refusal, p = self._scan_refusal(row, turn, init_p, theta0, sdf, unseen)
                 if refusal is None:
                     self._scan_dense = dense
                     found = (cand, row, p, f"plan ({guess}{how}, "
@@ -2335,7 +2310,7 @@ class PlanningNode(Node):
         if traj is not None and traj['t'] < traj['duration'] - 1e-2:
             row, turn, dense = self._scan_rows(traj, traj['t'], init_p, theta0, n)
             k1 = int(round(SCAN_EMERGENCY_S / self._traj_dt)) + 1
-            refusal, p = self._scan_refusal(_hold_to(row[:, :k1], n), turn, init_p, theta0, *checks)
+            refusal, p = self._scan_refusal(_hold_to(row[:, :k1], n), turn, init_p, theta0, sdf, unseen)
             if refusal is None:
                 self._scan_dense = dense
                 return row, p, f'kept ({why})', False
@@ -2343,7 +2318,7 @@ class PlanningNode(Node):
         episode = self._scan_standstill(now, init_p[:2])
         step_one = True
         if (self._escape is not None and self._escape['state'] is not None) or now - episode['since'] >= ESCAPE_AFTER_S:
-            escape, note = self._escape_step(init_p, theta0, aim, checks, sdf if way_sdf is None else way_sdf,
+            escape, note = self._escape_step(init_p, theta0, aim, sdf, unseen, sdf if way_sdf is None else way_sdf,
                                              now, n)
             if escape is not None:
                 return escape
@@ -2353,7 +2328,7 @@ class PlanningNode(Node):
             last = self._escape['last']
             step_one = self._escape['state'] is None and last is not None and last['kind'] == 'start'
         if step_one and spot_turn is not None:
-            escape = self._scan_escape(init_p, theta0, spot_turn, checks, now, n)
+            escape = self._scan_escape(init_p, theta0, spot_turn, sdf, unseen, now, n)
             if escape is not None:
                 return escape
         elif step_one and self._scan_still is not None and aim is not None:
@@ -2361,8 +2336,8 @@ class PlanningNode(Node):
             # that turn alone (turned to where no plan leads, it found none from there either).
             d = float(np.arctan2(aim[1] - init_p[1], aim[0] - init_p[0])) - theta0
             lead = float(np.arctan2(np.sin(d), np.cos(d)))
-            if abs(lead) > SCAN_TURN_CHECK_RAD and not self._scan_turns_round(init_p, theta0, checks):
-                escape = self._scan_escape(init_p, theta0, lead, checks, now, n, spin=False, aim=True)
+            if abs(lead) > SCAN_TURN_CHECK_RAD and not self._scan_turns_round(init_p, theta0, sdf, unseen):
+                escape = self._scan_escape(init_p, theta0, lead, sdf, unseen, now, n, spin=False, aim=True)
                 if escape is not None:
                     return escape
         still = np.repeat(pose7_from(init_p[None, :2], [theta0], init_p[2])[None], n, axis=1)
@@ -2471,15 +2446,14 @@ class PlanningNode(Node):
         return self._obstacles_undilated if SCAN_UNDILATED else obstacle_mask
 
     def score_trajectories(self, trajectories, params, ESDF_map, path_dist_map, remaining_map,
-                           route_heading_map, target, has_route, ESDF_back=None):
-        """score_trajectories_by_ESDF's columns, as arrays. A reverse row is also refused
-        when its first REVERSE_SEEN_STEPS run onto ESDF_back's obstacles, when there is one."""
+                           route_heading_map, target, has_route):
+        """score_trajectories_by_ESDF's columns, as arrays."""
         front_len, rear_len, half_w = self._collision_fp
         cam = ROBOT_CONFIG.cam_offset_3d
 
-        def score(trajs, esdf=ESDF_map):
+        def score(trajs):
             return score_trajectories_by_ESDF(
-                np.ascontiguousarray(trajs), esdf, path_dist_map, remaining_map,
+                np.ascontiguousarray(trajs), ESDF_map, path_dist_map, remaining_map,
                 route_heading_map, self.origin, self.resolution, ROBOT_CONFIG.safety_radius,
                 front_len, rear_len, half_w, float(target[0]), float(target[1]),
                 float(cam[0]), float(cam[1]), float(cam[2]), ARRIVE_M, ARRIVE_TICKS,
@@ -2497,9 +2471,6 @@ class PlanningNode(Node):
         if len(back) and trajectories.shape[1] > 1:
             for col, moved in zip(cols, score(trajectories[back][:, 1:])):
                 col[back] = moved
-            if ESDF_back is not None:
-                seen = score(trajectories[back][:, 1:REVERSE_SEEN_STEPS + 1], ESDF_back)[0]
-                cols[0][back[np.isinf(seen)]] = np.inf
         return cols
 
     def _on_depth(self, msg):

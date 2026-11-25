@@ -673,12 +673,16 @@ class NodeTest(unittest.TestCase):
         flat = np.zeros(SHAPE)
         return (esdf, esdf, flat, flat, flat, np.asarray(target, float), False)
 
+    def _gate(self, mask, xy, th):
+        """(grid, unseen): _scan_refusal's grids for the body at `xy` facing `th` (rad), unrelieved."""
+        return pn.sdf_off_the_body(mask, *self._body(xy, th)), pn.distance_to_unseen(self.n.unknown_cells(), RES)
+
     def _stub(self, way=None, turns=(), plan=None, kind='in map'):
         """reach answering `way` with `turns` (None: no way), plan as given (default sb.plan)."""
         r = dict(kind='none') if way is None else dict(kind=kind, point=way[-1], way=way, turns=list(turns))
         self.reached = []
         self.n._scan = types.SimpleNamespace(
-            escape=sb.escape, evaluate=sb.evaluate, plan=plan or sb.plan,
+            escape=sb.escape, evaluate=sb.evaluate, rows_clear=sb.rows_clear, plan=plan or sb.plan,
             reach=lambda *a, **k: self.reached.append(1) or r)
 
     def _no_plan(self, escape=None):
@@ -802,19 +806,15 @@ class NodeTest(unittest.TestCase):
         front, rear, half_w = ROBOT_CONFIG.footprint_from_control()
         y = (half_w + float(np.hypot(max(front, rear), half_w))) / 2
         mask = _box(_box(np.zeros(SHAPE, bool), -0.2, 0.2, y, y + 0.4), -0.2, 0.2, -y - 0.4, -y)
-        body = self._body([0.0, 0.0], 0.0)
-        esdf = pn.esdf_off_the_body(mask, (distance_transform_edt(~mask) * RES).astype(np.float32), *body)
-        flat = np.zeros(SHAPE)
-        refusal, _ = self.n._scan_refusal(row, turn, np.zeros(3), 0.0, esdf, esdf, flat, flat, flat,
-                                          np.array([-2.0, 0.0, 0.0]), False)
+        refusal, _ = self.n._scan_refusal(row, turn, np.zeros(3), 0.0, *self._gate(mask, [0.0, 0.0], 0.0))
         self.assertEqual(refusal, 'turn collides')
 
     def test_its_way_run_out_and_no_plan_it_stands(self):
         mask = np.zeros(SHAPE, bool)
         self._frame(mask, [0.0, 0.0], 0.0, [2.0, 0.0], 100.0)
         self.n._scan_traj['t'] = self.n._scan_traj['duration']
-        self.n._scan = types.SimpleNamespace(escape=sb.escape, evaluate=sb.evaluate, reach=sb.reach,
-                                             plan=lambda *a, **k: dict(ok=False, reason='no'))
+        self.n._scan = types.SimpleNamespace(escape=sb.escape, evaluate=sb.evaluate, rows_clear=sb.rows_clear,
+                                             reach=sb.reach, plan=lambda *a, **k: dict(ok=False, reason='no'))
         _, _, said, stopped = self._frame(mask, [2.0, 0.0], 0.0, [4.0, 0.0], 103.0)
         self.assertTrue(stopped, said)
 
@@ -934,7 +934,7 @@ class NodeTest(unittest.TestCase):
     def test_a_turn_a_cell_on_still_drives_or_stands(self):
         way = np.array([[0.0, 0.0], [0.05, 0.0], [0.0, 0.0], [-0.5, 0.0], [-1.0, 0.0]])
         self.n._scan = types.SimpleNamespace(
-            escape=sb.escape, evaluate=sb.evaluate, plan=sb.plan,
+            escape=sb.escape, evaluate=sb.evaluate, rows_clear=sb.rows_clear, plan=sb.plan,
             reach=lambda *a, **k: dict(kind='in map', point=way[-1], way=way, turns=[1]))
         for now in (100.0, 100.1, 100.2):
             _, _, said, _ = self._frame(np.zeros(SHAPE, bool), [0.0, 0.0], 0.0, [-1.0, 0.0], now)
@@ -943,8 +943,8 @@ class NodeTest(unittest.TestCase):
     def test_every_attempts_reason_is_said(self):
         # The last attempt's reason alone ('time budget', mostly, on the rig) hid what failed.
         reasons = iter(['solver -1005', 'start in an obstacle', 'solver -1008', 'solver -1005'])
-        self.n._scan = types.SimpleNamespace(escape=sb.escape, evaluate=sb.evaluate, reach=sb.reach,
-                                             plan=lambda *a, **k: dict(ok=False, reason=next(reasons)))
+        self.n._scan = types.SimpleNamespace(escape=sb.escape, evaluate=sb.evaluate, rows_clear=sb.rows_clear,
+                                             reach=sb.reach, plan=lambda *a, **k: dict(ok=False, reason=next(reasons)))
         _, _, said, stopped = self._frame(np.zeros(SHAPE, bool), [0.0, 0.0], 0.0, [2.0, 0.0], 100.0)
         self.assertTrue(stopped, said)
         for why in ('solver -1005', 'start in an obstacle', 'solver -1008'):
@@ -961,7 +961,8 @@ class NodeTest(unittest.TestCase):
         def plan(*a, **k):
             calls.append(1)
             return dict(ok=False, reason='no')
-        self.n._scan = types.SimpleNamespace(escape=sb.escape, evaluate=sb.evaluate, reach=reach, plan=plan)
+        self.n._scan = types.SimpleNamespace(escape=sb.escape, evaluate=sb.evaluate, rows_clear=sb.rows_clear,
+                                             reach=reach, plan=plan)
         self._frame(np.zeros(SHAPE, bool), [0.0, 0.0], 0.0, [2.0, 0.0], 100.0)
         self.assertTrue(calls)
 
@@ -1010,7 +1011,7 @@ class NodeTest(unittest.TestCase):
         out = np.c_[np.arange(21) * 0.05, np.zeros(21)]
         way = np.r_[out, out[::-1][1:] - [0.0, 0.0]]
         self.n._scan = types.SimpleNamespace(
-            escape=sb.escape, evaluate=sb.evaluate, plan=sb.plan,
+            escape=sb.escape, evaluate=sb.evaluate, rows_clear=sb.rows_clear, plan=sb.plan,
             reach=lambda *a, **k: dict(kind='in map', point=way[-1], way=way, turns=[20]))
         for k in range(3):
             _, _, said, _ = self._frame(m, [0.0, 0.0], 0.0, [-1.0, 0.0], 100.0 + 0.1 * k)
@@ -1023,8 +1024,8 @@ class NodeTest(unittest.TestCase):
             self.n._stuck_dump_dir = d
             self.n.unknown_cells = lambda: np.ones(SHAPE, bool)     # no backing off: nothing seen
             self.n._route_in_world = lambda: np.array([[0.0, 0.0], [2.0, 0.0]])
-            self.n._scan = types.SimpleNamespace(escape=sb.escape, evaluate=sb.evaluate, reach=sb.reach,
-                                                 plan=lambda *a, **k: dict(ok=False, reason='no'))
+            self.n._scan = types.SimpleNamespace(escape=sb.escape, evaluate=sb.evaluate, rows_clear=sb.rows_clear,
+                                                 reach=sb.reach, plan=lambda *a, **k: dict(ok=False, reason='no'))
             for k in range(50):
                 self._frame(np.zeros(SHAPE, bool), [0.0, 0.0], 0.0, [2.0, 0.0], 100.0 + 0.1 * k)
             files = os.listdir(d)
@@ -1042,7 +1043,8 @@ class NodeTest(unittest.TestCase):
         way = np.array([[0.0, 0.0], [-0.05, 0.0], [-0.10, 0.0], [-0.15, 0.0], [-0.10, 0.0], [-0.05, 0.0],
                         [0.0, 0.0], [0.05, 0.0], [0.10, 0.0], [0.15, 0.0], [0.20, 0.0]])
         self.n._scan = types.SimpleNamespace(
-            escape=sb.escape, evaluate=sb.evaluate, plan=lambda *a, **k: dict(ok=False, reason='no'),
+            escape=sb.escape, evaluate=sb.evaluate, rows_clear=sb.rows_clear,
+            plan=lambda *a, **k: dict(ok=False, reason='no'),
             reach=lambda *a, **k: dict(kind='in map', point=way[-1], way=way, turns=[0, 3]))
         saids = [self._frame(np.zeros(SHAPE, bool), [0.0, 0.0], 0.0, [0.2, 0.0], 100.0 + 0.1 * k)[2]
                  for k in range(int(pn.ESCAPE_AFTER_S / 0.1) + 3)]
@@ -1170,7 +1172,8 @@ class NodeTest(unittest.TestCase):
         self.assertEqual(self.n._escape_said, 'give_up')
         self._run(np.zeros(SHAPE, bool), [3.0, 0.0], 106.0, 110.0)
         self.assertEqual(len(self.radii), pn.ESCAPE_ROUNDS)          # no timer
-        self.n._scan = types.SimpleNamespace(escape=sb.escape, evaluate=sb.evaluate, reach=sb.reach, plan=sb.plan)
+        self.n._scan = types.SimpleNamespace(escape=sb.escape, evaluate=sb.evaluate, rows_clear=sb.rows_clear,
+                                             reach=sb.reach, plan=sb.plan)
         _, _, said, _ = self._frame(np.zeros(SHAPE, bool), [0.0, 0.0], 0.0, [3.0, 2.0], 110.0)
         self.assertTrue(said.startswith('plan'), said)
         self.assertIsNone(self.n._escape_said)
@@ -1194,14 +1197,14 @@ class NodeTest(unittest.TestCase):
         self._no_plan(lambda *a, **k: _escape_way(['back'] * 5))
         saids = self._run(np.zeros(SHAPE, bool), [3.0, 0.0], 100.0, 104.0, until='escape (')
         self.assertTrue(saids[-1].startswith('escape ('), saids[-3:])
-        self.n._scan = types.SimpleNamespace(escape=sb.escape, evaluate=sb.evaluate, reach=sb.reach, plan=sb.plan)
+        self.n._scan = types.SimpleNamespace(escape=sb.escape, evaluate=sb.evaluate, rows_clear=sb.rows_clear,
+                                             reach=sb.reach, plan=sb.plan)
         _, _, said, _ = self._frame(np.zeros(SHAPE, bool), [0.0, 0.0], 0.0, [0.0, 2.0], 100.0 + 0.1 * len(saids))
         self.assertTrue(said.startswith('plan'), said)
 
     def test_the_escape_wait_does_not_hold_the_turn_in_place(self):
-        checks = self._checks(np.zeros(SHAPE, bool), [0.0, 0.0], 0.0, [-1.0, 0.0])
         self.n._scan_escape_after = 1e9
-        out = self.n._scan_escape(np.zeros(3), 0.0, 2.0, checks, 100.0, 31)
+        out = self.n._scan_escape(np.zeros(3), 0.0, 2.0, *self._gate(np.zeros(SHAPE, bool), [0.0, 0.0], 0.0), 100.0, 31)
         self.assertIsNotNone(out)
         self.assertEqual(out[2], 'turn first')
 
@@ -1222,11 +1225,11 @@ class NodeTest(unittest.TestCase):
             self.assertTrue([f for f in os.listdir(d) if f.endswith('.npz')])
 
     def test_a_sidestep_into_someone_is_refused(self):
-        checks = self._checks(np.zeros(SHAPE, bool), [0.0, 0.0], 0.0, [3.0, 0.0])
+        gate = self._gate(np.zeros(SHAPE, bool), [0.0, 0.0], 0.0)
         self.n._mover_forecast = lambda times, now=None: (np.tile([[[0.0, 0.6]]], (1, len(times), 1)),
                                                           np.full((1, len(times)), 0.25))
         rows = pn.pose7_from(np.c_[np.zeros(11), np.arange(11) * 0.03], np.zeros(11), 0.0)[None]
-        self.assertEqual(self.n._scan_refusal(rows, 0.0, np.zeros(3), 0.0, *checks)[0], 'movers')
+        self.assertEqual(self.n._scan_refusal(rows, 0.0, np.zeros(3), 0.0, *gate)[0], 'movers')
 
     def test_stood_still_an_unchanged_frame_is_not_planned_again(self):
         self._stub(None, plan=lambda *a, **k: dict(ok=False, reason='no'))
@@ -1314,21 +1317,22 @@ class NodeTest(unittest.TestCase):
         np.testing.assert_allclose(driven[0, 2:, :2], [[0.05, 0.0]] * (driven.shape[1] - 2), atol=1e-9)
 
     def test_what_the_turn_mid_way_sweeps_refuses_the_rows(self):
-        # A post at the long half's end, facing in between: clear of the body facing +x and
-        # facing +y, inside it on the way -- what the controller's turn in place sweeps.
-        front, rear, _ = ROBOT_CONFIG.footprint_from_control()
-        a, ang = (front, np.pi / 4) if front >= rear else (rear, np.pi + np.pi / 4)
-        c = np.array([0.05, 0.0]) + a * np.array([np.cos(ang), np.sin(ang)])
-        mask = _box(np.zeros(SHAPE, bool), c[0] - 0.05, c[0] + 0.05, c[1] - 0.05, c[1] + 0.05)
-        body = self._body([0.0, 0.0], 0.0)
-        esdf = pn.esdf_off_the_body(mask, (distance_transform_edt(~mask) * RES).astype(np.float32), *body)
-        flat = np.zeros(SHAPE)
-        checks = (esdf, None, flat, flat, flat, np.array([3.0, 0.0]), False)
+        # A post at the circles' far end, facing in between: clear of them facing +x and facing
+        # +y, inside them on the way -- what the controller's turn in place sweeps. On a 1 cm grid.
+        res, shape = 0.01, (200, 200)
+        self.n.origin, self.n.resolution = np.array([-1.0, -1.0, 0.0]), res
+        circ, r = self.n._circles
+        end = int(np.argmax(np.abs(circ[:, 0])))
+        ang = np.pi / 4 + (np.pi if circ[end, 0] < 0 else 0.0)
+        c = np.array([0.05, 0.0]) + (abs(circ[end, 0]) + r - 0.03) * np.array([np.cos(ang), np.sin(ang)])
+        xs = -1.0 + (np.arange(shape[0]) + 0.5) * res
+        ys = -1.0 + (np.arange(shape[1]) + 0.5) * res
+        mask = np.zeros(shape, bool)
+        mask[np.ix_(np.abs(xs - c[0]) <= 0.01, np.abs(ys - c[1]) <= 0.01)] = True
+        grid = pn.sdf_off_the_body(mask, self.n.origin, res, np.zeros(2), np.array([1.0, 0.0]), *self.n._collision_fp)
         row = self._bend()
-        p = np.zeros((1, 3))
-        as_faced = self.n.score_trajectories(row, p, esdf, flat, flat, flat, checks[5], False)[0][0]
-        self.assertTrue(np.isfinite(as_faced))                              # the rows, as they face
-        refusal, _ = self.n._scan_refusal(row, 0.0, np.zeros(3), 0.0, *checks)
+        self.assertTrue(self._clear(row, grid)['ok'])                     # the rows, as they face
+        refusal, _ = self.n._scan_refusal(row, 0.0, np.zeros(3), 0.0, grid, self._far(shape))
         self.assertEqual(refusal, 'collides')
 
     def _passage(self, slack):
@@ -1356,6 +1360,103 @@ class NodeTest(unittest.TestCase):
         self.n._route_in_world = lambda: np.array([[0.0, 0.0], [3.0, 0.0]])
         _, _, said, stopped = self._frame(m, [0.0, 0.0], 0.0, [3.0, 0.0], 100.0)
         self.assertIn('fallback', said)
+
+    def _clear(self, row, grid, unseen=None):
+        """sb.rows_clear on the rows `row` (1, S, 7) with the node's circles and gate margin."""
+        if unseen is None:
+            unseen = np.zeros(grid.shape, bool)
+        poses = np.c_[row[0, :, :2], [pn.heading_of_pose7(q) for q in row[0]]]
+        return sb.rows_clear(grid, pn.distance_to_unseen(unseen, self.n.resolution), float(self.n.origin[0]),
+                             float(self.n.origin[1]), self.n.resolution, poses, *self.n._circles,
+                             self.n._gate_margin())
+
+    def _straight(self, x0, x1, y=0.0, step=0.03):
+        """Rows facing +x along y = `y` from x0 to x1 (m), every `step` (m)."""
+        xs = np.r_[np.arange(x0, x1, np.sign(x1 - x0) * step), x1]
+        return pn.pose7_from(np.c_[xs, np.full(len(xs), y)], np.zeros(len(xs)), 0.0)[None]
+
+    def _far(self, shape):
+        return pn.distance_to_unseen(np.zeros(shape, bool), self.n.resolution)
+
+    def test_the_gate_reads_circles_not_the_footprint(self):
+        # A wall 0.03 m off the body's side from x 0.6 on: the footprint clears it, the circles'
+        # bulge past the side (radius less half-width, 0.07 m on a go2) does not.
+        _, _, half_w = self.n._collision_fp
+        self.assertGreater(self.n._circles[1] - half_w, 0.05)
+        mask = _box(np.zeros(SHAPE, bool), 0.6, 8, half_w + 0.03, 3)
+        row = self._straight(0.0, 1.0)
+        body = self._body([0.0, 0.0], 0.0)
+        esdf = pn.esdf_off_the_body(mask, (distance_transform_edt(~mask) * RES).astype(np.float32), *body)
+        flat = np.zeros(SHAPE)
+        lattice = self.n.score_trajectories(row, np.zeros((1, 3)), esdf, flat, flat, flat, np.zeros(3), False)
+        self.assertTrue(np.isfinite(lattice[0][0]))
+        grid = pn.sdf_off_the_body(mask, *body)
+        self.assertEqual(self.n._scan_refusal(row, 0.0, np.zeros(3), 0.0, grid, self._far(SHAPE))[0], 'collides')
+
+    def _drive(self, mask, target, frames):
+        """(said, row, pose (x, y, heading)) of each frame every traj_dt, the robot put where the
+        frame before had it next."""
+        xy, th, out = np.zeros(2), 0.0, []
+        for k in range(frames):
+            row, _, said, _ = self._frame(mask, xy, th, target, 100.0 + self.n._traj_dt * k)
+            out.append((said, row, np.r_[xy, th]))
+            xy, th = row[0, 1, :2].copy(), pn.heading_of_pose7(row[0, 1])
+        return out
+
+    def test_rows_scan_plans_pass_the_gate(self):
+        for mask, target in ((_corridor(), [3.5, 0.0]), (_cell(), [-0.9, 0.0])):
+            frames = self._drive(mask, target, 30)
+            driven = [f for f in frames if f[0] == 'commit' or f[0].startswith('plan')]
+            self.assertGreater(len(driven), 20, [f[0] for f in frames])
+            for said, row, pose in driven:
+                grid = pn.sdf_off_the_body(mask, *self._body(pose[:2], pose[2]))
+                out = self._clear(row, grid)
+                self.assertTrue(out['ok'], (said, pose, out))
+
+    def test_b2_keeps_its_side_clearance_at_the_gate(self):
+        # On a 5 mm grid, the circles' centres on cell centres: the distance read is the gap to
+        # the wall to within 5 mm. The wall starts ahead, so the rows bring the body to it.
+        from tinynav.core.robot_specs import B2_CONFIG
+        res, shape = 0.005, (600, 400)
+        self.n.origin, self.n.resolution = np.array([-1.0, -1.0, 0.0]), res
+        y = -1.0 + 200.5 * res
+        ys = -1.0 + (np.arange(shape[1]) + 0.5) * res
+        xs = -1.0 + (np.arange(shape[0]) + 0.5) * res
+        with mock.patch.object(pn, 'ROBOT_CONFIG', B2_CONFIG), mock.patch.object(pn, 'SCAN_UNDILATED', True):
+            self.n._use_footprint_scale(B2_CONFIG.footprint_scale)
+            front, _, half_w = self.n._collision_fp
+            self.assertAlmostEqual(self.n._gate_margin(), self.n._circle_margin())
+            self.assertAlmostEqual(self.n._circles[1] + self.n._gate_margin(), half_w + 0.08)
+            row = self._straight(0.0, 1.0, y)
+            body = (self.n.origin, res, np.array([0.0, y]), np.array([1.0, 0.0]), *self.n._collision_fp)
+            for gap, refused in ((0.07, 'collides'), (0.09, None)):
+                mask = np.zeros(shape, bool)
+                mask[np.ix_(xs >= front + 0.3, ys >= y + half_w + gap)] = True
+                grid = pn.sdf_off_the_body(mask, *body)
+                self.assertEqual(self.n._scan_refusal(row, 0.0, np.r_[0.0, y, 0.0], 0.0, grid,
+                                                      self._far(shape))[0], refused, gap)
+
+    def test_backing_onto_unseen_cells_is_refused_anywhere_in_the_row(self):
+        # Forward 0.3 m, then back 0.5 m: the rear circle ends within its radius of the unseen
+        # cells, which begin 0.1 m behind the circles where the robot stands.
+        row = np.concatenate([self._straight(0.0, 0.3), self._straight(0.3, -0.2)[:, 1:]], axis=1)
+        grid = pn.sdf_off_the_body(np.zeros(SHAPE, bool), *self._body([0.0, 0.0], 0.0))
+        behind = _unseen_behind(float(self.n._circles[0][:, 0].min() - self.n._circles[1]) - 0.1)
+        unseen = pn.distance_to_unseen(behind, RES)
+        self.assertEqual(self.n._scan_refusal(row, 0.0, np.zeros(3), 0.0, grid, unseen)[0], 'unseen')
+        self.assertIsNone(self.n._scan_refusal(row[:, :11], 0.0, np.zeros(3), 0.0, grid, unseen)[0])
+
+    @dilated
+    def test_a_pressed_start_on_the_relieved_grid_drives_out(self):
+        mask, target = _pressed(), [3.0, -0.2]
+        self._frame(mask, [0.0, 0.0], 0.0, target, 100.0)
+        row, _, said, _ = self._frame(mask, [0.0, 0.0], 0.0, target, 100.1)
+        self.assertTrue(said.startswith('plan'), said)
+        relieved, _ = self.n._scan_relief(mask, self._body([0.0, 0.0], 0.0),
+                                          self._checks(mask, [0.0, 0.0], 0.0, target))
+        self.assertIsNotNone(relieved)
+        out = self._clear(row, relieved)
+        self.assertTrue(out['ok'], out)
 
 
 
