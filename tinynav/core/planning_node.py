@@ -496,7 +496,7 @@ SCAN_TURN_CHECK_RAD = 0.2
 #: (_scan_relief) SCAN's first --, a few forward,
 #: back, sidestep and turn moves to where SCAN drives on are searched for within max(1.5 m,
 #: 1.5 body lengths), max(2.5 m, 2.5 body lengths) from the second round, and driven smoothed
-#: or at SCAN_SPOT_SPEED (ESCAPE_SMOOTH_BUDGET_MS below). Where the search finds the start
+#: or at SCAN_SPOT_SPEED (ESCAPE_FRAME_BUDGET_MS below). Where the search finds the start
 #: already free to go, it turns in place toward the grid's way, a turn over SCAN_TURN_CHECK_RAD
 #: that passes the gate, driven as its moves are; else that round fails. A round fails too
 #: when the search finds nothing, nothing
@@ -518,10 +518,11 @@ ESCAPE_GOAL_CHECKS = 12
 ESCAPE_MAX_EXPAND = 30000
 ESCAPE_BUDGET_MS = 25.0
 #: The escape's moves are driven as one smooth trajectory (tinynav_scan_bind.escape_smooth,
-#: _escape_smooth_rows) kept within ESCAPE_TUBE_M (m) of the searched path, solved within
-#: ESCAPE_SMOOTH_BUDGET_MS so search and smoothing fit one frame; when it fails, or the gate
-#: refuses it, the moves themselves are.
-ESCAPE_SMOOTH_BUDGET_MS = 15.0
+#: _escape_smooth_rows) kept within ESCAPE_TUBE_M (m) of the searched path; when it fails, or
+#: the gate refuses it, the moves themselves are. ESCAPE_FRAME_BUDGET_MS bounds the search
+#: plus the smoothing in one frame, wall time from the search's start, so it holds on the
+#: Jetson as measured there: each smoothing gets what is left, none once it is spent.
+ESCAPE_FRAME_BUDGET_MS = 30.0
 ESCAPE_TUBE_M = 0.10
 #: A body that starts pressed into its clearance (start_relief): the raise fades over
 #: SCAN_RELIEF_M (m) past the body's reach; it is SCAN_RELIEF_SLACK_M (m) more than the
@@ -1728,7 +1729,9 @@ class PlanningNode(Node):
             return failed(r['kind'])
         for poses, moves in [(r['poses'], r['moves'])] + list(r.get('others', [])):
             poses = np.asarray(poses, float)
-            rows, smooth = self._escape_smooth_rows(poses, moves, init_p[2], way_grid, unseen)
+            left = ESCAPE_FRAME_BUDGET_MS - (time.monotonic() - t0) * 1e3
+            rows, smooth = (self._escape_smooth_rows(poses, moves, init_p[2], way_grid, unseen, left) if left > 0.0
+                            else (None, dict(ok=False, why='budget', ms=0.0, iters=0, duration=0.0)))
             if rows is not None and self._scan_refusal(rows, 0.0, init_p, theta0, grid, unseen)[0] is not None:
                 rows, smooth = None, dict(smooth, ok=False, why='gate')
             e['last']['smooth'] = smooth
@@ -1753,18 +1756,19 @@ class PlanningNode(Node):
         self._scan_dense = rest
         return rest, self._scan_refusal(rest, 0.0, init_p, theta0, grid, unseen)[1], what, False
 
-    def _escape_smooth_rows(self, poses, moves, z, grid, unseen):
+    def _escape_smooth_rows(self, poses, moves, z, grid, unseen, budget_ms):
         """(rows (1, S, 7) every traj_dt, or None; info: ok, why, ms, iters, duration): the escape's
         `poses` (M, 3) and `moves` as one trajectory from rest to rest (tinynav_scan_bind.escape_smooth)
-        on `grid`, the grid the search ran on, at the escape's speeds. None when it fails, `why`
-        says how. The rows are not gated: the caller runs them through _scan_refusal."""
+        on `grid`, the grid the search ran on, at the escape's speeds, within `budget_ms` (> 0).
+        None when it fails, `why` says how. The rows are not gated: the caller runs them through
+        _scan_refusal."""
         circ, circ_r = self._circles
         out = self._scan.escape_smooth(
             grid, unseen, float(self.origin[0]), float(self.origin[1]), self.resolution, poses, list(moves), circ,
             circ_r, self._circle_margin(), v_fwd=ROBOT_CONFIG.traj_max_vel, v_back=SCAN_SPOT_SPEED,
             v_side=SCAN_SPOT_SPEED, acc=ROBOT_CONFIG.traj_max_acc,
             w_max=min(SCAN_MAX_VYAW, ROBOT_CONFIG.max_angular_vel), lat_max=ROBOT_CONFIG.max_lateral_vel,
-            tube=ESCAPE_TUBE_M, dt=self._traj_dt, budget_ms=ESCAPE_SMOOTH_BUDGET_MS)
+            tube=ESCAPE_TUBE_M, dt=self._traj_dt, budget_ms=budget_ms)
         info = dict(ok=bool(out['ok']), why=str(out['why']), ms=round(float(out['ms']), 2), iters=int(out['iters']),
                     duration=float(out['duration']))
         if not info['ok']:

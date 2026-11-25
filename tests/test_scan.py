@@ -1376,6 +1376,31 @@ class NodeTest(unittest.TestCase):
         np.testing.assert_allclose(self.n._scan_back[1], self.n._escape_rows(way['poses'], way['moves'], 0.0))
         self.assertEqual(self.n._escape['last']['smooth']['why'], 'gate')
 
+    def test_the_smoothing_shares_one_frame_budget_with_the_search(self):
+        # Twelve candidates into _cell's wall, each smoothing spending all it is given: what is
+        # handed out ends by the frame's deadline, and the candidates past it are chains only.
+        way = _escape_way(['forward'] * 9)
+        searched_at, given, chains = [], [], []
+        search = dict(way, others=[(way['poses'], way['moves'])] * 11)
+        self._no_plan(lambda *a, **k: searched_at.append(time.monotonic()) or search)
+
+        def spending(*a, budget_ms, **k):
+            given.append(((time.monotonic() - searched_at[-1]) * 1e3, budget_ms))
+            time.sleep(budget_ms / 1e3)
+            return dict(ok=False, why='budget', poses=np.zeros((0, 3)), duration=0.0, ms=budget_ms, iters=1)
+        self.n._scan.escape_smooth = spending
+        chain = self.n._escape_rows
+        self.n._escape_rows = lambda *a: chains.append(1) or chain(*a)
+        said = self._run(_cell(), [3.0, 0.0], 100.0, 100.1)[-1]
+        self.assertIn('escape refused', said)
+        self.assertTrue(given)
+        for at, budget in given:
+            self.assertGreater(budget, 0.0)
+            self.assertLessEqual(at + budget, pn.ESCAPE_FRAME_BUDGET_MS)
+        self.assertLess(len(given), 12)
+        self.assertEqual(len(chains), 12)
+        self.assertEqual(self.n._escape['last']['smooth']['why'], 'budget')
+
     def test_a_refused_smooth_drive_researches_like_a_move_chain(self):
         # Someone steps in under way: the smoothed moves are refused as a move chain's are.
         self._no_plan(lambda *a, **k: _escape_way(['back'] * 3))
