@@ -1141,15 +1141,17 @@ py::dict reach(const SdfArray &sdf, double ox, double oy, double res, Eigen::Vec
 // The escape from a standstill SCAN cannot leave: a uniform-cost search over the body's poses,
 // a cell and one of 8 headings -- the start's, turned by multiples of 45 deg, so every check is
 // at a true heading --, moving ESCAPE_STEP_M forward, back or (`sidestep`) sideways, or turning
-// 45 deg in place. Backing and sidesteps keep the circles on cells the camera has seen, each
-// its radius off unseen ones or getting no nearer them (`unseen`: the distance to the nearest
-// unseen cell); forward moves may enter unseen cells, as
+// 45 deg in place; a move's circles keep their clearance or, those under it where the move
+// starts (a pressed start), get no nearer (keeps). Backing and sidesteps keep the circles on
+// cells the camera has seen, each its radius off unseen ones or getting no nearer them
+// (`unseen`: the distance to the nearest unseen cell); forward moves may enter unseen cells, as
 // SCAN's own do, and turns are swept as reach sweeps them (Spin). Within `radius` of the start.
 // A goal is a pose from which grid_astar finds an in-map way to `target` with no turn about past
 // its start -- SCAN drives on from there --, facing within a right angle of the target and moved
 // or turned from the start; at most `goal_checks` are searched for, the best of those found by
 // cost plus ESCAPE_W_ROUTE times the distance to `route` (`others`: the rest, as (poses, moves)). Past `budget_ms` (0: none) it stops
-// with what it has, `budget` set.
+// with what it has, `budget` set. A start that is a goal but for the move is `start`, with
+// `way_yaw`: the heading from it toward the way's point HEADING_CELLS cells on.
 constexpr double ESCAPE_STEP_M = 0.10;
 constexpr int ESCAPE_SAMPLES = 4;   // a move checked every 0.025 m
 constexpr int ESCAPE_BINS = 8;
@@ -1192,15 +1194,23 @@ py::dict escape(const SdfArray &sdf, const SdfArray &unseen, double ox, double o
   py::dict out;
   out["budget"] = false;
   int checks = 0;
-  auto drives_on = [&](const Eigen::Vector2d &p, double yaw) {
+  // `way_yaw`, given: the heading from `p` toward the way's point HEADING_CELLS cells on.
+  auto drives_on = [&](const Eigen::Vector2d &p, double yaw, double *way_yaw = nullptr) {
     checks++;
     std::vector<int> turns;
     const auto way = grid_astar(g, body, p, target, goal_expand, false, yaw,
                                 std::numeric_limits<double>::quiet_NaN(), &turns);
-    return !way.empty() && std::none_of(turns.begin(), turns.end(), [](int k) { return k >= 1; });
+    if (way.empty() || std::any_of(turns.begin(), turns.end(), [](int k) { return k >= 1; })) return false;
+    if (way_yaw) {
+      const Eigen::Vector2d d = way[std::min<size_t>(HEADING_CELLS, way.size() - 1)] - p;
+      *way_yaw = d.norm() < 1e-6 ? yaw : std::atan2(d(1), d(0));
+    }
+    return true;
   };
-  if (drives_on(p0, yaw0)) {
+  double way_yaw;
+  if (drives_on(p0, yaw0, &way_yaw)) {
     out["kind"] = "start";
+    out["way_yaw"] = way_yaw;
     out["expanded"] = 0;
     return out;
   }
@@ -1212,6 +1222,16 @@ py::dict escape(const SdfArray &sdf, const SdfArray &unseen, double ox, double o
       c = std::min(c, g.inside(q) ? g.at(q) - circ_r - margin : -1.0);
     }
     return c;
+  };
+  // keeps for every circle, from `from` to `p` facing `yaw`: a circle under its clearance where
+  // the move starts (a pressed start) may get no nearer.
+  auto clear_from = [&](const Eigen::Vector2d &p, const Eigen::Vector2d &from, double yaw) {
+    const Eigen::Vector2d f(std::cos(yaw), std::sin(yaw));
+    for (int k = 0; k < body.size(); k++) {
+      const Eigen::Vector2d c0 = centre(body, k, from, f);
+      if (!keeps(g, centre(body, k, p, f), circ_r + margin, &c0)) return false;
+    }
+    return true;
   };
   // seen_circle for every circle, from `from` to `p` facing `yaw`.
   auto seen = [&](const Eigen::Vector2d &p, const Eigen::Vector2d &from, double yaw) {
@@ -1282,7 +1302,7 @@ py::dict escape(const SdfArray &sdf, const SdfArray &unseen, double ox, double o
       bool ok = true, unseen_only = false;
       for (int t = 1; t <= ESCAPE_SAMPLES && ok; t++) {
         const Eigen::Vector2d at = p + d * (static_cast<double>(t) / ESCAPE_SAMPLES);
-        if (!open && occupied(g, body, at, yaw)) ok = false;
+        if (!open && !clear_from(at, p, yaw)) ok = false;
         else if (m != 0 && !all_seen && !seen(at, p, yaw)) ok = false, unseen_only = true;
       }
       if (!ok) {

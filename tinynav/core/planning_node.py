@@ -483,20 +483,23 @@ SCAN_DETOUR_STEP_M = 0.25
 SCAN_DETOUR_TRIES = 2
 SCAN_LOOK_S = 0.8
 SCAN_TURN_CHECK_RAD = 0.2
-#: The escape (tinynav_scan_bind.escape, _escape_step): ESCAPE_AFTER_S (s) into a standstill
-#: -- one lasting while the robot stays within ESCAPE_EPISODE_M (m) of where it first stood and
-#: no plan is driven; step 1's moves (_scan_escape) inside it do not end it, and stop being
-#: made unless a search finds the start already free to go --, a few forward, back, sidestep and turn moves to where SCAN drives on are searched
-#: for within max(1.5 m, 1.5 body lengths), max(2.5 m, 2.5 body lengths) from the second
-#: round, and driven at SCAN_SPOT_SPEED. A round fails when the search finds nothing, nothing it
-#: finds passes the checks, or the moves under way are refused more than ESCAPE_RESEARCHES
+#: The escape (tinynav_scan_bind.escape, _escape_step), the one way out of a standstill: from
+#: ESCAPE_AFTER_S (s) into one -- lasting while the robot stays within ESCAPE_EPISODE_M (m) of
+#: where it first stood and no plan is driven: at once as SCAN stands, a frame later for a body
+#: pressed into its clearance, the relieved grid (_scan_relief) SCAN's first --, a few forward,
+#: back, sidestep and turn moves to where SCAN drives on are searched for within max(1.5 m,
+#: 1.5 body lengths), max(2.5 m, 2.5 body lengths) from the second round, and driven at
+#: SCAN_SPOT_SPEED. Where the search finds the start already free to go, it turns in place
+#: toward the grid's way, a turn over SCAN_TURN_CHECK_RAD that passes the gate, driven as its
+#: moves are; else that round fails. A round fails too when the search finds nothing, nothing
+#: it finds passes the checks, or the moves under way are refused more than ESCAPE_RESEARCHES
 #: times; stood again within ESCAPE_AGAIN_M (m) of the last escape's start or end, that one
 #: failed too. ESCAPE_ROUNDS failed, it gives up until the target moves SCAN_TARGET_MOVED_M or
 #: the robot gets ESCAPE_RESET_M (m) from where it did; that far from both ends of the last
 #: escape, the rounds start over. Blocked by unseen cells, it first turns toward them where it
 #: can and looks ESCAPE_LOOK_S (s), once a round. A search stops at ESCAPE_BUDGET_MS, at
 #: ESCAPE_MAX_EXPAND poses, or after ESCAPE_GOAL_CHECKS ways to the target looked for.
-ESCAPE_AFTER_S = 2.0
+ESCAPE_AFTER_S = 0.0
 ESCAPE_EPISODE_M = 0.3
 ESCAPE_RESET_M = 1.0
 ESCAPE_AGAIN_M = 0.5
@@ -1527,6 +1530,17 @@ class PlanningNode(Node):
         centres, radii = self._mover_forecast(times)
         return times, np.ascontiguousarray(centres, dtype=np.float64), np.ascontiguousarray(radii, dtype=np.float64)
 
+    def _scan_pressed(self, body, esdf):
+        """Whether a circle of the body is short of its radius and _circle_margin() on the
+        distance, to the cell. `body` and `esdf` are _plan_scan's."""
+        origin, res, c, fwd = body[:4]
+        circ, circ_r = self._circles
+        circles = np.asarray(c[:2], float) + circ @ np.array([fwd[:2], [-fwd[1], fwd[0]]])
+        i = np.floor((circles[:, 0] - origin[0]) / res).astype(int)
+        j = np.floor((circles[:, 1] - origin[1]) / res).astype(int)
+        inside = (i >= 0) & (i < esdf.shape[0]) & (j >= 0) & (j < esdf.shape[1])
+        return bool((esdf[i[inside], j[inside]] + SCAN_FOOT_CLEARANCE_M < circ_r + self._circle_margin() + res).any())
+
     def _scan_relief(self, obstacle_mask, body, esdf):
         """(sdf, way_sdf) where the body stands pressed into what it is held to: the planner's
         signed distance raised by its circles' own shortfall of _circle_margin() (start_relief),
@@ -1544,15 +1558,8 @@ class PlanningNode(Node):
         circ, circ_r = self._circles
         reach = float(np.hypot(max(front, rear), half_w))
         circles = c + circ @ np.array([fwd, [-fwd[1], fwd[0]]])
-
-        def cells(points):
-            i = np.floor((points[:, 0] - origin[0]) / res).astype(int)
-            j = np.floor((points[:, 1] - origin[1]) / res).astype(int)
-            inside = (i >= 0) & (i < obstacle_mask.shape[0]) & (j >= 0) & (j < obstacle_mask.shape[1])
-            return i[inside], j[inside]
-        # Pressed at all -- a circle short on the distance -- before any distance transform: most
-        # frames are not.
-        if not (esdf[cells(circles)] + SCAN_FOOT_CLEARANCE_M < circ_r + self._circle_margin() + res).any():
+        # Pressed at all, before any distance transform: most frames are not.
+        if not self._scan_pressed(body, esdf):
             self._scan_raised = {}
             return None, None
         if not self._scan_raised and self._scan_still is None:
@@ -1626,9 +1633,9 @@ class PlanningNode(Node):
     def _escape_step(self, init_p, theta0, goal, grid, unseen, way_grid, now, n):
         """(_plan_scan's return, or None to stand; what to add to why it stands): the escape's
         next step (ESCAPE_AFTER_S & co.) searched on `way_grid` toward the local target `goal` -- a
-        search, the look toward unseen cells it asks for, or its moves set to be driven --, or
-        nothing while it waits, has given up, or has no goal. `grid` and `unseen` are the gate's
-        (_scan_refusal)."""
+        search, the look toward unseen cells it asks for, its moves or, the start free to go, the
+        turn toward the way set to be driven --, or nothing while it waits, has given up, or has no
+        goal. `grid` and `unseen` are the gate's (_scan_refusal)."""
         e = self._escape
         if e is None:
             e = self._escape = dict(target=np.asarray(self._scan_target[:2], float), round=1, state=None,
@@ -1684,8 +1691,15 @@ class PlanningNode(Node):
                           f"expanded {r.get('expanded')}, checks {r.get('checks')}, {ms:.1f} ms"
                           f"{', budget' if r.get('budget') else ''}, moves {_escape_label(moves)}")
         if r['kind'] == 'start':
-            e.update(state=None, after=now + SCAN_ESCAPE_WAIT_S)
-            return None, 'escape: free to go'
+            turn = float(np.arctan2(np.sin(r['way_yaw'] - theta0), np.cos(r['way_yaw'] - theta0)))
+            rows = self._scan_spin(init_p, theta0, turn, grid, unseen) if abs(turn) > SCAN_TURN_CHECK_RAD else None
+            if rows is None:
+                return failed('start')
+            # Driven as a move: stood again here, the round has failed.
+            e.update(state='drive', start=here, end=here)
+            self._scan_episode = None
+            return self._escape_drive(rows, f'escape (turn {np.degrees(turn):+.0f})', init_p, theta0, grid, unseen,
+                                      now, n), ''
         if r['kind'] == 'unknown' and not e['looked']:
             rows, turn = self._escape_look(init_p, theta0, float(r['look_yaw']), grid, unseen)
             if rows is not None:
@@ -1928,20 +1942,18 @@ class PlanningNode(Node):
     def _plan_scan(self, init_p, theta0, obstacle_mask, body, target, num_steps, now, esdf):
         """(rows (1, num_steps, 7), params (1, 3), what happened, stopped): the planner's
         trajectory, SCAN-Planner's FSM over tinynav_scan_bind.plan. In order: a frame stood
-        like the last one, answered as it was (SCAN_STOOD_REPLAN_S); a move under way (a
-        back-off, a turn, a spot, a sidestep), while it passes the checks; the B-spline driven,
+        like the last one, answered as it was (SCAN_STOOD_REPLAN_S); the escape's look or moves
+        under way, while they pass the checks; the B-spline driven,
         on its clock (stood while the robot turns in place first), while none of SCAN_REPLAN_M &
         co. calls for another and it passes the checks; planned again -- from the robot, at the
         driven one's velocity and acceleration there (none when they lead away from the target),
         to the local target (_scan_local_target), or past it on the route when the grid holds no
-        way there (_scan_detour); where reach's way turns about within a body length, room made
-        for that turn (_scan_escape) or stood, further on up to a turn sharper than a right
-        angle --; tried again from random first guesses -- and checked; the driven one while it
-        has a way to go and its first SCAN_EMERGENCY_S pass the checks; room made for the turn a
-        refused plan starts with, or, stood, for the turn to the target (_scan_escape) -- from
-        ESCAPE_AFTER_S into a standstill the escape's moves instead (_escape_step) --; standing
-        still. A standstill makes room for the turn to the target at most SCAN_AIM_MOVES times,
-        and is written out SCAN_DUMP_AFTER_S into it. A body pressed into its clearance is held
+        way there (_scan_detour); where reach's way turns about within a body length, none,
+        further on up to a turn sharper than a right angle --; tried again from random first
+        guesses -- and checked; the driven one while it has a way to go and its first
+        SCAN_EMERGENCY_S pass the checks; the escape's next step (_escape_step), but on a
+        pressed body's first frame stood; standing still. A standstill is written out
+        SCAN_DUMP_AFTER_S into it. A body pressed into its clearance is held
         to no more than it starts with (_scan_relief). Every check is the gate (_scan_refusal) on
         the grid planned on this frame. `esdf` is the distance off `obstacle_mask`, the cells under
         the body taken out (esdf_off_the_body), less SCAN_FOOT_CLEARANCE_M."""
@@ -2010,7 +2022,7 @@ class PlanningNode(Node):
         goal, goal_v, _ = self._scan_local_target(sdf, init_p, target)
         aim = goal
         circ, circ_r = self._circles
-        how, way, spot_turn, reach_said = '', None, None, 'reach not run'
+        how, way, reach_said = '', None, 'reach not run'
 
         if goal is not None:
             grid = sdf if way_sdf is None else way_sdf
@@ -2054,7 +2066,7 @@ class PlanningNode(Node):
                 # A B-spline cannot turn about, nor be driven to where reach's way does and turn
                 # there: on its way the robot faces what it drives at, and may get there with no
                 # room to turn (the rig, 2026-11-24 15:15). The way leaving as the robot faces,
-                # it makes room for that turn here (_scan_escape), else stands.
+                # it stands: the escape (_escape_step) makes room for that turn.
                 k = about[0]
                 on = np.asarray(way[min(k + 4, len(way) - 1)], float) - way[k]
                 d = float(np.arctan2(on[1], on[0])) - theta0
@@ -2066,12 +2078,8 @@ class PlanningNode(Node):
                 into, out_of = np.subtract(way[k], way[k - 1]), np.subtract(way[k + 1], way[k])
                 bend = abs(float(np.arctan2(into[0] * out_of[1] - into[1] * out_of[0], into @ out_of)))
                 if near and turns[0] != 0 and abs(turn) > SCAN_TURN_CHECK_RAD:
-                    escape = self._scan_escape(init_p, theta0, turn, sdf, unseen, now, n)
-                    if escape is not None:
-                        self._scan_traj = None
-                        return escape
                     goal = None
-                    reasons.append('no room for the turn about')
+                    reasons.append('turn about near')
                 elif near or bend > np.pi / 2 + 1e-3:
                     # Planned up to the turn only where the body can make it, as the rows
                     # are checked: else it would be driven to stand there (the rig, 15:15).
@@ -2130,8 +2138,6 @@ class PlanningNode(Node):
                     self._scan_fails = 0
                     break
                 reasons.append(refusal)
-                if refusal in ('turn collides', 'collides') and abs(turn) > SCAN_TURN_CHECK_RAD:
-                    spot_turn = turn
                 self._scan_fails += 1
         if found is not None:
             self._scan_traj, row, p, said = found
@@ -2147,30 +2153,16 @@ class PlanningNode(Node):
                 return row, p, f'kept ({why})', False
         self._scan_traj = None
         episode = self._scan_standstill(now, init_p[:2])
-        step_one = True
-        if (self._escape is not None and self._escape['state'] is not None) or now - episode['since'] >= ESCAPE_AFTER_S:
+        # Pressed, the body is relieved from its second frame stood (_scan_relief): SCAN first.
+        relief_due = relieved is None and self._scan_pressed(body, esdf)
+        if not relief_due and ((self._escape is not None and self._escape['state'] is not None)
+                               or now - episode['since'] >= ESCAPE_AFTER_S):
             escape, note = self._escape_step(init_p, theta0, aim, sdf, unseen, sdf if way_sdf is None else way_sdf,
                                              now, n)
             if escape is not None:
                 return escape
             if note:
                 why = f'{why}; {note}'
-            # Free to go on the escape's grid, yet no plan: step 1's moves are all there is.
-            last = self._escape['last']
-            step_one = self._escape['state'] is None and last is not None and last['kind'] == 'start'
-        if step_one and spot_turn is not None:
-            escape = self._scan_escape(init_p, theta0, spot_turn, sdf, unseen, now, n)
-            if escape is not None:
-                return escape
-        elif step_one and self._scan_still is not None and aim is not None:
-            # Stood with no plan, the target off the nose: room made for the turn to it, never
-            # that turn alone (turned to where no plan leads, it found none from there either).
-            d = float(np.arctan2(aim[1] - init_p[1], aim[0] - init_p[0])) - theta0
-            lead = float(np.arctan2(np.sin(d), np.cos(d)))
-            if abs(lead) > SCAN_TURN_CHECK_RAD and not self._scan_turns_round(init_p, theta0, sdf, unseen):
-                escape = self._scan_escape(init_p, theta0, lead, sdf, unseen, now, n, spin=False, aim=True)
-                if escape is not None:
-                    return escape
         still = np.repeat(pose7_from(init_p[None, :2], [theta0], init_p[2])[None], n, axis=1)
         stood_before = self._scan_still is not None
         if self._scan_still is None:
@@ -2316,7 +2308,7 @@ class PlanningNode(Node):
 
     def _warm_up(self):
         """Has numba compile (or load from its cache) what the planner's rarer ways run -- a body
-        pressed to a wall, a turn spot, a sidestep, a back-off -- on a made-up scene before the
+        pressed to a wall, the escape -- on a made-up scene before the
         first frame: else a robot stuck somewhere first waits seconds for it, after a code change
         on a Jetson. The scene is then forgotten."""
         keep = ('origin', 'resolution', '_scan_traj', '_scan_back', '_scan_still', '_scan_dense',
