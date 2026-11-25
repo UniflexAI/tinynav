@@ -1475,15 +1475,59 @@ class NodeTest(unittest.TestCase):
         self.assertIsNone(self.n._scan_refusal(row[:, :11], 0.0, np.zeros(3), 0.0, grid, unseen)[0])
 
     @dilated
-    def test_a_pressed_start_on_the_relieved_grid_drives_out(self):
+    def test_a_pressed_start_planned_on_the_relieved_grid_drives_out_past_the_gate(self):
+        # SCAN plans out of it on the relieved grid; the gate passes the plan on the unrelieved.
         mask, target = _pressed(), [3.0, -0.2]
         self._frame(mask, [0.0, 0.0], 0.0, target, 100.0)
         row, _, said, _ = self._frame(mask, [0.0, 0.0], 0.0, target, 100.1)
+        self.assertTrue(self.n._scan_raised)
         self.assertTrue(said.startswith('plan'), said)
-        relieved, _ = self.n._scan_relief(mask, self._body([0.0, 0.0], 0.0), self._esdf(mask, [0.0, 0.0], 0.0))
-        self.assertIsNotNone(relieved)
-        out = self._clear(row, relieved)
+        out = self._clear(row, self._gate(mask, [0.0, 0.0], 0.0)[0])
         self.assertTrue(out['ok'], out)
+
+    def _faces_on_cell_centres(self, inside):
+        """The mask, on a grid shifted half a cell so the faces of what `inside(x, y)` marks fall
+        on cell centres: the distance read is the gap to them (on the plain grid, faces on cell
+        edges, stuck_unseen_go2's 0.8 m corridor reads 5 cm wider than it is)."""
+        self.n.origin = np.array([OX - RES / 2, OY - RES / 2, 0.0])
+        xs = self.n.origin[0] + (np.arange(SHAPE[0]) + 0.5) * RES
+        ys = self.n.origin[1] + (np.arange(SHAPE[1]) + 0.5) * RES
+        return inside(*np.meshgrid(np.round(xs, 6), np.round(ys, 6), indexing='ij'))
+
+    def test_the_gate_reads_the_grid_unrelieved_when_the_body_is_pressed(self):
+        # stuck_unseen_go2: a go2 stood in a 0.8 m corridor facing 64 deg, its circles pressed.
+        # SCAN turns it +92 deg, then drives toward -x: on the relieved grid the gate passed
+        # that, and the controller drove its front corner 0.028 m into the wall.
+        mask = self._faces_on_cell_centres(lambda x, y: (x <= 0.55) & (
+            ((np.abs(y) >= 0.40) & (np.abs(y) <= 0.45)) | ((x >= 0.50) & (np.abs(y) <= 0.45))))
+        th, here = np.radians(64.0), np.zeros(3)
+        ctrl = np.array([[0.0, 0.0]] * 3 + [[-0.08, 0.04], [-0.3, 0.08], [-0.6, 0.08], [-1.0, 0.05],
+                                            [-1.4, 0.0]] + [[-1.4, 0.0]] * 2)
+        traj = dict(ctrl=ctrl, ts=0.5, duration=(len(ctrl) - 3) * 0.5)
+        self._stub(np.array([[0.0, 0.0], [-1.8, 0.0]]),
+                   plan=lambda *a, **k: dict(ok=True, rebounds=0, restarts=0, **traj))
+        self.n._scan.escape = lambda *a, **k: dict(kind='none')
+        self.n._scan_still = 99.9                                   # stood: relieved
+        _, _, said, stopped = self._frame(mask, here[:2], th, [-1.8, 0.0], 100.0)
+        self.assertTrue(self.n._scan_raised)
+        self.assertTrue(stopped, said)
+        self.assertIn('turn collides', said)
+        # The same rows on the relieved grid pass: the frame above read it unrelieved.
+        row, turn, _ = self.n._scan_rows(traj, 0.0, here, th, 31)
+        self.assertGreater(np.degrees(turn), 80.0)
+        relieved, _ = self.n._scan_relief(mask, self._body(here[:2], th), self._esdf(mask, here[:2], th))
+        self.assertIsNone(self.n._scan_refusal(row, turn, here, th, relieved, self._far(SHAPE))[0])
+
+        # Its nose 0.01 m into its circle's clearance of a wall ahead, stood: it backs straight out.
+        self.n._scan_raised, self.n._scan_traj = {}, None
+        circ, circ_r = self.n._circles
+        face = float(circ[:, 0].max() + circ_r - 0.01)
+        mask = self._faces_on_cell_centres(lambda x, y: (x >= face - 1e-6) & (x <= face + 0.4) & (np.abs(y) <= 0.5))
+        self.n._scan_still = 99.9
+        self.n._scan_back = (100.0, self._straight(0.0, -0.3), 'turn spot (back 0.30 m)')
+        _, _, said, _ = self._frame(mask, [0.0, 0.0], 0.0, [-1.8, 0.0], 100.0)
+        self.assertTrue(self.n._scan_raised)
+        self.assertEqual(said, 'turn spot (back 0.30 m)')
 
     def test_a_target_behind_with_unseen_cells_under_the_rear_is_turned_to(self):
         # The cells behind never seen, from under the rear circle on: the turn about is no
