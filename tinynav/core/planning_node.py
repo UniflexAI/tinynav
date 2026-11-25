@@ -703,7 +703,7 @@ SCAN_TURN_CHECK_RAD = 0.2
 #: The escape (tinynav_scan_bind.escape, _escape_step): ESCAPE_AFTER_S (s) into a standstill
 #: -- one lasting while the robot stays within ESCAPE_EPISODE_M (m) of where it first stood and
 #: no plan is driven; step 1's moves (_scan_escape) inside it do not end it, and stop being
-#: made --, a few forward, back, sidestep and turn moves to where SCAN drives on are searched
+#: made unless a search finds the start already free to go --, a few forward, back, sidestep and turn moves to where SCAN drives on are searched
 #: for within max(1.5 m, 1.5 body lengths), max(2.5 m, 2.5 body lengths) from the second
 #: round, and driven at SCAN_SPOT_SPEED. A round fails when the search finds nothing, nothing it
 #: finds passes the checks, or the moves under way are refused more than ESCAPE_RESEARCHES
@@ -720,7 +720,7 @@ ESCAPE_AGAIN_M = 0.5
 ESCAPE_ROUNDS = 3
 ESCAPE_RESEARCHES = 2
 ESCAPE_LOOK_S = 1.0
-ESCAPE_GOAL_CHECKS = 5
+ESCAPE_GOAL_CHECKS = 12
 ESCAPE_MAX_EXPAND = 30000
 ESCAPE_BUDGET_MS = 25.0
 #: A body that starts pressed into its clearance (start_relief): the raise fades over
@@ -2331,6 +2331,7 @@ class PlanningNode(Node):
                 return row, p, f'kept ({why})', False
         self._scan_traj = None
         episode = self._scan_standstill(now, init_p[:2])
+        step_one = True
         if (self._escape is not None and self._escape['state'] is not None) or now - episode['since'] >= ESCAPE_AFTER_S:
             escape, note = self._escape_step(init_p, theta0, aim, checks, sdf if way_sdf is None else way_sdf,
                                              now, n)
@@ -2338,11 +2339,14 @@ class PlanningNode(Node):
                 return escape
             if note:
                 why = f'{why}; {note}'
-        elif spot_turn is not None:
+            # Free to go on the escape's grid, yet no plan: step 1's moves are all there is.
+            last = self._escape['last']
+            step_one = self._escape['state'] is None and last is not None and last['kind'] == 'start'
+        if step_one and spot_turn is not None:
             escape = self._scan_escape(init_p, theta0, spot_turn, checks, now, n)
             if escape is not None:
                 return escape
-        elif self._scan_still is not None and aim is not None:
+        elif step_one and self._scan_still is not None and aim is not None:
             # Stood with no plan, the target off the nose: room made for the turn to it, never
             # that turn alone (turned to where no plan leads, it found none from there either).
             d = float(np.arctan2(aim[1] - init_p[1], aim[0] - init_p[0])) - theta0

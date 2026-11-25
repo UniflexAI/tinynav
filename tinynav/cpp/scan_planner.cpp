@@ -1116,8 +1116,9 @@ py::dict reach(const SdfArray &sdf, double ox, double oy, double res, Eigen::Vec
 // The escape from a standstill SCAN cannot leave: a uniform-cost search over the body's poses,
 // a cell and one of 8 headings -- the start's, turned by multiples of 45 deg, so every check is
 // at a true heading --, moving ESCAPE_STEP_M forward, back or (`sidestep`) sideways, or turning
-// 45 deg in place. Backing and sidesteps keep the circles on cells the camera has seen
-// (`unseen`: the distance to the nearest unseen cell); forward moves may enter unseen cells, as
+// 45 deg in place. Backing and sidesteps keep the circles on cells the camera has seen, each
+// its radius off unseen ones or getting no nearer them (`unseen`: the distance to the nearest
+// unseen cell); forward moves may enter unseen cells, as
 // SCAN's own do, and turns are swept as reach sweeps them (Spin). Within `radius` of the start.
 // A goal is a pose from which grid_astar finds an in-map way to `target` with no turn about past
 // its start -- SCAN drives on from there --, facing within a right angle of the target and moved
@@ -1188,11 +1189,14 @@ py::dict escape(const SdfArray &sdf, const SdfArray &unseen, double ox, double o
     }
     return c;
   };
-  auto seen = [&](const Eigen::Vector2d &p, double yaw) {
+  // Each circle on a seen cell, and its radius off unseen ones or no nearer them than at `from`.
+  auto seen = [&](const Eigen::Vector2d &p, const Eigen::Vector2d &from, double yaw) {
     const Eigen::Vector2d f(std::cos(yaw), std::sin(yaw));
     for (double k : circ_fwd) {
-      const Eigen::Vector2d q = p + k * f;
-      if (!u.inside(q) || u.at(q) < circ_r) return false;
+      const Eigen::Vector2d q = p + k * f, q0 = from + k * f;
+      if (!u.inside(q)) return false;
+      const double d = u.at(q);
+      if (d <= 0.0 || (d < circ_r && !(u.inside(q0) && d >= u.at(q0)))) return false;
     }
     return true;
   };
@@ -1259,7 +1263,7 @@ py::dict escape(const SdfArray &sdf, const SdfArray &unseen, double ox, double o
       for (int t = 1; t <= ESCAPE_SAMPLES && ok; t++) {
         const Eigen::Vector2d at = p + d * (static_cast<double>(t) / ESCAPE_SAMPLES);
         if (!open && occupied(g, body, at, yaw)) ok = false;
-        else if (m != 0 && !all_seen && !seen(at, yaw)) ok = false, unseen_only = true;
+        else if (m != 0 && !all_seen && !seen(at, p, yaw)) ok = false, unseen_only = true;
       }
       if (!ok) {
         if (unseen_only) unseen_sum += end, unseen_n++;

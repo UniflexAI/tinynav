@@ -348,7 +348,7 @@ class EscapeTest(unittest.TestCase):
         unknown = np.zeros(mask.shape, bool) if seen is None else ~seen
         r = sb.escape(sdf, pn.distance_to_unseen(unknown, res), origin[0], origin[1], res,
                       np.asarray(start, float), np.asarray(target, float), np.zeros((0, 2)), list(CIRC_FWD),
-                      CIRC_R, pn.SCAN_CIRCLE_MARGIN_M, radius, sidestep, 200000, 5, 100000)
+                      CIRC_R, pn.SCAN_CIRCLE_MARGIN_M, radius, sidestep, 200000, pn.ESCAPE_GOAL_CHECKS, 100000)
         if r['kind'] == 'found':
             self.assertEqual(len(r['moves']), len(r['poses']) - 1)
             np.testing.assert_allclose(r['poses'][0], start, atol=1e-9)
@@ -393,12 +393,29 @@ class EscapeTest(unittest.TestCase):
         if r['kind'] != 'found':
             return
         far = pn.distance_to_unseen(~seen, RES)
-        for mv, pose in zip(r['moves'], r['poses'][1:]):
+
+        def at(pose, f):
+            c = pose[:2] + f * np.array([np.cos(pose[2]), np.sin(pose[2])])
+            i, j = np.floor((c - [OX, OY]) / RES).astype(int)
+            return far[i, j]
+        for mv, a, b in zip(r['moves'], r['poses'][:-1], r['poses'][1:]):
             if mv in ('back', 'left', 'right'):
                 for f in CIRC_FWD:
-                    c = pose[:2] + f * np.array([np.cos(pose[2]), np.sin(pose[2])])
-                    i, j = np.floor((c - [OX, OY]) / RES).astype(int)
-                    self.assertGreaterEqual(far[i, j], CIRC_R - RES, (mv, pose))
+                    self.assertGreater(at(b, f), 0.0, (mv, b))
+                    self.assertTrue(at(b, f) >= CIRC_R - RES or at(b, f) >= at(a, f) - 1e-6, (mv, b))
+
+    def test_escape_with_a_circle_near_unseen_cells_still_sidesteps_away_along_them(self):
+        # 15:15 with the cells behind the tail unseen: the rear circle within its radius of them
+        # from the start, the way out is the sidestep left that keeps its distance.
+        mask, sdf, origin, start, target = self._rig_1515()
+        fwd = np.array([np.cos(start[2]), np.sin(start[2])])
+        xs = origin[0] + (np.arange(mask.shape[0]) + 0.5) * RES
+        ys = origin[1] + (np.arange(mask.shape[1]) + 0.5) * RES
+        along = (xs[:, None] - start[0]) * fwd[0] + (ys[None, :] - start[1]) * fwd[1]
+        seen = along > min(CIRC_FWD) - CIRC_R + 0.1
+        r = self._escape(mask, start, target, seen=seen, sdf=sdf, origin=origin)
+        self.assertEqual(r['kind'], 'found', r)
+        self.assertIn('left', r['moves'])
 
     def test_escape_blocked_by_unseen_cells_says_where_to_look(self):
         seen = np.ones(SHAPE, bool)
@@ -978,6 +995,21 @@ class NodeTest(unittest.TestCase):
         saids = [self._frame(mask, c, th, target, 100.0 + 0.1 * k)[2] for k in range(int(pn.ESCAPE_AFTER_S / 0.1) + 4)]
         self.assertIn('sidestep (useless)', saids)
         self.assertTrue(any(s.startswith('escape (') for s in saids), saids[-4:])
+
+    def test_an_escape_free_to_go_leaves_step_one_moving(self):
+        # The escape's start passes its goal while SCAN still finds no plan: step 1's moves go on.
+        mask, c, th, target = self._rig_1515()
+        self._no_plan(lambda *a, **k: dict(kind='start', expanded=0, checks=0, budget=False))
+        made = []
+
+        def step_one(init_p, theta0, *a, **k):
+            made.append(len(self.radii))
+            rows = np.repeat(pn.pose7_from(init_p[None, :2], [theta0], init_p[2])[None], 31, axis=1)
+            return rows, np.zeros((1, 3)), 'turn spot (stub)', False
+        self.n._scan_escape = step_one
+        self._run(mask, target, 100.0, 100.0 + pn.ESCAPE_AFTER_S + 1.0, xy=c, th=th)
+        self.assertTrue(self.radii)
+        self.assertTrue(any(k > 0 for k in made), made)
 
     def test_the_escape_rows_pass_the_refusal_before_driving(self):
         self._no_plan(lambda *a, **k: _escape_way(['forward'] * 9))     # into _cell's wall at x 0.8
