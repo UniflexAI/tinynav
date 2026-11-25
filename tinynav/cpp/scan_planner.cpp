@@ -1440,13 +1440,17 @@ struct SmoothLimits {
   }
 };
 
+// A run of one move is split into pieces of at most this many moves: one quintic piece per run
+// rises and falls like a bell (peak 1.875 times the mean), and free interior knots let the speed
+// hold near its cap instead. 1 over 2: a 90 deg turn takes 1.95 s, not 2.96, at like cost.
+constexpr int SMOOTH_RUN_MOVES = 1;
 // The pieces' first durations: translations at SCAN_SPOT_SPEED (m/s), as the move chain drives
 // them, turns at this fraction of w_max.
 constexpr double SMOOTH_INIT_SPEED = 0.3, SMOOTH_INIT_YAW = 0.8;
 // The cost: SMOOTH_W_PENALTY on each cubic hinge, against jerk energy and total duration (s).
 // A weaker penalty leaves sideways speed at the yaw cap past what validation passes.
 constexpr double SMOOTH_W_PENALTY = 1e6, SMOOTH_W_ENERGY = 1e-5, SMOOTH_W_TIME = 1.0;
-constexpr int SMOOTH_STEPS = 16;   // integration intervals per piece
+constexpr int SMOOTH_STEPS = 8;   // integration intervals per piece: every 0.0125 m or 5.6 deg of a move
 // L-BFGS stops at SMOOTH_MAX_ITER iterations, or when the cost fell by less than
 // SMOOTH_STOP_RATE (relative) over the last 3.
 constexpr int SMOOTH_MAX_ITER = 300;
@@ -1570,9 +1574,9 @@ struct SmoothSolve {
 // The escape's `poses` (M, 3: x, y, heading at each move's end, the first where the body stands)
 // and `moves` (M - 1 labels) as one quintic in (x, y, heading) from rest to rest, sampled every
 // `dt` s: {ok, why, poses (S, 3; none on "solver" or "budget"), duration (s), ms, iters (cost
-// evaluations)}. A run of one move is one piece; the interior knots and the durations are optimised, the ends fixed. The
-// heading is unwrapped: it starts at poses[0]'s and ends at poses[-1]'s plus a multiple of
-// 2 pi. Not ok, `why`: "solver" (no trajectory), "budget" (past `budget_ms`, 0: none), or the
+// evaluations)}. Knots where the move changes, and every SMOOTH_RUN_MOVES moves of a run; the
+// interior knots and the durations are optimised, the ends fixed. The heading is unwrapped: it
+// starts at poses[0]'s and ends at poses[-1]'s plus a multiple of 2 pi. Not ok, `why`: "solver" (no trajectory), "budget" (past `budget_ms`, 0: none), or the
 // samples' refusal -- "tube" (off the searched polyline by more than `tube` + SMOOTH_TOL_TUBE),
 // "limits" (past SmoothLimits by more than SMOOTH_TOL_LIMIT), "clearance" or "unseen" (rows_fail
 // with `margin` less SMOOTH_TOL_CLEAR).
@@ -1593,7 +1597,8 @@ py::dict escape_smooth(const SdfArray &sdf, const SdfArray &unseen, double ox, d
   SplineTrajectory::SplineInput<3> in;
   std::vector<int> knots{0};
   for (int k = 0; k < static_cast<int>(moves.size()); k++)
-    if (k + 1 == static_cast<int>(moves.size()) || moves[k] != moves[k + 1]) knots.push_back(k + 1);
+    if (k + 1 == static_cast<int>(moves.size()) || moves[k] != moves[k + 1] || k + 1 - knots.back() == SMOOTH_RUN_MOVES)
+      knots.push_back(k + 1);
   in.waypoints.resize(knots.size(), 3);
   for (size_t i = 0; i < knots.size(); i++) in.waypoints.row(i) = way.row(knots[i]);
   for (size_t i = 1; i < knots.size(); i++) {

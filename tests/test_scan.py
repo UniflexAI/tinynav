@@ -601,11 +601,18 @@ class CircleTest(unittest.TestCase):
             np.testing.assert_allclose(grad[3:-3], num[3:-3], rtol=0.05, atol=1e-3)
 
 
+def _rest_to_rest_s(d, v, a):
+    """The least time to go `d` from rest to rest no faster than `v`, accelerating at most `a`."""
+    return d / v + v / a if d >= v * v / a else 2.0 * np.sqrt(d / a)
+
+
 def _chain_s(moves, w_max, lat):
-    """How long the move chain's rows take: translations at SCAN_SPOT_SPEED (sidesteps no faster
-    than `lat`), turns at `w_max`."""
-    return sum(np.pi / 4 / w_max if mv.startswith('turn') else
-               0.1 / (min(pn.SCAN_SPOT_SPEED, lat) if mv in ('left', 'right') else pn.SCAN_SPOT_SPEED)
+    """How long the move chain takes with each move from rest to rest: translations at
+    SCAN_SPOT_SPEED (sidesteps no faster than `lat`) under traj_max_acc, turns at `w_max` spun
+    up at SCAN_SPIN_ACC."""
+    return sum(_rest_to_rest_s(np.pi / 4, w_max, SCAN_SPIN_ACC) if mv.startswith('turn') else
+               _rest_to_rest_s(0.1, min(pn.SCAN_SPOT_SPEED, lat) if mv in ('left', 'right') else pn.SCAN_SPOT_SPEED,
+                               ROBOT_CONFIG.traj_max_acc)
                for mv in moves)
 
 
@@ -686,6 +693,7 @@ class SmoothTest(unittest.TestCase):
         out = self._smooth(r['poses'], r['moves'], sdf, unseen=unseen)
         self._assert_drives(out, r['poses'])
         self.assertTrue(self._rows_clear(out['poses'], sdf, unseen=unseen)['ok'])
+        self.assertLess(out['duration'], _chain_s(r['moves'], self.W_MAX, self.LAT))
         # The unseen cells 0.2 m nearer, where the search finds no way: the same moves are refused.
         out = self._smooth(r['poses'], r['moves'], sdf, unseen=_unseen_behind(-0.8))
         self.assertEqual((out['ok'], out['why']), (False, 'unseen'))
@@ -730,6 +738,7 @@ class SmoothTest(unittest.TestCase):
         out = self._smooth(wrapped, moves, _sdf(_open_edge()))
         self._assert_drives(out, wrapped)
         self.assertAlmostEqual(out['poses'][-1, 2], 3.0 + np.pi / 2, places=6)
+        self.assertLess(out['duration'], _chain_s(moves, self.W_MAX, self.LAT))
 
     def test_the_smoothing_integrands_gradient_matches_its_cost(self):
         sdf = _sdf(_corridor())
