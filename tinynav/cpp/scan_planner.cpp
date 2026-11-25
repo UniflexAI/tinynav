@@ -25,6 +25,11 @@
 // initial guess is two quintics through the random point instead of a minimum-snap
 // polynomial; no ROS, results are returned instead of logged.
 //
+// The escape's smoothing (escape_smooth) builds and optimises its quintic with SplineTrajectory
+// (https://github.com/Bziyue/SplineTrajectory, commit 2c9456dc59153e822a63951cf5ca1c103fe1c272,
+// MIT License): third_party/SplineTrajectory/ holds its SplineTrajectory.hpp, SplineOptimizer.hpp
+// and LICENSE unchanged. Its solver is third_party/lbfgs.hpp (LBFGS-Lite, MIT), as SCAN's is.
+//
 // Frames: world x, y; grids are indexed [x cell, y cell], C order, cell i covering
 // [origin + i * res, origin + (i + 1) * res).
 #include <pybind11/eigen.h>
@@ -43,6 +48,7 @@
 #include <string>
 #include <vector>
 
+#include "third_party/SplineTrajectory/SplineOptimizer.hpp"
 #include "third_party/lbfgs.hpp"
 
 namespace py = pybind11;
@@ -1163,14 +1169,24 @@ constexpr double ESCAPE_GOAL_MIN_M = 0.3;
 constexpr double ESCAPE_W_ROUTE = 0.5;
 constexpr int ESCAPE_GOAL_PASSES = 3;
 
-double to_route(const Eigen::MatrixXd &route, const Eigen::Vector2d &p) {
+void check_grids(const SdfArray &sdf, const SdfArray &unseen) {
+  if (sdf.ndim() != 2 || unseen.ndim() != 2 || unseen.shape(0) != sdf.shape(0) || unseen.shape(1) != sdf.shape(1))
+    throw std::runtime_error("the distance grids must be 2-D and alike");
+}
+
+// The distance from `p` to the polyline through `route`'s rows (first two columns), and given
+// `nearest`, the polyline's point nearest it.
+double to_route(const Eigen::MatrixXd &route, const Eigen::Vector2d &p, Eigen::Vector2d *nearest = nullptr) {
   if (route.rows() == 0) return 0.0;
-  double best = (route.row(0).transpose() - p).norm();
+  Eigen::Vector2d best_q = route.row(0).head<2>().transpose();
+  double best = (best_q - p).norm();
   for (int k = 0; k + 1 < route.rows(); k++) {
-    const Eigen::Vector2d a = route.row(k).transpose(), d = route.row(k + 1).transpose() - a;
+    const Eigen::Vector2d a = route.row(k).head<2>().transpose(), d = route.row(k + 1).head<2>().transpose() - a;
     const double t = d.squaredNorm() < 1e-12 ? 0.0 : std::clamp((p - a).dot(d) / d.squaredNorm(), 0.0, 1.0);
-    best = std::min(best, (a + t * d - p).norm());
+    const Eigen::Vector2d q = a + t * d;
+    if ((q - p).norm() < best) best = (q - p).norm(), best_q = q;
   }
+  if (nearest) *nearest = best_q;
   return best;
 }
 
@@ -1183,8 +1199,7 @@ py::dict escape(const SdfArray &sdf, const SdfArray &unseen, double ox, double o
     return budget_ms > 0.0 &&
            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() > budget_ms;
   };
-  if (sdf.ndim() != 2 || unseen.ndim() != 2 || unseen.shape(0) != sdf.shape(0) || unseen.shape(1) != sdf.shape(1))
-    throw std::runtime_error("the distance grids must be 2-D and alike");
+  check_grids(sdf, unseen);
   const Grid g{sdf.data(), static_cast<int>(sdf.shape(0)), static_cast<int>(sdf.shape(1)), res, ox, oy};
   const Grid u{unseen.data(), g.nx, g.ny, res, ox, oy};
   const Body body = make_body(circ, circ_r, margin);
@@ -1369,42 +1384,282 @@ py::dict escape(const SdfArray &sdf, const SdfArray &unseen, double ox, double o
 constexpr double NOT_FORWARD_RAD = M_PI / 4;
 constexpr double STILL_M = 1e-3;
 
-// Whether the body can drive the rows `poses` (S, 3: x, y, heading), pose 0 where it stands and
-// not judged: {ok, index: the first pose failing (-1: none), why: "collides", "unseen" or ""}.
-// A pose collides when a circle is short of `circ_r` + `margin` on `sdf` and nearer than at the
-// pose before (keeps: a pressed body may leave or slide along what it touches), or off the grid.
-// A not-forward step keeps the escape's seen rule (seen_circle) on `unseen`, the distance to the
+// The first of the rows `poses` (S, 3: x, y, heading) the body cannot drive, pose 0 where it
+// stands and not judged, and why ("collides", "unseen"); (-1, "") when it can drive them all.
+// A pose collides when a circle is short of `r` + `margin` on `g` and nearer than at the pose
+// before (keeps: a pressed body may leave or slide along what it touches), or off the grid. A
+// not-forward step keeps the escape's seen rule (seen_circle) on `u`, the distance to the
 // nearest unseen cell. Poses, not the sweep between them: rows come every traj_dt.
-py::dict rows_clear(const SdfArray &sdf, const SdfArray &unseen, double ox, double oy, double res,
-                    Eigen::MatrixXd poses, Eigen::MatrixXd circ, double circ_r, double margin) {
-  if (sdf.ndim() != 2 || unseen.ndim() != 2 || unseen.shape(0) != sdf.shape(0) || unseen.shape(1) != sdf.shape(1))
-    throw std::runtime_error("the distance grids must be 2-D and alike");
-  if (poses.cols() != 3) throw std::runtime_error("poses must be (S, 3): x, y, heading");
-  const Grid g{sdf.data(), static_cast<int>(sdf.shape(0)), static_cast<int>(sdf.shape(1)), res, ox, oy};
-  const Grid u{unseen.data(), g.nx, g.ny, res, ox, oy};
-  const Body body = make_body(circ, circ_r, margin);
-  py::dict out;
-  out["ok"] = true, out["index"] = -1, out["why"] = "";
-  auto fail = [&](int k, const char *why) {
-    out["ok"] = false, out["index"] = k, out["why"] = why;
-    return out;
-  };
+std::pair<int, const char *> rows_fail(const Grid &g, const Grid &u, const Body &body, const Eigen::MatrixXd &poses) {
   for (int k = 1; k < poses.rows(); k++) {
     const Eigen::Vector2d from = poses.row(k - 1).head<2>().transpose(), p = poses.row(k).head<2>().transpose();
     const double yaw0 = poses(k - 1, 2), yaw = poses(k, 2);
     const Eigen::Vector2d f0(std::cos(yaw0), std::sin(yaw0)), f(std::cos(yaw), std::sin(yaw));
     for (int c = 0; c < body.size(); c++) {
       const Eigen::Vector2d c0 = centre(body, c, from, f0);
-      if (!keeps(g, centre(body, c, p, f), circ_r + margin, &c0)) return fail(k, "collides");
+      if (!keeps(g, centre(body, c, p, f), body.r + body.margin, &c0)) return {k, "collides"};
     }
     const Eigen::Vector2d d = p - from;
     const double mid = yaw0 + 0.5 * wrap_angle(yaw - yaw0);
     if (d.norm() <= STILL_M || d.dot(Eigen::Vector2d(std::cos(mid), std::sin(mid))) >= d.norm() * std::cos(NOT_FORWARD_RAD))
       continue;
     for (int c = 0; c < body.size(); c++)
-      if (!seen_circle(u, centre(body, c, p, f), centre(body, c, from, f0), circ_r)) return fail(k, "unseen");
+      if (!seen_circle(u, centre(body, c, p, f), centre(body, c, from, f0), body.r)) return {k, "unseen"};
   }
+  return {-1, ""};
+}
+
+// rows_fail as {ok, index: the first pose failing (-1: none), why: "collides", "unseen" or ""},
+// on `sdf` and `unseen`, the body's circles `circ` (n, 2) of radius `circ_r` needing `margin`.
+py::dict rows_clear(const SdfArray &sdf, const SdfArray &unseen, double ox, double oy, double res,
+                    Eigen::MatrixXd poses, Eigen::MatrixXd circ, double circ_r, double margin) {
+  check_grids(sdf, unseen);
+  if (poses.cols() != 3) throw std::runtime_error("poses must be (S, 3): x, y, heading");
+  const Grid g{sdf.data(), static_cast<int>(sdf.shape(0)), static_cast<int>(sdf.shape(1)), res, ox, oy};
+  const Grid u{unseen.data(), g.nx, g.ny, res, ox, oy};
+  const auto [index, why] = rows_fail(g, u, make_body(circ, circ_r, margin), poses);
+  py::dict out;
+  out["ok"] = index < 0, out["index"] = index, out["why"] = why;
   return out;
+}
+
+// --- escape smoothing: the search's moves as one quintic in (x, y, heading), rest to rest ---
+
+using Smooth = SplineTrajectory::QuinticSplineND<3>;
+using SmoothOptimizer = SplineTrajectory::SplineOptimizer<Smooth>;
+
+// The limits a smoothed escape keeps: body-frame speeds forward, backward and sideways (m/s), the
+// acceleration in the plane (m/s^2), the heading rate (rad/s), the lateral speed the controller
+// gives at no heading rate (m/s) and the tube (m) about the searched polyline.
+struct SmoothLimits {
+  double v_fwd, v_back, v_side, acc, w_max, lat_max, tube;
+
+  // The lateral speed allowed at heading rate `w`: the controller scales it by 1 - |w| / w_max.
+  double lateral(double w) const {
+    return std::max(0.0, std::min(v_side, lat_max * (1.0 - std::abs(w) / w_max)));
+  }
+};
+
+// The pieces' first durations: translations at SCAN_SPOT_SPEED (m/s), as the move chain drives
+// them, turns at this fraction of w_max.
+constexpr double SMOOTH_INIT_SPEED = 0.3, SMOOTH_INIT_YAW = 0.8;
+// The cost: SMOOTH_W_PENALTY on each cubic hinge, against jerk energy and total duration (s).
+// A weaker penalty leaves sideways speed at the yaw cap past what validation passes.
+constexpr double SMOOTH_W_PENALTY = 1e6, SMOOTH_W_ENERGY = 1e-5, SMOOTH_W_TIME = 1.0;
+constexpr int SMOOTH_STEPS = 16;   // integration intervals per piece
+// L-BFGS stops at SMOOTH_MAX_ITER iterations, or when the cost fell by less than
+// SMOOTH_STOP_RATE (relative) over the last 3.
+constexpr int SMOOTH_MAX_ITER = 300;
+constexpr double SMOOTH_STOP_RATE = 1e-7;
+// What validation lets the samples miss the costs' limits by: clearance (m), tube (m), limits (x).
+constexpr double SMOOTH_TOL_CLEAR = 0.01, SMOOTH_TOL_TUBE = 0.02, SMOOTH_TOL_LIMIT = 1.1;
+// The clearance hinge starts this far (m) past r + margin: a hinge's optimum lies a little
+// inside it, and the gate may hold the rows to the full margin.
+constexpr double SMOOTH_CLEAR_PAD = 0.01;
+
+// The integrand: cubic hinges on each circle's clearance on the grid (r + margin +
+// SMOOTH_CLEAR_PAD), the distance from the polyline `way` past the tube, and the limits.
+struct SmoothCost {
+  static constexpr int kDerivativeOrder = 2;
+  const Grid *g;
+  const Body *body;
+  const Eigen::MatrixXd *way;
+  SmoothLimits lim;
+
+  // SMOOTH_W_PENALTY e^3 for e > 0, its derivative into `de`.
+  static double hinge(double e, double &de) {
+    if (e <= 0.0) return de = 0.0;
+    de = 3.0 * SMOOTH_W_PENALTY * e * e;
+    return SMOOTH_W_PENALTY * e * e * e;
+  }
+
+  double operator()(const SplineTrajectory::IntegralPointInfo &, const SplineTrajectory::IntegralState<3> &s,
+                    SplineTrajectory::IntegralGradient<3> &d) const {
+    const Eigen::Vector2d xy = s.p.head<2>(), vxy = s.v.head<2>(), axy = s.a.head<2>();
+    const double h = s.p(2), w = s.v(2);
+    const Eigen::Vector2d u(std::cos(h), std::sin(h)), l(-u(1), u(0));
+    double cost = 0.0, de;
+    for (int k = 0; k < body->size(); k++) {
+      const Eigen::Vector2d c = centre(*body, k, xy, u);
+      const Eigen::Vector2d dc_dh = body->off(k, 0) * l - body->off(k, 1) * u;
+      Eigen::Vector2d grad;
+      const double dist = g->at(c, &grad);
+      cost += hinge(body->r + body->margin + SMOOTH_CLEAR_PAD - dist, de);
+      const Eigen::Vector2d dc = -de * grad;
+      d.p.head<2>() += dc;
+      d.p(2) += dc.dot(dc_dh);
+    }
+    Eigen::Vector2d near;
+    const double off = to_route(*way, xy, &near);
+    cost += hinge(off - lim.tube, de);
+    if (de > 0.0) d.p.head<2>() += de * (xy - near) / off;
+    // Body-frame speeds; d fwd / d h = lat, d lat / d h = -fwd.
+    const double fwd = vxy.dot(u), lat = vxy.dot(l);
+    cost += hinge(fwd - lim.v_fwd, de);
+    d.v.head<2>() += de * u, d.p(2) += de * lat;
+    cost += hinge(-fwd - lim.v_back, de);
+    d.v.head<2>() -= de * u, d.p(2) -= de * lat;
+    const double sl = lat < 0.0 ? -1.0 : 1.0, sw = w < 0.0 ? -1.0 : 1.0, cap = lim.lateral(w);
+    cost += hinge(std::abs(lat) - cap, de);
+    d.v.head<2>() += de * sl * l, d.p(2) -= de * sl * fwd;
+    if (cap > 0.0 && cap < lim.v_side) d.v(2) += de * lim.lat_max / lim.w_max * sw;
+    cost += hinge(std::abs(w) - lim.w_max, de);
+    d.v(2) += de * sw;
+    const double an = axy.norm();
+    cost += hinge(an - lim.acc, de);
+    if (de > 0.0) d.a.head<2>() += de * axy / an;
+    return cost;
+  }
+};
+
+struct SmoothObjective {
+  SmoothCost integral;
+};
+
+// Why the samples `rows` (S, 3) at `times` from `poly` may not be driven: "tube", "limits",
+// "clearance" or "unseen"; "" when they may.
+const char *smooth_refusal(const SmoothOptimizer::Polynomial &poly, const std::vector<double> &times,
+                           const Eigen::MatrixXd &rows,
+                           const Grid &g, const Grid &u, const Body &body, const Eigen::MatrixXd &way,
+                           const SmoothLimits &lim, double dt) {
+  // A millimetre a row sideways is no sidestep (rows_fail's STILL_M).
+  const double still = STILL_M / dt;
+  for (size_t k = 0; k < times.size(); k++) {
+    const auto s = poly.evaluateDerivatives<2>(times[k]);
+    if (to_route(way, rows.row(k).head<2>().transpose()) > lim.tube + SMOOTH_TOL_TUBE) return "tube";
+    const Eigen::Vector2d f(std::cos(s[0](2)), std::sin(s[0](2)));
+    const double fwd = s[1].head<2>().dot(f), lat = s[1](1) * f(0) - s[1](0) * f(1), w = s[1](2);
+    if (fwd > SMOOTH_TOL_LIMIT * lim.v_fwd || -fwd > SMOOTH_TOL_LIMIT * lim.v_back ||
+        std::abs(lat) > SMOOTH_TOL_LIMIT * lim.lateral(w) + still || std::abs(w) > SMOOTH_TOL_LIMIT * lim.w_max ||
+        s[2].head<2>().norm() > SMOOTH_TOL_LIMIT * lim.acc)
+      return "limits";
+  }
+  const Body loose{body.off, body.r, body.margin - SMOOTH_TOL_CLEAR};
+  const auto [index, why] = rows_fail(g, u, loose, rows);
+  if (index < 0) return "";
+  return std::string(why) == "collides" ? "clearance" : "unseen";
+}
+
+struct SmoothSolve {
+  SmoothOptimizer &opt;
+  SmoothObjective &obj;
+  Eigen::VectorXd x, grad;
+  Clock::time_point t0;
+  double budget_ms;
+  int evals = 0;
+  bool over = false;
+
+  static double cost(void *self, const double *x, double *g, const int n) {
+    auto *s = static_cast<SmoothSolve *>(self);
+    s->x = Eigen::Map<const Eigen::VectorXd>(x, n);
+    const auto r = s->opt.evaluate(s->x, s->grad, s->obj);
+    s->evals++;
+    Eigen::Map<Eigen::VectorXd>(g, n) = s->grad;
+    return r.cost;
+  }
+
+  static int progress(void *self, const double *, const double *, const double, const double, const double,
+                      const double, int, int, int) {
+    auto *s = static_cast<SmoothSolve *>(self);
+    s->over = s->budget_ms > 0.0 &&
+              std::chrono::duration<double, std::milli>(Clock::now() - s->t0).count() > s->budget_ms;
+    return s->over;
+  }
+};
+
+// The escape's `poses` (M, 3: x, y, heading at each move's end, the first where the body stands)
+// and `moves` (M - 1 labels) as one quintic in (x, y, heading) from rest to rest, sampled every
+// `dt` s: {ok, why, poses (S, 3; none on "solver" or "budget"), duration (s), ms, iters (cost
+// evaluations)}. A run of one move is one piece; the interior knots and the durations are optimised, the ends fixed. The
+// heading is unwrapped: it starts at poses[0]'s and ends at poses[-1]'s plus a multiple of
+// 2 pi. Not ok, `why`: "solver" (no trajectory), "budget" (past `budget_ms`, 0: none), or the
+// samples' refusal -- "tube" (off the searched polyline by more than `tube` + SMOOTH_TOL_TUBE),
+// "limits" (past SmoothLimits by more than SMOOTH_TOL_LIMIT), "clearance" or "unseen" (rows_fail
+// with `margin` less SMOOTH_TOL_CLEAR).
+py::dict escape_smooth(const SdfArray &sdf, const SdfArray &unseen, double ox, double oy, double res,
+                       Eigen::MatrixXd poses, std::vector<std::string> moves, Eigen::MatrixXd circ, double circ_r,
+                       double margin, double v_fwd, double v_back, double v_side, double acc, double w_max,
+                       double lat_max, double tube, double dt, double budget_ms) {
+  const auto t0 = Clock::now();
+  check_grids(sdf, unseen);
+  if (poses.cols() != 3 || poses.rows() < 2 || static_cast<int>(moves.size()) != poses.rows() - 1)
+    throw std::runtime_error("poses must be (M, 3), M >= 2, with M - 1 moves");
+  const Grid g{sdf.data(), static_cast<int>(sdf.shape(0)), static_cast<int>(sdf.shape(1)), res, ox, oy};
+  const Grid u{unseen.data(), g.nx, g.ny, res, ox, oy};
+  const Body body = make_body(circ, circ_r, margin);
+  const SmoothLimits lim{v_fwd, v_back, v_side, acc, w_max, lat_max, tube};
+  Eigen::MatrixXd way = poses;
+  for (int k = 1; k < way.rows(); k++) way(k, 2) = way(k - 1, 2) + wrap_angle(poses(k, 2) - way(k - 1, 2));
+  SplineTrajectory::SplineInput<3> in;
+  std::vector<int> knots{0};
+  for (int k = 0; k < static_cast<int>(moves.size()); k++)
+    if (k + 1 == static_cast<int>(moves.size()) || moves[k] != moves[k + 1]) knots.push_back(k + 1);
+  in.waypoints.resize(knots.size(), 3);
+  for (size_t i = 0; i < knots.size(); i++) in.waypoints.row(i) = way.row(knots[i]);
+  for (size_t i = 1; i < knots.size(); i++) {
+    double len = 0.0;
+    for (int k = knots[i - 1]; k < knots[i]; k++) len += (way.row(k + 1).head<2>() - way.row(k).head<2>()).norm();
+    const double turn = std::abs(way(knots[i], 2) - way(knots[i - 1], 2));
+    in.durations.push_back(len / SMOOTH_INIT_SPEED + turn / (SMOOTH_INIT_YAW * w_max));
+  }
+  py::dict out;
+  auto finish = [&](const char *why, const Eigen::MatrixXd &rows, double duration, int iters) {
+    out["ok"] = std::string(why).empty(), out["why"] = why, out["poses"] = rows, out["duration"] = duration;
+    out["ms"] = std::chrono::duration<double, std::milli>(Clock::now() - t0).count(), out["iters"] = iters;
+    return out;
+  };
+  SplineTrajectory::OptimizerOptions opts;
+  opts.energy_weight = SMOOTH_W_ENERGY;
+  opts.duration_weight = SMOOTH_W_TIME;
+  opts.integration_steps = SMOOTH_STEPS;
+  SmoothObjective obj{SmoothCost{&g, &body, &way, lim}};
+  SmoothOptimizer opt;
+  if (!opt.prepare(in, opts, obj)) return finish("solver", Eigen::MatrixXd(0, 3), 0.0, 0);
+  SmoothSolve solve{opt, obj, opt.initialGuess(), Eigen::VectorXd(), t0, budget_ms};
+  lbfgs::lbfgs_parameter_t prm;
+  lbfgs::lbfgs_load_default_parameters(&prm);
+  prm.mem_size = 16;
+  prm.max_iterations = SMOOTH_MAX_ITER;
+  prm.g_epsilon = 1e-8;
+  prm.past = 3;
+  prm.delta = SMOOTH_STOP_RATE;
+  Eigen::VectorXd x = solve.x;
+  double fx;
+  const int r = lbfgs::lbfgs_optimize(static_cast<int>(x.size()), x.data(), &fx, SmoothSolve::cost, nullptr,
+                                      SmoothSolve::progress, &solve, &prm);
+  if (solve.over) return finish("budget", Eigen::MatrixXd(0, 3), 0.0, solve.evals);
+  // A stalled line search leaves the last point it accepted: the samples' checks judge it.
+  if ((r < 0 && r != lbfgs::LBFGSERR_MAXIMUMITERATION && r != lbfgs::LBFGSERR_MAXIMUMLINESEARCH &&
+       r != lbfgs::LBFGSERR_MINIMUMSTEP) || !std::isfinite(fx) || !opt.update(x))
+    return finish("solver", Eigen::MatrixXd(0, 3), 0.0, solve.evals);
+  const auto &poly = opt.polynomial();
+  const double t_start = poly.startTime(), duration = poly.duration();
+  const int n = static_cast<int>(std::ceil(duration / dt - 1e-9)) + 1;
+  std::vector<double> times(n);
+  Eigen::MatrixXd rows(n, 3);
+  for (int k = 0; k < n; k++) {
+    times[k] = t_start + std::min(k * dt, duration);
+    rows.row(k) = poly.evaluate(times[k]).transpose();
+  }
+  return finish(smooth_refusal(poly, times, rows, g, u, body, way, lim, dt), rows, duration, solve.evals);
+}
+
+// (cost, gradient (3, 3): rows d/dp, d/dv, d/da) of escape_smooth's integrand alone at the
+// state p, v, a (x, y, heading and their rates), about the polyline `way` (M, 3): for tests.
+py::tuple smooth_cost(const SdfArray &sdf, double ox, double oy, double res, Eigen::MatrixXd way, Eigen::MatrixXd circ,
+                      double circ_r, double margin, double v_fwd, double v_back, double v_side, double acc,
+                      double w_max, double lat_max, double tube, Eigen::Vector3d p, Eigen::Vector3d v,
+                      Eigen::Vector3d a) {
+  const Grid g{sdf.data(), static_cast<int>(sdf.shape(0)), static_cast<int>(sdf.shape(1)), res, ox, oy};
+  const Body body = make_body(circ, circ_r, margin);
+  const SmoothCost c{&g, &body, &way, {v_fwd, v_back, v_side, acc, w_max, lat_max, tube}};
+  SplineTrajectory::IntegralState<3> s;
+  s.p = p, s.v = v, s.a = a;
+  SplineTrajectory::IntegralGradient<3> d;
+  const double cost = c(SplineTrajectory::IntegralPointInfo{}, s, d);
+  Eigen::Matrix3d grad;
+  grad << d.p.transpose(), d.v.transpose(), d.a.transpose();
+  return py::make_tuple(cost, grad);
 }
 
 // (cost, gradient (N, 2)) of the body term alone at control points `ctrl` (N, 2): for tests.
@@ -1486,6 +1741,13 @@ PYBIND11_MODULE(tinynav_scan_bind, m) {
         py::arg("goal_expand"), py::arg("budget_ms") = 0.0);
   m.def("rows_clear", &rows_clear, py::arg("sdf"), py::arg("unseen"), py::arg("ox"), py::arg("oy"), py::arg("res"),
         py::arg("poses"), py::arg("circ"), py::arg("circ_r"), py::arg("margin"));
+  m.def("escape_smooth", &escape_smooth, py::arg("sdf"), py::arg("unseen"), py::arg("ox"), py::arg("oy"),
+        py::arg("res"), py::arg("poses"), py::arg("moves"), py::arg("circ"), py::arg("circ_r"), py::arg("margin"),
+        py::arg("v_fwd"), py::arg("v_back"), py::arg("v_side"), py::arg("acc"), py::arg("w_max"), py::arg("lat_max"),
+        py::arg("tube"), py::arg("dt"), py::arg("budget_ms") = 0.0);
+  m.def("smooth_cost", &smooth_cost, py::arg("sdf"), py::arg("ox"), py::arg("oy"), py::arg("res"), py::arg("way"),
+        py::arg("circ"), py::arg("circ_r"), py::arg("margin"), py::arg("v_fwd"), py::arg("v_back"), py::arg("v_side"),
+        py::arg("acc"), py::arg("w_max"), py::arg("lat_max"), py::arg("tube"), py::arg("p"), py::arg("v"), py::arg("a"));
   m.def("evaluate", &evaluate, py::arg("ctrl"), py::arg("ts"), py::arg("times"));
   m.def("dyn_cost", &dyn_cost, py::arg("ctrl"), py::arg("ts"), py::arg("circ"), py::arg("circ_r"), py::arg("params"),
         py::arg("mover_times"), py::arg("mover_centres"), py::arg("mover_radii"));

@@ -601,6 +601,159 @@ class CircleTest(unittest.TestCase):
             np.testing.assert_allclose(grad[3:-3], num[3:-3], rtol=0.05, atol=1e-3)
 
 
+def _chain_s(moves, w_max, lat):
+    """How long the move chain's rows take: translations at SCAN_SPOT_SPEED (sidesteps no faster
+    than `lat`), turns at `w_max`."""
+    return sum(np.pi / 4 / w_max if mv.startswith('turn') else
+               0.1 / (min(pn.SCAN_SPOT_SPEED, lat) if mv in ('left', 'right') else pn.SCAN_SPOT_SPEED)
+               for mv in moves)
+
+
+def _open_edge():
+    """Free up to the grid's edge at x 8, one box far off so the distance is finite."""
+    return _box(np.zeros(SHAPE, bool), -2.0, -1.5, -3.0, 3.0)
+
+
+@unittest.skipUnless(sb is not None, 'tinynav_scan_bind is not built')
+class SmoothTest(unittest.TestCase):
+    """tinynav_scan_bind.escape_smooth: an escape's moves as one quintic x, y, heading trajectory."""
+    W_MAX = min(pn.SCAN_MAX_VYAW, ROBOT_CONFIG.max_angular_vel)
+    LAT = ROBOT_CONFIG.max_lateral_vel
+    DT, TUBE = 0.1, 0.10
+    STILL = 1e-3 / DT          # m/s: a millimetre a row is no motion (rows_clear's STILL_M)
+    _rig_1515 = EscapeTest._rig_1515
+    _escape = EscapeTest._escape
+
+    def _smooth(self, poses, moves, sdf, unseen=None, origin=(OX, OY), lat_max=None, budget_ms=0.0):
+        unseen = np.zeros(sdf.shape, bool) if unseen is None else unseen
+        return sb.escape_smooth(sdf, pn.distance_to_unseen(unseen, RES), origin[0], origin[1], RES,
+                                np.asarray(poses, float), list(moves), CIRC, CIRC_R, pn.SCAN_CIRCLE_MARGIN_M,
+                                ROBOT_CONFIG.traj_max_vel, pn.SCAN_SPOT_SPEED, pn.SCAN_SPOT_SPEED,
+                                ROBOT_CONFIG.traj_max_acc, self.W_MAX, self.LAT if lat_max is None else lat_max,
+                                self.TUBE, self.DT, budget_ms)
+
+    def _rates(self, out):
+        """Body-frame forward and lateral speed and heading rate between consecutive rows."""
+        rows = out['poses']
+        t = np.minimum(np.arange(len(rows)) * self.DT, out['duration'])
+        d, dt = np.diff(rows, axis=0), np.diff(t)
+        mid = rows[:-1, 2] + d[:, 2] / 2
+        fwd = (d[:, 0] * np.cos(mid) + d[:, 1] * np.sin(mid)) / dt
+        lat = (-d[:, 0] * np.sin(mid) + d[:, 1] * np.cos(mid)) / dt
+        return fwd, lat, d[:, 2] / dt
+
+    def _assert_drives(self, out, poses):
+        """ok, from the search's start to its end at rest, every DT, the heading continuous."""
+        self.assertEqual((out['ok'], out['why']), (True, ''), out)
+        rows = out['poses']
+        self.assertEqual(len(rows), int(np.ceil(out['duration'] / self.DT - 1e-9)) + 1)
+        np.testing.assert_allclose(rows[0], poses[0], atol=1e-6)
+        np.testing.assert_allclose(rows[-1, :2], poses[-1, :2], atol=1e-6)
+        self.assertAlmostEqual(_wrap(rows[-1, 2] - poses[-1, 2]), 0.0, places=6)
+        self.assertLessEqual(np.abs(self._rates(out)[2]).max(), 1.1 * self.W_MAX + 1e-6)
+
+    def _rows_clear(self, rows, sdf, unseen=None, origin=(OX, OY)):
+        unseen = np.zeros(sdf.shape, bool) if unseen is None else unseen
+        return sb.rows_clear(sdf, pn.distance_to_unseen(unseen, RES), origin[0], origin[1], RES, rows, CIRC,
+                             CIRC_R, pn.SCAN_CIRCLE_MARGIN_M)
+
+    def test_escape_smooth_on_the_1515_frame_is_clear_and_shorter(self):
+        mask, sdf, origin, start, target = self._rig_1515()
+        r = self._escape(mask, start, target, sdf=sdf, origin=origin)
+        out = self._smooth(r['poses'], r['moves'], sdf, origin=origin)
+        self._assert_drives(out, r['poses'])
+        self.assertTrue(self._rows_clear(out['poses'], sdf, origin=origin)['ok'])
+        self.assertLess(out['duration'], _chain_s(r['moves'], self.W_MAX, self.LAT))
+
+    def test_escape_smooth_respects_the_turning_sidestep_limit(self):
+        mask, sdf, origin, start, target = self._rig_1515()
+        r = self._escape(mask, start, target, sdf=sdf, origin=origin)
+        self.assertIn('left', r['moves'])
+        out = self._smooth(r['poses'], r['moves'], sdf, origin=origin)
+        self._assert_drives(out, r['poses'])
+        _, lat, w = self._rates(out)
+        self.assertGreater(np.abs(lat).max(), 0.05)
+        allowed = self.LAT * np.maximum(0.0, 1.0 - np.abs(w) / self.W_MAX) * 1.1 + self.STILL
+        self.assertTrue(np.all(np.abs(lat) <= allowed), np.c_[lat, w][np.abs(lat) > allowed])
+
+    def test_escape_smooth_keeps_backing_on_seen_cells(self):
+        # Backs 0.5 m out of the pocket, the rear circle ending 0.1 m past its radius off the
+        # unseen cells: the smoothing may not overshoot onto them.
+        unseen = _unseen_behind(-1.0)
+        r = self._escape(_pocket(), [0.0, 0.0, 0.0], [-1.0, 0.0], seen=~unseen)
+        self.assertEqual(r['moves'][:5], ['back'] * 5)
+        sdf = _sdf(_pocket())
+        out = self._smooth(r['poses'], r['moves'], sdf, unseen=unseen)
+        self._assert_drives(out, r['poses'])
+        self.assertTrue(self._rows_clear(out['poses'], sdf, unseen=unseen)['ok'])
+        # The unseen cells 0.2 m nearer, where the search finds no way: the same moves are refused.
+        out = self._smooth(r['poses'], r['moves'], sdf, unseen=_unseen_behind(-0.8))
+        self.assertEqual((out['ok'], out['why']), (False, 'unseen'))
+
+    def test_escape_smooth_without_lateral_speed_never_sidesteps(self):
+        mask, sdf, origin, start, target = self._rig_1515()
+        r = self._escape(mask, start, target, sdf=sdf, origin=origin, sidestep=False)
+        self.assertEqual(r['kind'], 'found')
+        out = self._smooth(r['poses'], r['moves'], sdf, origin=origin, lat_max=0.0)
+        self._assert_drives(out, r['poses'])
+        self.assertLessEqual(np.abs(self._rates(out)[1]).max(), self.STILL)
+
+    def test_escape_smooth_out_of_budget_says_budget(self):
+        mask, sdf, origin, start, target = self._rig_1515()
+        r = self._escape(mask, start, target, sdf=sdf, origin=origin)
+        out = self._smooth(r['poses'], r['moves'], sdf, origin=origin, budget_ms=1e-6)
+        self.assertEqual((out['ok'], out['why']), (False, 'budget'))
+
+    def test_escape_smooth_stays_on_the_grid(self):
+        # Nose to the grid's edge at x 8 -- the front circle 0.03 m inside it --, a turn left
+        # and on: every circle stays on the grid.
+        x_end = 8.0 - 0.03 - float(np.max(CIRC[:, 0]))
+        moves = ['forward'] * 2 + ['turn+'] * 2 + ['forward'] * 3
+        poses = _escape_way(moves, start=(x_end - 0.2, -1.0, 0.0))['poses']
+        sdf = _sdf(_open_edge())
+        self.assertTrue(self._rows_clear(poses, sdf)['ok'])
+        out = self._smooth(poses, moves, sdf)
+        self._assert_drives(out, poses)
+        rows = out['poses']
+        self.assertLess(_centres(rows[:, :2], rows[:, 2])[..., 0].max(), 8.0)
+        self.assertTrue(self._rows_clear(rows, sdf)['ok'])
+        # Ending with the nose 0.03 m off the grid: refused, off the grid counting as occupied.
+        out = self._smooth(poses[:3] + [0.06, 0.0, 0.0], moves[:2], sdf)
+        self.assertEqual((out['ok'], out['why']), (False, 'clearance'))
+
+    def test_escape_smooth_unwraps_headings_across_pi(self):
+        moves = ['turn+', 'turn+', 'forward']
+        poses = _escape_way(moves, start=(1.0, 0.0, 3.0))['poses']
+        wrapped = poses.copy()
+        wrapped[:, 2] = [_wrap(h) for h in poses[:, 2]]
+        self.assertLess(wrapped[-1, 2], 0.0)
+        out = self._smooth(wrapped, moves, _sdf(_open_edge()))
+        self._assert_drives(out, wrapped)
+        self.assertAlmostEqual(out['poses'][-1, 2], 3.0 + np.pi / 2, places=6)
+
+    def test_the_smoothing_integrands_gradient_matches_its_cost(self):
+        sdf = _sdf(_corridor())
+        way = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 0.0, 1.0]])
+
+        def f(p, v, a):
+            return sb.smooth_cost(sdf, OX, OY, RES, way, CIRC, CIRC_R, pn.SCAN_CIRCLE_MARGIN_M, 0.6, 0.3, 0.3,
+                                  0.6, 1.0, 0.3, 0.1, p, v, a)
+        # The front circle within its clearance of the box, off the tube, too fast forward and
+        # sideways for its turn, accelerating hard; then backing too fast past the yaw cap.
+        for p, v, a in (([1.75, 0.45, 0.3], [0.75, 0.45, 0.4], [0.7, -0.4, 0.2]),
+                        ([0.9, 0.35, 0.2], [-0.45, 0.2, -1.3], [0.1, 0.2, 0.0])):
+            state = np.array([p, v, a])
+            cost, grad = f(*state)
+            self.assertGreater(cost, 0.0)
+            num = np.zeros((3, 3))
+            for i in range(3):
+                for j in range(3):
+                    e = np.zeros((3, 3))
+                    e[i, j] = 1e-6
+                    num[i, j] = (f(*(state + e))[0] - f(*(state - e))[0]) / 2e-6
+            np.testing.assert_allclose(grad, num, rtol=1e-4, atol=1e-2)
+
+
 @dilated
 class ReliefTest(unittest.TestCase):
     ORIGIN = np.array([OX, OY])
