@@ -533,6 +533,14 @@ def edt(free):
     return cv2.distanceTransform(free.astype(np.uint8), cv2.DIST_L2, cv2.DIST_MASK_PRECISE)
 
 
+def distance_to_unseen(unknown, resolution):
+    """Distance (m, float32) from each cell to the nearest `unknown` one: far everywhere when
+    there is none. What the escape (tinynav_scan_bind.escape) holds backing and sidesteps to."""
+    if not unknown.any():
+        return np.full(unknown.shape, 1e3, np.float32)
+    return edt(~unknown) * np.float32(resolution)
+
+
 def esdf_off_the_body(obstacle_mask, ESDF_map, origin, resolution, center_xy, fwd_xy,
                       front_len, rear_len, half_w):
     """ESDF_map, or, when the body already stands on obstacle cells, the ESDF with

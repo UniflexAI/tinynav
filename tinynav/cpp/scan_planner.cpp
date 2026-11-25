@@ -1113,6 +1113,206 @@ py::dict reach(const SdfArray &sdf, double ox, double oy, double res, Eigen::Vec
   return out;
 }
 
+// The escape from a standstill SCAN cannot leave: a uniform-cost search over the body's poses,
+// a cell and one of 8 headings -- the start's, turned by multiples of 45 deg, so every check is
+// at a true heading --, moving ESCAPE_STEP_M forward, back or (`sidestep`) sideways, or turning
+// 45 deg in place. Backing and sidesteps keep the circles on cells the camera has seen
+// (`unseen`: the distance to the nearest unseen cell); forward moves may enter unseen cells, as
+// SCAN's own do, and turns are swept as reach sweeps them (Spin). Within `radius` of the start.
+// A goal is a pose from which grid_astar finds an in-map way to `target` with no turn about past
+// its start -- SCAN drives on from there --, facing within a right angle of the target and moved
+// or turned from the start; at most `goal_checks` are searched for, the best of those found by
+// cost plus ESCAPE_W_ROUTE times the distance to `route`. Past `budget_ms` (0: none) it stops
+// with what it has, `budget` set.
+constexpr double ESCAPE_STEP_M = 0.10;
+constexpr int ESCAPE_SAMPLES = 4;   // a move checked every 0.025 m
+constexpr int ESCAPE_BINS = 8;
+constexpr double ESCAPE_COST_FORWARD = 1.0, ESCAPE_COST_BACK = 1.5, ESCAPE_COST_SIDE = 1.5;   // per m
+constexpr double ESCAPE_COST_TURN = 0.15;                                                       // per 45 deg
+// A move ending with the circles nearer than ESCAPE_CLEAR_M past their clearance costs up to this more.
+constexpr double ESCAPE_CLEAR_M = 0.10, ESCAPE_COST_CLEAR = 0.2;
+constexpr double ESCAPE_GOAL_MIN_M = 0.3;
+constexpr double ESCAPE_W_ROUTE = 0.5;
+constexpr int ESCAPE_GOAL_PASSES = 3;
+
+double to_route(const Eigen::MatrixXd &route, const Eigen::Vector2d &p) {
+  if (route.rows() == 0) return 0.0;
+  double best = (route.row(0).transpose() - p).norm();
+  for (int k = 0; k + 1 < route.rows(); k++) {
+    const Eigen::Vector2d a = route.row(k).transpose(), d = route.row(k + 1).transpose() - a;
+    const double t = d.squaredNorm() < 1e-12 ? 0.0 : std::clamp((p - a).dot(d) / d.squaredNorm(), 0.0, 1.0);
+    best = std::min(best, (a + t * d - p).norm());
+  }
+  return best;
+}
+
+py::dict escape(const SdfArray &sdf, const SdfArray &unseen, double ox, double oy, double res, Eigen::Vector3d start,
+                Eigen::Vector2d target, Eigen::MatrixXd route, std::vector<double> circ_fwd, double circ_r,
+                double margin, double radius, bool sidestep, int max_expand, int goal_checks, int goal_expand,
+                double budget_ms) {
+  const auto t0 = std::chrono::steady_clock::now();
+  auto over = [&] {
+    return budget_ms > 0.0 &&
+           std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() > budget_ms;
+  };
+  if (sdf.ndim() != 2 || unseen.ndim() != 2 || unseen.shape(0) != sdf.shape(0) || unseen.shape(1) != sdf.shape(1))
+    throw std::runtime_error("the distance grids must be 2-D and alike");
+  const Grid g{sdf.data(), static_cast<int>(sdf.shape(0)), static_cast<int>(sdf.shape(1)), res, ox, oy};
+  const Grid u{unseen.data(), g.nx, g.ny, res, ox, oy};
+  const Body body{circ_fwd, circ_r, margin};
+  double reach_m = 0.0;
+  for (double f : circ_fwd) reach_m = std::max(reach_m, std::abs(f));
+  const Eigen::Vector2d p0 = start.head<2>();
+  const double yaw0 = start(2);
+  py::dict out;
+  out["budget"] = false;
+  int checks = 0;
+  auto drives_on = [&](const Eigen::Vector2d &p, double yaw) {
+    checks++;
+    std::vector<int> turns;
+    const auto way = grid_astar(g, body, p, target, goal_expand, false, yaw,
+                                std::numeric_limits<double>::quiet_NaN(), &turns);
+    return !way.empty() && std::none_of(turns.begin(), turns.end(), [](int k) { return k >= 1; });
+  };
+  if (drives_on(p0, yaw0)) {
+    out["kind"] = "start";
+    out["expanded"] = 0;
+    return out;
+  }
+  auto clearance = [&](const Eigen::Vector2d &p, double yaw) {
+    const Eigen::Vector2d f(std::cos(yaw), std::sin(yaw));
+    double c = std::numeric_limits<double>::infinity();
+    for (double k : circ_fwd) {
+      const Eigen::Vector2d q = p + k * f;
+      c = std::min(c, g.inside(q) ? g.at(q) - circ_r - margin : -1.0);
+    }
+    return c;
+  };
+  auto seen = [&](const Eigen::Vector2d &p, double yaw) {
+    const Eigen::Vector2d f(std::cos(yaw), std::sin(yaw));
+    for (double k : circ_fwd) {
+      const Eigen::Vector2d q = p + k * f;
+      if (!u.inside(q) || u.at(q) < circ_r) return false;
+    }
+    return true;
+  };
+  // The states: cells of a window round the start, times the headings.
+  const int half = static_cast<int>(std::ceil(radius / res)) + 1, side = 2 * half + 1;
+  const int ci0 = static_cast<int>(std::floor((p0(0) - ox) / res)) - half;
+  const int cj0 = static_cast<int>(std::floor((p0(1) - oy) / res)) - half;
+  auto state = [&](const Eigen::Vector2d &p, int k) {
+    const int i = static_cast<int>(std::floor((p(0) - ox) / res)), j = static_cast<int>(std::floor((p(1) - oy) / res));
+    if (i < 0 || j < 0 || i >= g.nx || j >= g.ny || i - ci0 < 0 || j - cj0 < 0 || i - ci0 >= side || j - cj0 >= side)
+      return -1;
+    return ((i - ci0) * side + (j - cj0)) * ESCAPE_BINS + k;
+  };
+  const size_t n = static_cast<size_t>(side) * side * ESCAPE_BINS;
+  std::vector<double> cost(n, std::numeric_limits<double>::infinity());
+  std::vector<int> parent(n, -1);
+  std::vector<char> closed(n, 0), move(n, -1);
+  std::vector<Eigen::Vector2d> pose(n);
+  static const char *const MOVES[] = {"forward", "back", "left", "right", "turn+", "turn-"};
+  using Node = std::pair<double, int>;
+  std::priority_queue<Node, std::vector<Node>, std::greater<Node>> q;
+  const int s = state(p0, 0);
+  if (s < 0) {
+    out["kind"] = "none";
+    out["expanded"] = 0;
+    return out;
+  }
+  cost[s] = 0.0, pose[s] = p0;
+  q.push({0.0, s});
+  std::vector<std::pair<double, int>> goals;   // (score, state)
+  Eigen::Vector2d unseen_sum = Eigen::Vector2d::Zero();
+  int unseen_n = 0, expanded = 0;
+  const double free_m = reach_m + circ_r + margin + ESCAPE_STEP_M + res, seen_m = reach_m + circ_r + ESCAPE_STEP_M + res;
+  while (!q.empty() && expanded < max_expand) {
+    const int cur = q.top().second;
+    q.pop();
+    if (closed[cur]) continue;
+    if (over()) {
+      out["budget"] = true;
+      break;
+    }
+    closed[cur] = 1;
+    expanded++;
+    const int k = cur % ESCAPE_BINS;
+    const Eigen::Vector2d p = pose[cur];
+    const double yaw = yaw0 + k * M_PI / 4;
+    const Eigen::Vector2d to = target - p;
+    if (checks < goal_checks && cur != s && ((p - p0).norm() >= ESCAPE_GOAL_MIN_M || k != 0) &&
+        std::abs(std::remainder(std::atan2(to(1), to(0)) - yaw, 2 * M_PI)) <= M_PI / 2 && drives_on(p, yaw)) {
+      goals.push_back({cost[cur] + ESCAPE_W_ROUTE * to_route(route, p), cur});
+      if (static_cast<int>(goals.size()) >= ESCAPE_GOAL_PASSES) break;
+    }
+    if (checks >= goal_checks) break;
+    const Eigen::Vector2d f(std::cos(yaw), std::sin(yaw)), l(-f(1), f(0));
+    const bool open = g.inside(p) && g.at(p) >= free_m, all_seen = u.inside(p) && u.at(p) >= seen_m;
+    for (int m = 0; m < 4; m++) {
+      if (m >= 2 && !sidestep) break;
+      const Eigen::Vector2d d = ESCAPE_STEP_M * (m == 0 ? f : m == 1 ? Eigen::Vector2d(-f) : m == 2 ? l : Eigen::Vector2d(-l));
+      const Eigen::Vector2d end = p + d;
+      if ((end - p0).norm() > radius) continue;
+      const int nb = state(end, k);
+      if (nb < 0 || closed[nb]) continue;
+      bool ok = true, unseen_only = false;
+      for (int t = 1; t <= ESCAPE_SAMPLES && ok; t++) {
+        const Eigen::Vector2d at = p + d * (static_cast<double>(t) / ESCAPE_SAMPLES);
+        if (!open && occupied(g, body, at, yaw)) ok = false;
+        else if (m != 0 && !all_seen && !seen(at, yaw)) ok = false, unseen_only = true;
+      }
+      if (!ok) {
+        if (unseen_only) unseen_sum += end, unseen_n++;
+        continue;
+      }
+      const double clear = clearance(end, yaw);
+      const double c = cost[cur] + ESCAPE_STEP_M * (m == 0 ? ESCAPE_COST_FORWARD : m == 1 ? ESCAPE_COST_BACK : ESCAPE_COST_SIDE) +
+                       (clear < ESCAPE_CLEAR_M ? ESCAPE_COST_CLEAR * (ESCAPE_CLEAR_M - clear) / ESCAPE_CLEAR_M : 0.0);
+      if (c < cost[nb]) {
+        cost[nb] = c, parent[nb] = cur, pose[nb] = end, move[nb] = static_cast<char>(m);
+        q.push({c, nb});
+      }
+    }
+    Spin spin(g, body, p, false);
+    for (int m = 4; m < 6; m++) {
+      const int dk = m == 4 ? 1 : ESCAPE_BINS - 1;
+      const int nb = cur - k + (k + dk) % ESCAPE_BINS;
+      if (closed[nb] || !spin.clear(yaw, yaw + (m == 4 ? M_PI / 4 : -M_PI / 4))) continue;
+      const double c = cost[cur] + ESCAPE_COST_TURN;
+      if (c < cost[nb]) {
+        cost[nb] = c, parent[nb] = cur, pose[nb] = p, move[nb] = static_cast<char>(m);
+        q.push({c, nb});
+      }
+    }
+  }
+  out["expanded"] = expanded;
+  out["checks"] = checks;
+  if (goals.empty()) {
+    if (unseen_n) {
+      const Eigen::Vector2d d = unseen_sum / unseen_n - p0;
+      out["kind"] = "unknown";
+      out["look_yaw"] = std::atan2(d(1), d(0));
+    } else {
+      out["kind"] = "none";
+    }
+    return out;
+  }
+  int best = std::min_element(goals.begin(), goals.end())->second;
+  std::vector<int> ids;
+  for (int c = best; c != -1; c = parent[c]) ids.push_back(c);
+  std::reverse(ids.begin(), ids.end());
+  Eigen::MatrixXd poses(ids.size(), 3);
+  std::vector<std::string> moves;
+  for (size_t k = 0; k < ids.size(); k++) {
+    poses.row(k) << pose[ids[k]](0), pose[ids[k]](1), yaw0 + (ids[k] % ESCAPE_BINS) * M_PI / 4;
+    if (k > 0) moves.push_back(MOVES[static_cast<int>(move[ids[k]])]);
+  }
+  out["kind"] = "found";
+  out["poses"] = poses;
+  out["moves"] = moves;
+  return out;
+}
+
 // (cost, gradient (N, 2)) of the body term alone at control points `ctrl` (N, 2): for tests.
 py::tuple body_cost(const SdfArray &sdf, double ox, double oy, double res, Eigen::MatrixXd ctrl,
                     std::vector<double> circ_fwd, double circ_r, double margin, py::dict params) {
@@ -1186,6 +1386,10 @@ PYBIND11_MODULE(tinynav_scan_bind, m) {
         py::arg("target"), py::arg("circ_fwd"), py::arg("circ_r"), py::arg("margin"), py::arg("max_expand"),
         py::arg("start_yaw") = std::numeric_limits<double>::quiet_NaN(),
         py::arg("goal_yaw") = std::numeric_limits<double>::quiet_NaN());
+  m.def("escape", &escape, py::arg("sdf"), py::arg("unseen"), py::arg("ox"), py::arg("oy"), py::arg("res"),
+        py::arg("start"), py::arg("target"), py::arg("route"), py::arg("circ_fwd"), py::arg("circ_r"),
+        py::arg("margin"), py::arg("radius"), py::arg("sidestep"), py::arg("max_expand"), py::arg("goal_checks"),
+        py::arg("goal_expand"), py::arg("budget_ms") = 0.0);
   m.def("evaluate", &evaluate, py::arg("ctrl"), py::arg("ts"), py::arg("times"));
   m.def("dyn_cost", &dyn_cost, py::arg("ctrl"), py::arg("ts"), py::arg("circ_fwd"), py::arg("circ_r"), py::arg("params"),
         py::arg("mover_times"), py::arg("mover_centres"), py::arg("mover_radii"));

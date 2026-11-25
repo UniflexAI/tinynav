@@ -296,6 +296,144 @@ class PlanTest(unittest.TestCase):
         self.assertFalse(out['ok'])
 
 
+def _wrap(a):
+    return float(np.arctan2(np.sin(a), np.cos(a)))
+
+
+def _turn_reach():
+    """How far round a turn in place sweeps the circles' clearance."""
+    return float(np.max(np.abs(CIRC_FWD))) + CIRC_R + pn.SCAN_CIRCLE_MARGIN_M
+
+
+def _side():
+    """A wall's face from the body's axis a little past what its circles keep off when straight."""
+    return CIRC_R + pn.SCAN_CIRCLE_MARGIN_M + 0.06
+
+
+def _pocket():
+    """The robot at the origin facing +x, walls left, right and ahead too close for a turn in
+    place; open behind once the rear is 0.2 m past the side walls' ends."""
+    m = np.zeros(SHAPE, bool)
+    nose = float(np.max(CIRC_FWD)) + _side()
+    _box(m, nose, nose + 0.2, -1.0, 1.0)
+    _box(m, -0.2, nose + 0.2, _side(), 1.0)
+    return _box(m, -0.2, nose + 0.2, -1.0, -_side())
+
+
+def _narrow(x0, x1, mask=None):
+    """A corridor along x from x0 to x1 the body fits along but cannot turn round in."""
+    m = np.zeros(SHAPE, bool) if mask is None else mask
+    _box(m, x0, x1, _side(), 3)
+    return _box(m, x0, x1, -3, -_side())
+
+
+@unittest.skipUnless(sb is not None, 'tinynav_scan_bind is not built')
+class EscapeTest(unittest.TestCase):
+    """tinynav_scan_bind.escape: forward, back, sidestep and turn moves to where SCAN drives on."""
+
+    def _escape(self, mask, start, target, seen=None, radius=1.5, sidestep=True, sdf=None,
+                origin=(OX, OY), res=RES):
+        sdf = _sdf(mask) if sdf is None else sdf
+        unknown = np.zeros(mask.shape, bool) if seen is None else ~seen
+        r = sb.escape(sdf, pn.distance_to_unseen(unknown, res), origin[0], origin[1], res,
+                      np.asarray(start, float), np.asarray(target, float), np.zeros((0, 2)), list(CIRC_FWD),
+                      CIRC_R, pn.SCAN_CIRCLE_MARGIN_M, radius, sidestep, 200000, 5, 100000)
+        if r['kind'] == 'found':
+            self.assertEqual(len(r['moves']), len(r['poses']) - 1)
+            np.testing.assert_allclose(r['poses'][0], start, atol=1e-9)
+        return r
+
+    def _rig_1515(self):
+        z = np.load(os.path.join(os.path.dirname(__file__), 'data', 'scan_go2_20261124_1515.npz'))
+        mask = np.unpackbits(z['mask'])[:int(np.prod(z['shape']))].reshape(z['shape']).astype(bool)
+        c, th = z['centre'], float(z['heading'])
+        sdf = pn.sdf_off_the_body(mask, z['origin'], float(z['resolution']), c, np.array([np.cos(th), np.sin(th)]),
+                                  *ROBOT_CONFIG.collision_footprint())
+        return mask, sdf, z['origin'], np.r_[c, th], z['target']
+
+    def test_escape_from_the_1515_wall_steps_left_then_turns(self):
+        # The rig, 2026-11-24 15:15: the nose 0.16 m off a wall, cells rear-right, the target behind.
+        mask, sdf, origin, start, target = self._rig_1515()
+        r = self._escape(mask, start, target, sdf=sdf, origin=origin)
+        self.assertEqual(r['kind'], 'found')
+        self.assertIn('left', r['moves'])
+        self.assertTrue(any(mv.startswith('turn') for mv in r['moves']), r['moves'])
+        end = r['poses'][-1]
+        self.assertLess(abs(_wrap(np.arctan2(*(target - end[:2])[::-1]) - end[2])), np.pi / 2 + 1e-6)
+
+    def test_escape_in_a_corridor_turns_about_where_it_widens(self):
+        # No turn in place where it stands; a bay ahead has room for one.
+        bay0, bay1 = 0.6, 0.6 + 2 * _turn_reach() + 0.3
+        m = _narrow(-2.0, bay0)
+        _narrow(bay1, 8.0, m)
+        _box(m, bay0, bay1, _turn_reach() + 0.1, 3)
+        _box(m, bay0, bay1, -3, -_turn_reach() - 0.1)
+        r = self._escape(m, [0.0, 0.0, 0.0], [-1.5, 0.0])
+        self.assertEqual(r['kind'], 'found')
+        self.assertIn('forward', r['moves'])
+        # Turned in the bay to within a right angle of the target behind: SCAN's from there.
+        self.assertGreater(r['poses'][:, 0].max(), 0.6)
+        self.assertLessEqual(abs(_wrap(r['poses'][-1][2] - np.pi)), np.pi / 2 + 1e-6)
+
+    def test_escape_never_backs_or_sidesteps_onto_unseen_cells(self):
+        seen = np.ones(SHAPE, bool)
+        seen[OX + (np.arange(SHAPE[0]) + 0.5) * RES < -0.6] = False
+        r = self._escape(_pocket(), [0.0, 0.0, 0.0], [-2.0, 0.0], seen=seen)
+        if r['kind'] != 'found':
+            return
+        far = pn.distance_to_unseen(~seen, RES)
+        for mv, pose in zip(r['moves'], r['poses'][1:]):
+            if mv in ('back', 'left', 'right'):
+                for f in CIRC_FWD:
+                    c = pose[:2] + f * np.array([np.cos(pose[2]), np.sin(pose[2])])
+                    i, j = np.floor((c - [OX, OY]) / RES).astype(int)
+                    self.assertGreaterEqual(far[i, j], CIRC_R - RES, (mv, pose))
+
+    def test_escape_blocked_by_unseen_cells_says_where_to_look(self):
+        seen = np.ones(SHAPE, bool)
+        seen[OX + (np.arange(SHAPE[0]) + 0.5) * RES < -0.4] = False
+        r = self._escape(_pocket(), [0.0, 0.0, 0.0], [-2.0, 0.0], seen=seen)
+        self.assertEqual(r['kind'], 'unknown')
+        self.assertAlmostEqual(_wrap(r['look_yaw'] - np.pi), 0.0, delta=0.8)
+
+    def test_escape_without_sidesteps_takes_none(self):
+        mask, sdf, origin, start, target = self._rig_1515()
+        r = self._escape(mask, start, target, sdf=sdf, origin=origin, sidestep=False)
+        self.assertTrue(r['kind'] != 'found' or not {'left', 'right'} & set(r['moves']), r)
+
+    def test_escape_from_a_start_already_free_to_go_says_start(self):
+        self.assertEqual(self._escape(np.zeros(SHAPE, bool), [0.0, 0.0, 0.0], [2.0, 0.0])['kind'], 'start')
+
+    @dilated
+    def test_escape_from_a_pressed_start_still_searches(self):
+        # On the relieved grid, as reach gets it (test_reach_from_pressed_with_the_target_behind...).
+        m = _pressed_short_boxed()
+        sdf = pn.start_relief(_sdf(m), _sdf(m), np.array([OX, OY]), RES, np.zeros(2),
+                              np.outer(CIRC_FWD, [1.0, 0.0]), np.inf,
+                              ROBOT_CONFIG.obstacle.dilation_cells * RES + pn.SCAN_MARGIN_M,
+                              float(np.hypot(max(ROBOT_CONFIG.front_len, ROBOT_CONFIG.rear_len),
+                                             ROBOT_CONFIG.half_width)), pn.SCAN_RELIEF_M)[0]
+        r = self._escape(m, [0.0, 0.0, 0.0], [-1.5, -0.2], sdf=sdf)
+        self.assertEqual(r['kind'], 'found')
+
+    def test_escape_stops_at_its_budget(self):
+        mask, sdf, origin, start, target = self._rig_1515()
+        r = sb.escape(sdf, pn.distance_to_unseen(np.zeros(mask.shape, bool), RES), origin[0], origin[1], RES,
+                      start, target, np.zeros((0, 2)), list(CIRC_FWD), CIRC_R, pn.SCAN_CIRCLE_MARGIN_M, 1.5, True,
+                      200000, 5, 100000, 1e-6)
+        self.assertEqual(r['kind'], 'none')
+        self.assertTrue(r['budget'])
+
+    def test_escape_keeps_to_its_radius(self):
+        # Nose to the end of a corridor 2 m long: out of it, it turns about.
+        nose = float(np.max(CIRC_FWD)) + _side()
+        m = _box(_narrow(0.0, 2.0 + nose + 0.2), 2.0 + nose, 2.0 + nose + 0.2, -3, 3)
+        self.assertEqual(self._escape(m, [2.0, 0.0, 0.0], [-1.5, 0.0], radius=1.5)['kind'], 'none')
+        r = self._escape(m, [2.0, 0.0, 0.0], [-1.5, 0.0], radius=3.0)
+        self.assertEqual(r['kind'], 'found')
+        self.assertLessEqual(np.hypot(*(r['poses'][:, :2] - [2.0, 0.0]).T).max(), 3.0 + 1e-6)
+
+
 @dilated
 class ReliefTest(unittest.TestCase):
     ORIGIN = np.array([OX, OY])
