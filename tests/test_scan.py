@@ -21,7 +21,7 @@ from nav_msgs.msg import Odometry, Path
 from geometry_msgs.msg import PoseStamped
 
 from tinynav.core import planning_node as pn
-from tinynav.platforms.cmd_vel_control import CmdVelControlNode
+from tinynav.platforms.cmd_vel_control import SCAN_SPIN_ACC, CmdVelControlNode
 from tinynav.core.robot_specs import ROBOT_CONFIG, circles_over
 
 try:
@@ -1298,12 +1298,17 @@ class NodeTest(unittest.TestCase):
         return pn.pose7_from(pos, heads, 0.0)[None]
 
     def test_driven_a_sharp_bend_is_a_turn_in_place_first(self):
-        driven = self.n._scan_executed(self._bend(), 0.0)
+        driven = self.n._scan_executed(self._bend(), 0.0, np.zeros(3))
         heads = np.unwrap([pn.heading_of_pose7(q) for q in driven[0]])
         w = min(pn.SCAN_MAX_VYAW, ROBOT_CONFIG.max_angular_vel) * self.n._traj_dt
         self.assertTrue((np.abs(np.diff(heads)) <= w + 1e-9).all())
         self.assertAlmostEqual(heads[-1], np.pi / 2, delta=pn.SCAN_HEADING_THRESHOLD)
-        np.testing.assert_allclose(driven[0, 2:, :2], [[0.05, 0.0]] * (driven.shape[1] - 2), atol=1e-9)
+        # A tick that starts over the threshold off the row's heading turns where it stands.
+        xy = driven[0, :, :2]
+        spun = np.abs(np.pi / 2 - heads[1:-1]) > pn.SCAN_HEADING_THRESHOLD
+        self.assertTrue(spun.any())
+        np.testing.assert_allclose(xy[2:][spun], xy[1:-1][spun], atol=1e-12)
+        self.assertLessEqual(np.hypot(*xy.T).max(), 0.05 + 1e-9)          # never past the row's step
 
     def test_what_the_turn_mid_way_sweeps_refuses_the_rows(self):
         # A post at the circles' far end, facing in between: clear of them facing +x and facing
@@ -1465,7 +1470,7 @@ class NodeTest(unittest.TestCase):
             ctrl = np.array(ctrl)
             row, turn, _ = self.n._scan_rows(dict(ctrl=ctrl, ts=1.0, duration=float(len(ctrl) - 3)), 0.0,
                                              np.zeros(3), 0.0, 31)
-            driven = self.n._scan_executed(row, 0.0)
+            driven = self.n._scan_executed(row, 0.0, np.zeros(3))
             self.assertTrue(self._clear(driven, grid, unseen)['ok'], self._clear(driven, grid, unseen))
             self.assertIsNone(self.n._scan_refusal(row, turn, np.zeros(3), 0.0, grid,
                                                    pn.distance_to_unseen(unseen, RES))[0])
@@ -1535,6 +1540,72 @@ class TrackTest(unittest.TestCase):
         self.assertGreater(cmd.angular.z, 0.0)
         self.assertEqual(self.frozen, [True])
         self.assertEqual(self.c.exec_time, 0.0)
+
+    def _driven(self, xy, heads, theta0=0.0):
+        """(positions, headings): planning_node.controller_drive on these rows with this
+        controller's gains and limits, from rest at the first row's place facing `theta0`."""
+        c, xy = self.c, np.asarray(xy, float)
+        return pn.controller_drive(xy, np.asarray(heads, float), xy[0].copy(), theta0, c.scan_kp_yaw, c.scan_kp_pos,
+                                   c.scan_heading_threshold, c.scan_max_vyaw, c.scan_max_vx, c.scan_max_vy,
+                                   c.max_linear_acc, SCAN_SPIN_ACC, c.planner_dt)
+
+    def test_the_model_drives_as_the_controller_does(self):
+        # _gentle(_track_dense) ticked from rest without the chassis floors, its commands
+        # integrated as the model does: the same poses. A clock of 1/8 s keeps exec_time exact.
+        for name in ('min_effective_linear_speed', 'min_effective_angular_speed', 'min_effective_spin_speed'):
+            setattr(self.c, name, 0.0)
+        self.c.planner_dt = dt = 0.125
+        k = np.arange(30)
+        xy = np.c_[0.04 * k, 0.15 * np.sin(k / 6.0)]
+        heads = np.r_[np.zeros(3), np.full(10, 1.2), np.linspace(1.2, -0.3, 17)]
+        self._dense(xy, heads)
+        out_p, out_h = self._driven(xy, heads)
+        x, y, yaw = 0.0, 0.0, 0.0
+        for m in range(1, len(out_p)):
+            self._robot(x, y, yaw)
+            cmd = self.c.prev_cmd = self.c._gentle(self.c._track_dense(dt), dt)
+            c, s = np.cos(yaw), np.sin(yaw)
+            x += (c * cmd.linear.x - s * cmd.linear.y) * dt
+            y += (s * cmd.linear.x + c * cmd.linear.y) * dt
+            yaw += cmd.angular.z * dt
+            np.testing.assert_allclose(out_p[m], [x, y], atol=1e-6, err_msg=f'tick {m}')
+            self.assertAlmostEqual(out_h[m], yaw, delta=1e-6)
+        self.assertIn(True, self.frozen)                         # it turned in place on the way
+        self.assertLessEqual(len(out_p), 3 * len(xy))
+
+    def test_driven_sidestep_while_turning_fast_falls_behind(self):
+        # 0.3 m left at 0.3 m/s while the heading turns 90 deg at the yaw cap: at the cap the
+        # controller does not step sideways, so the body falls behind the rows.
+        w, dt = self.c.scan_max_vyaw, self.c.planner_dt
+        k = np.arange(31)
+        xy = np.c_[np.zeros(31), 0.03 * np.minimum(k, 10)]
+        out_p, _ = self._driven(xy, np.minimum(w * dt * k, np.pi / 2))
+        self.assertLess(out_p[10, 1], 0.5 * xy[10, 1])
+
+    def test_driven_straight_rows_match_the_old_model(self):
+        # Forward 1 m at 0.5 m/s, then held: the body stays on the rows' line facing along it,
+        # never passes their end, and ends at it.
+        k = np.arange(51)
+        xy = np.c_[np.minimum(0.05 * k, 1.0), np.zeros(51)]
+        out_p, out_h = self._driven(xy, np.zeros(51))
+        np.testing.assert_allclose(out_h, 0.0, atol=1e-12)
+        np.testing.assert_allclose(out_p[:, 1], 0.0, atol=1e-12)
+        self.assertTrue((np.diff(out_p[:, 0]) >= -1e-12).all())
+        self.assertLessEqual(out_p[:, 0].max(), 1.0 + 1e-9)
+        self.assertAlmostEqual(out_p[-1, 0], 1.0, delta=0.02)
+
+    def test_a_driven_reversal_starts_from_zero(self):
+        # Forward 0.2 m, then back 0.2 m, facing +x: where the driven speed changes sign, the
+        # new one is at most a tick's acceleration (_gentle counts a reversal from zero).
+        dt = self.c.planner_dt
+        k = np.arange(21)
+        xy = np.c_[0.05 * np.minimum(k, np.maximum(8 - k, 0)), np.zeros(21)]
+        out_p, _ = self._driven(xy, np.zeros(21))
+        v = np.diff(out_p[:, 0]) / dt
+        flips = np.nonzero(v[:-1] * v[1:] < 0.0)[0]
+        self.assertGreater(len(flips), 0)
+        for i in flips:
+            self.assertLessEqual(abs(v[i + 1]), self.c.max_linear_acc * dt + 1e-9, (i, v))
 
 
 if __name__ == '__main__':

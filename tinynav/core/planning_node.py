@@ -52,7 +52,8 @@ from tinynav.core.robot_specs import (ROBOT_CONFIG, ObstacleConfig, FLOOR_CLEARA
                                       rig_footprint, FOOTPRINT_SCALE_DIRECTIONS,
                                       FOOTPRINT_SCALE_TOPIC, FOOTPRINT_SCALE_IN_USE_TOPIC,
                                       FOOTPRINT_TOPIC)
-from tinynav.platforms.cmd_vel_control import SCAN_HEADING_THRESHOLD, SCAN_KP_YAW, SCAN_MAX_VYAW
+from tinynav.platforms.cmd_vel_control import (SCAN_HEADING_THRESHOLD, SCAN_KP_POS, SCAN_KP_YAW,
+                                               SCAN_MAX_LINEAR_ACC, SCAN_MAX_VYAW, SCAN_SPIN_ACC)
 
 # === Helper functions ===
 @njit(cache=True, nogil=True)
@@ -552,24 +553,64 @@ SCAN_STOOD_TURNED_RAD = 0.01
 
 
 @njit(cache=True, nogil=True)
-def controller_drive(pos, heads, theta0, kp, threshold, w_max, dt):
-    """(positions (M, 2), headings (M,)): the poses `pos` (S, 2) facing `heads` (S,) as
-    cmd_vel_control drives them from the heading `theta0` (PlanningNode._scan_executed), M at
-    most 2 S."""
+def _ramp(v, prev, step):
+    """The speed `v` as one tick from `prev` gets it (cmd_vel_control._gentle's grow, no floor):
+    its size grows by at most `step`, from zero on a reversal, and shrinks at once."""
+    had = abs(prev) if v * prev > 0.0 else 0.0
+    return np.sign(v) * min(abs(v), had + step)
+
+
+@njit(cache=True, nogil=True)
+def controller_drive(pos, heads, p0, theta0, kp_yaw, kp_pos, threshold, w_max, vx_max, vy_max, acc, spin_acc, dt):
+    """(positions (M, 2), headings (M,)), M at most 3 S: the rows `pos` (S, 2) facing `heads`
+    (S,), one every `dt`, as cmd_vel_control's _track_dense then _gentle drive them, a tick
+    every `dt` from rest at `p0` facing `theta0`, the speeds integrated.
+
+    Each tick the heading is P-controlled by `kp_yaw` to the row's at the clock, at most
+    `w_max`; past `threshold` the body turns where it stands with the clock stood. Else the
+    clock moves on and the body is asked for the row's velocity plus `kp_pos` times the
+    position error, held to max(`vx_max`, `vy_max`), then each body axis to its own cap. Speeds
+    grow at most `acc` / `spin_acc` a second, a reversal from zero, and shrink at once; the
+    sideways one is scaled by 1 - |turn rate| / `w_max`. Not modelled: the chassis's minimum
+    speeds, and the stop within scan_finish_dist of the end -- the model stops where the
+    clock reaches the end."""
     S = pos.shape[0]
-    out_p = np.empty((2 * S, 2))
-    out_h = np.empty(2 * S)
-    out_p[0] = pos[0]
-    out_h[0] = theta0
-    m, k, yaw = 1, 0, theta0
-    while m < 2 * S:
-        err = np.arctan2(np.sin(heads[k] - yaw), np.cos(heads[k] - yaw))
-        yaw += min(max(kp * err, -w_max), w_max) * dt
-        if abs(err) <= threshold:
+    M = 3 * S
+    out_p = np.empty((M, 2))
+    out_h = np.empty(M)
+    x, y, yaw = p0[0], p0[1], theta0
+    out_p[0, 0], out_p[0, 1] = x, y
+    out_h[0] = yaw
+    vx, vy, wz = 0.0, 0.0, 0.0
+    cap = max(vx_max, vy_max)
+    m, k = 1, 0
+    while m < M:
+        # _track_dense reads the heading at the clock's segment, the last segment's at the end.
+        yaw_err = heads[min(k, max(S - 2, 0))] - yaw
+        yaw_err = np.arctan2(np.sin(yaw_err), np.cos(yaw_err))
+        cw = min(max(kp_yaw * yaw_err, -w_max), w_max)
+        cx, cy = 0.0, 0.0
+        c, s = np.cos(yaw), np.sin(yaw)
+        if abs(yaw_err) <= threshold:
             if k == S - 1:
                 break
             k += 1
-        out_p[m] = pos[k]
+            j = min(k, S - 2)
+            ux = (pos[j + 1, 0] - pos[j, 0]) / dt + kp_pos * (pos[k, 0] - x)
+            uy = (pos[j + 1, 1] - pos[j, 1]) / dt + kp_pos * (pos[k, 1] - y)
+            n = np.hypot(ux, uy)
+            if n > cap:
+                ux, uy = ux * cap / n, uy * cap / n
+            cx = min(max(c * ux + s * uy, -vx_max), vx_max)
+            cy = min(max(-s * ux + c * uy, -vy_max), vy_max)
+        wz = _ramp(cw, wz, spin_acc * dt)
+        cy *= max(0.0, 1.0 - abs(wz) / w_max)
+        vx = _ramp(cx, vx, acc * dt)
+        vy = _ramp(cy, vy, acc * dt)
+        x += (c * vx - s * vy) * dt
+        y += (s * vx + c * vy) * dt
+        yaw += wz * dt
+        out_p[m, 0], out_p[m, 1] = x, y
         out_h[m] = yaw
         m += 1
     return out_p[:m], out_h[:m]
@@ -1380,18 +1421,23 @@ class PlanningNode(Node):
         turn = float(np.arctan2(np.sin(heads[0] - theta0), np.cos(heads[0] - theta0)))
         return rows, turn, dense
 
-    def _scan_executed(self, row, theta0):
-        """The pose rows `row` (1, S, 7) as cmd_vel_control drives them from the heading `theta0`:
-        each traj_dt it turns toward the row's heading there by SCAN_KP_YAW times the error, at
-        most its yaw-rate limit, and past SCAN_HEADING_THRESHOLD it turns where it stands while
-        the row's clock waits. (1, S', 7), S' at most 2 S.
+    def _scan_executed(self, row, theta0, init_p):
+        """The pose rows `row` (1, S, 7) as cmd_vel_control drives them from rest at the robot's
+        pose `init_p` facing `theta0` (controller_drive): each traj_dt it turns toward the row's
+        heading by SCAN_KP_YAW times the error, at most its yaw-rate limit, past
+        SCAN_HEADING_THRESHOLD where it stands with the row's clock stood; else it is asked for
+        the row's velocity plus SCAN_KP_POS times the position error, and _gentle ramps the
+        speeds and steps the less sideways the faster it turns. (1, S', 7), S' at most 3 S.
 
         **The body is where the controller puts it, not where the rows face.** A trajectory
         that bends faster than the robot can turn leaves its heading behind, and the controller
-        then turns in place mid-way, sweeping what no row of the trajectory covers."""
+        then turns in place mid-way, sweeping what no row of the trajectory covers; one that
+        steps sideways while turning fast leaves the body behind."""
         out_p, out_h = controller_drive(
-            np.ascontiguousarray(row[0, :, :2]), np.ascontiguousarray(heading_of_pose7(row[0].T)), float(theta0),
-            SCAN_KP_YAW, SCAN_HEADING_THRESHOLD, min(SCAN_MAX_VYAW, ROBOT_CONFIG.max_angular_vel), self._traj_dt)
+            np.ascontiguousarray(row[0, :, :2]), np.ascontiguousarray(heading_of_pose7(row[0].T)),
+            np.array(init_p[:2], dtype=float), float(theta0), SCAN_KP_YAW, SCAN_KP_POS, SCAN_HEADING_THRESHOLD,
+            min(SCAN_MAX_VYAW, ROBOT_CONFIG.max_angular_vel), ROBOT_CONFIG.traj_max_vel, ROBOT_CONFIG.max_lateral_vel,
+            SCAN_MAX_LINEAR_ACC, SCAN_SPIN_ACC, self._traj_dt)
         return pose7_from(out_p, out_h, row[0, 0, 2])[None]
 
     def _scan_refusal(self, row, turn, init_p, theta0, grid, unseen):
@@ -1428,7 +1474,7 @@ class PlanningNode(Node):
             # on read as backing.
             faced = row.copy()
             faced[0, 0] = pose7_from(row[0, :1, :2], [theta0 + turn], row[0, 0, 2])[0]
-        driven = self._scan_executed(faced, theta0)
+        driven = self._scan_executed(faced, theta0, init_p)
         for rows in (faced, driven):
             refusal = why(rows)
             if refusal:
