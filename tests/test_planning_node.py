@@ -10,11 +10,9 @@ import types
 from numba import njit
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 from std_msgs.msg import Header
-from tinynav.core.math_utils import matrix_to_quat
 from scipy.ndimage import distance_transform_edt, binary_dilation
-from tinynav.core.planning_node import (run_raycasting_loopy, build_route_fields, score_trajectories_by_ESDF,
-                           ARRIVE_M, ARRIVE_TICKS, ARRIVE_TICK_S,
-                           footprint_lattice, footprint_cells, esdf_off_the_body, PlanningNode, ROBOT_CONFIG,
+from tinynav.core.planning_node import (run_raycasting_loopy, build_route_fields,
+                           footprint_cells, esdf_off_the_body, sdf_off_the_body, PlanningNode, ROBOT_CONFIG,
                            route_left_at, route_blocked_ahead, distance_to_unseen)
 
 @njit
@@ -204,73 +202,14 @@ def test_build_route_fields_straight_line():
     # 2m off the line: distance to the route should reflect that
     assert abs(path_dist_map[off_route_r, off_route_c] - 2.0) < 0.2
 
-def test_score_trajectories_by_esdf_route_terms():
-    origin = np.array([0.0, 0.0])
-    resolution = 0.1
-    route_xy = [(0.5, 2.5), (4.5, 2.5)]
-    path_dist_map, remaining_map, route_heading_map, has_route = build_route_fields(
-        route_xy, (50, 50), origin, resolution,
-    )
-    assert has_route
-
-    ESDF_map = np.full((50, 50), 5.0, dtype=np.float32)  # far from every obstacle
-
-    # a trajectory that tracks the route from start to end
-    on_route_traj = np.array([[
-        [x, 2.5, 0.0, 0.0, 0.0, 0.0, 1.0] for x in np.linspace(0.6, 4.4, 5)
-    ]])
-    scores, occ_points, path_costs, end_remainings, end_heading_errs = _score5(
-        on_route_traj, ESDF_map, path_dist_map, remaining_map, route_heading_map,
-        origin, resolution,
-    )
-    assert scores[0] == 0.0  # nothing anywhere near safety_radius
-    assert path_costs[0] < resolution  # trajectory center never leaves the route
-    assert abs(end_remainings[0] - 0.0) < 0.2  # ends at the route's end
-
-    # a trajectory that runs parallel to the route, 2m off to the side
-    off_route_traj = np.array([[
-        [x, 0.5, 0.0, 0.0, 0.0, 0.0, 1.0] for x in np.linspace(0.6, 4.4, 5)
-    ]])
-    _, _, off_path_costs, _, _ = _score5(
-        off_route_traj, ESDF_map, path_dist_map, remaining_map, route_heading_map,
-        origin, resolution,
-    )
-    assert abs(off_path_costs[0] - 2.0) < 0.2
-
-
-def _score5(*args):
-    """The scorer's first five columns: what these tests are about."""
-    return score_trajectories_by_ESDF(*args)[:5]
-
-
-def _pose_facing(x, y, heading):
-    """A pose7 [x, y, z, qx, qy, qz, qw] whose BODY +Z (this planner's forward) points
-    along `heading` in world XY -- the camera convention every heading in
-    planning_node uses. The rotation's columns are (right, down, forward), so the
-    scoring's own heading_of_pose7 reads `heading` back."""
-    c, s = np.cos(heading), np.sin(heading)
-    R = np.array([[s, 0.0, c],
-                  [-c, 0.0, s],
-                  [0.0, -1.0, 0.0]])
-    return [x, y, 0.0, *matrix_to_quat(R)]
-
-
 def test_route_heading_is_the_route_direction_not_the_bearing_to_the_goal():
-    """At a corner, the route's own direction -- not the bearing to the goal -- is
-    what a candidate is measured against, and carrying straight on reads as wrong.
-
-    Both candidates end within centimetres of the route, so `path_dist` and
-    `remaining` cannot tell them apart; the heading is the only thing that can, which
-    is why the robot drove straight through a right turn on 118 (2026-08-31) while
-    nothing measured it.
-    """
+    """At a corner, the route's own direction -- not the bearing to the goal -- is what
+    the heading field holds."""
     origin = np.array([0.0, 0.0])
     resolution = 0.1
     # the route runs +x for 2 m, then turns and runs +y for 2 m
     route_xy = [(0.5, 0.5), (2.5, 0.5), (2.5, 2.5)]
-    path_dist_map, remaining_map, route_heading_map, has_route = build_route_fields(
-        route_xy, (50, 50), origin, resolution,
-    )
+    _, _, route_heading_map, has_route = build_route_fields(route_xy, (50, 50), origin, resolution)
     assert has_route
 
     def heading_at(x, y):
@@ -279,32 +218,11 @@ def test_route_heading_is_the_route_direction_not_the_bearing_to_the_goal():
     assert abs(heading_at(1.5, 0.5) - 0.0) < 0.2                 # along +x before it
     assert abs(heading_at(2.5, 1.5) - np.pi / 2) < 0.2           # along +y after it
 
-    ESDF_map = np.full((50, 50), 5.0, dtype=np.float32)
-    # from just before the corner: one candidate carries straight on, one turns into it
-    straight = np.array([[_pose_facing(x, 0.5, 0.0) for x in np.linspace(2.0, 3.0, 5)]])
-    turning = np.array([[_pose_facing(2.5, y, np.pi / 2) for y in np.linspace(0.5, 1.5, 5)]])
-
-    _, _, _, _, straight_err = _score5(
-        straight, ESDF_map, path_dist_map, remaining_map, route_heading_map,
-        origin, resolution,
-    )
-    _, _, _, _, turning_err = _score5(
-        turning, ESDF_map, path_dist_map, remaining_map, route_heading_map,
-        origin, resolution,
-    )
-    assert turning_err[0] < np.deg2rad(20), turning_err[0]
-    assert straight_err[0] > np.deg2rad(60), straight_err[0]
-
 if __name__ == "__main__":
-    # Upstream's goal-heading tests are deliberately absent: they exercise
-    # `goal_heading_error` and a Python `cost_function` closure, and this fork scores
-    # the end heading inside `score_trajectories_by_ESDF` off the route heading field
-    # instead. What replaces them are the route-heading tests below.
     test_run_raycasting_comparison()
     test_build_route_fields_no_route()
     test_route_heading_is_the_route_direction_not_the_bearing_to_the_goal()
     test_build_route_fields_straight_line()
-    test_score_trajectories_by_esdf_route_terms()
     print("Route field tests passed.")
 
 
@@ -483,181 +401,14 @@ def test_every_attribute_the_route_reads_is_built_in_init():
     assert not missing, f'_route_in_world reads what __init__ never builds: {missing}'
 
 
-# --- footprint sampling ---------------------------------------------------------
-# A b2 as the planner sees it: 0.80 x 0.30 m about the control centre.
-_B2 = dict(front_len=0.4, rear_len=0.4, half_w=0.15, safety_radius=0.1)
-
-
-def _flat_fields(shape):
-    """Route maps that rank nothing, so only the clearance score moves."""
-    return (np.zeros(shape), np.zeros(shape), np.zeros(shape))
-
-
-def _esdf_with_obstacle(shape, resolution, origin, obst_xy):
-    """A true Euclidean distance field to a single obstacle cell."""
-    xs = origin[0] + resolution * np.arange(shape[0])
-    ys = origin[1] + resolution * np.arange(shape[1])
-    gx, gy = np.meshgrid(xs, ys, indexing='ij')
-    return np.sqrt((gx - obst_xy[0]) ** 2 + (gy - obst_xy[1]) ** 2)
-
-
-def _score_standing_at(pose_xy, obst_xy):
-    """Clearance score for a robot standing still at `pose_xy`, facing +x."""
-    shape, resolution, origin = (120, 120), 0.05, np.array([-1.0, -1.0])
-    ESDF = _esdf_with_obstacle(shape, resolution, origin, obst_xy)
-    path_dist, remaining, route_heading = _flat_fields(shape)
-    # facing +x with the body-+z-forward convention this file uses
-    q = matrix_to_quat(np.array([[0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]))
-    traj = np.array([[[pose_xy[0], pose_xy[1], 0.0, q[0], q[1], q[2], q[3]]] * 4])
-    scores, _, _, _, _ = _score5(
-        traj, ESDF, path_dist, remaining, route_heading, origin, resolution,
-        _B2['safety_radius'], _B2['front_len'], _B2['rear_len'], _B2['half_w'])
-    return scores[0]
-
-
-def test_an_obstacle_against_the_nose_is_not_open_space():
-    """The bug: the middle of the front edge sat 0.15 m from either front corner,
-    so with only centre+corners sampled an obstacle touching the robot's nose read
-    min ESDF 0.15 m -- above safety_radius, scored 0.0, ranked as open space."""
-    nose = _score_standing_at((0.0, 0.0), (0.4, 0.0))
-    assert nose > 0.0, 'an obstacle at the front-edge midpoint scored as open space'
-
-    side = _score_standing_at((0.0, 0.0), (0.0, 0.15))
-    assert side > 0.0, 'an obstacle at the side-edge midpoint scored as open space'
-
-
-def test_open_space_still_scores_zero():
-    """The other half of the same claim: a denser lattice must not start finding
-    obstacles where there are none, or every trajectory pays and the robot stops."""
-    assert _score_standing_at((0.0, 0.0), (5.0, 5.0)) == 0.0
-
-
-def _clearance_sweep():
-    """Clearance score against the gap between the robot's nose and one obstacle cell,
-    from grazing out to open space. Read off the sweep rather than a single gap: which
-    lattice sample is nearest the nose sets the offset between `gap` and the min ESDF,
-    so only the shape of the curve is a claim about the scoring."""
-    gaps = [0.005 * i for i in range(30)]
-    return [_score_standing_at((0.0, 0.0), (_B2['front_len'] + g, 0.0)) for g in gaps]
-
-
-def test_the_clearance_term_has_no_step_at_safety_radius():
-    """Among turn-in-place rows every positional term is identical by construction --
-    same end cell, zero arc -- so the selection is decided by this term at w_clearance
-    200 against a smoothness term whose whole range is 15. A step from 0 to
-    1/safety_radius here is one grid cell at the margin choosing the turn direction."""
-    scores = _clearance_sweep()
-    nonzero = [s for s in scores if s > 0.0]
-    assert nonzero, 'the sweep never entered the band -- the test would prove nothing'
-    assert scores[-1] == 0.0, 'the sweep never left the band'
-    assert min(nonzero) < 1.0, f'still a step at safety_radius: {min(nonzero)}'
-
-
-def test_the_clearance_term_still_bites_near_collision():
-    """The other half: continuity must not flatten the ramp. Closer stays worse, and
-    the near end stays far above every other term -- 5 here is ~1000 cost units at
-    w_clearance, against a smoothness range of 15."""
-    scores = _clearance_sweep()
-    assert scores == sorted(scores, reverse=True), 'closer is not monotonically worse'
-    assert scores[0] > 5.0, f'grazing barely costs anything: {scores[0]}'
-
-
-def test_no_point_of_the_footprint_is_further_than_safety_radius_from_a_sample():
-    """The property the pitch is derived from, asserted against the lattice the
-    scorer actually uses: every point of the footprint must sit within
-    safety_radius of some sample, or an obstacle can hide between them and read
-    as clearance."""
-    fl, rl, hw = _B2['front_len'], _B2['rear_len'], _B2['half_w']
-    off_fwd, off_lat = footprint_lattice(fl, rl, hw, _B2['safety_radius'])
-    samples = list(zip(off_fwd, off_lat))
-    assert (0.0, 0.0) in samples, 'the centre must stay sample 0 -- the route reads it'
-
-    n = 121
-    worst = 0.0
-    for i in range(n):
-        for j in range(n):
-            x = -rl + (fl + rl) * i / (n - 1)
-            y = -hw + 2 * hw * j / (n - 1)
-            worst = max(worst, min(np.hypot(x - sx, y - sy) for sx, sy in samples))
-    assert worst <= _B2['safety_radius'] + 1e-9, (
-        f'a point of the footprint sits {worst:.3f} m from the nearest sample, '
-        f'further than safety_radius {_B2["safety_radius"]} m -- an obstacle can '
-        'hide there and read as clearance')
-
-
-def test_the_lattice_covers_every_robot_the_repo_ships():
-    """The pitch is derived, so this must hold for any footprint, not just a b2."""
-    for fl, rl, hw in ((0.4, 0.4, 0.15), (0.25, 0.35, 0.15), (0.3, 0.3, 0.3)):
-        off_fwd, off_lat = footprint_lattice(fl, rl, hw, 0.1)
-        samples = list(zip(off_fwd, off_lat))
-        worst = 0.0
-        for i in range(61):
-            for j in range(61):
-                x = -rl + (fl + rl) * i / 60
-                y = -hw + 2 * hw * j / 60
-                worst = max(worst, min(np.hypot(x - sx, y - sy) for sx, sy in samples))
-        assert worst <= 0.1 + 1e-9, (
-            f'footprint {fl+rl:.2f}x{2*hw:.2f} leaves a {worst:.3f} m gap')
-
-
-class _Grid:
-    """Just the attributes `score_trajectories` reads off the node."""
-
-    score_trajectories = PlanningNode.score_trajectories
-
-    def __init__(self, origin, resolution):
-        import tinynav.core.planning_node as planning_node
-        self.origin, self.resolution = origin, resolution
-        self._traj_dt, self.route_terminal_band = 0.1, 0.5
-        self._collision_fp = planning_node.ROBOT_CONFIG.collision_footprint()
-
+# --- the gate's seen rule, the cells under the body --------------------------------
 
 _SHAPE, _RES, _ORIGIN = (160, 160), 0.05, np.array([-3.0, -3.0])
 
 
 def _cell(xy):
-    """The cell a world point falls in, by the arithmetic the scorer itself uses."""
+    """The cell a world point falls in."""
     return (int((xy[0] - _ORIGIN[0]) / _RES), int((xy[1] - _ORIGIN[1]) / _RES))
-
-
-def _esdf_of_cell(cell):
-    """A distance field around one occupied cell, built the way the node builds it."""
-    mask = np.zeros(_SHAPE, dtype=bool)
-    mask[cell] = True
-    return distance_transform_edt(~mask).astype(np.float32) * _RES
-
-
-def _score_rows(obst_xy, back_step):
-    """Score a standing-still row and a reverse row, both starting at the origin
-    facing +x, against one obstacle cell. Returns (standing, reverse)."""
-    ESDF = _esdf_of_cell(_cell(obst_xy))
-    path_dist, remaining, route_heading = _flat_fields(_SHAPE)
-    q = matrix_to_quat(np.array([[0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]))
-    here = [0.0, 0.0, 0.0, q[0], q[1], q[2], q[3]]
-    standing = [list(here) for _ in range(4)]
-    reverse = [[-back_step * k] + here[1:] for k in range(4)]
-    scores = _Grid(_ORIGIN, _RES).score_trajectories(
-        np.array([standing, reverse]), np.array([[0.0, 0.0], [-0.3, 0.0]]),
-        ESDF, path_dist, remaining, route_heading, np.zeros(3), False)[0]
-    return scores[0], scores[1]
-
-
-def _edge_samples():
-    """The frontmost and rearmost footprint samples, on one side."""
-    fl, rl, hw = ROBOT_CONFIG.collision_footprint()
-    off_fwd, _ = footprint_lattice(fl, rl, hw, ROBOT_CONFIG.safety_radius)
-    return (float(max(off_fwd)), -hw), (float(min(off_fwd)), -hw)
-
-
-def test_the_pose_it_starts_from_does_not_veto_backing_out_of_it():
-    """An obstacle against the nose is on a footprint sample at step 0, and step 0
-    is every candidate\'s -- so it used to make the reverse row inf as well, and the
-    scores carried no direction at the one moment they had to."""
-    nose, _ = _edge_samples()
-    # Two cells: a sample on a cell boundary can stay in its cell for one cell.
-    standing, reverse = _score_rows(nose, back_step=2 * _RES)
-    assert standing == float('inf'), 'standing on the obstacle is still a collision'
-    assert reverse < float('inf'), 'backing off it was refused for the pose it backs off'
 
 
 def test_a_reverse_row_is_held_to_where_the_camera_has_been():
@@ -682,16 +433,6 @@ def test_a_reverse_row_is_held_to_where_the_camera_has_been():
     assert why(reverse, unknown) == 'unseen', 'the whole row is held to it'
 
 
-def test_but_a_blocked_rear_still_refuses_the_reverse_row():
-    """The other half: only the starting pose is excused. Steps 1.. are checked as
-    ever, so reverse into something really there is still inf."""
-    _, tail = _edge_samples()
-    behind = (tail[0] - 2 * _RES, tail[1])
-    standing, reverse = _score_rows(behind, back_step=_RES)
-    assert standing < float('inf'), 'nothing is touching the robot where it stands'
-    assert reverse == float('inf'), 'reverse drove into the obstacle behind it'
-
-
 def test_footprint_cells_cover_the_body_along_its_heading():
     """Rotated 90 deg: the body lies along +y, so a cell 0.25 m up is under it and
     one 0.25 m to the side is not."""
@@ -701,37 +442,6 @@ def test_footprint_cells_cover_the_body_along_its_heading():
     assert under[cell(0.0, 0.25)] and under[cell(0.0, -0.25)]
     assert not under[cell(0.25, 0.0)] and not under[cell(0.0, 0.4)]
     assert under.sum() == 12 * 6
-
-
-# --- arrival, as map_node fires it -----------------------------------------------
-
-def test_the_time_cost_arrives_on_the_tick_map_node_does():
-    """Closing on a target, the scorer's arrival lands on the first sample whose
-    camera pose is inside map_node's circles (RobotConfig.arrival_distance) at ARRIVE_M: nose
-    first, where the camera's circle leads, and tail first, where the control
-    centre's does."""
-    origin, resolution, dt = np.array([0.0, 0.0]), 0.1, 0.1
-    zeros = np.zeros((50, 50))
-    target = np.array([3.0, 2.5])
-    centres = np.linspace(1.0, 3.0, 41)
-    cam = ROBOT_CONFIG.cam_offset_3d
-    for heading in (0.0, np.pi):
-        traj = np.array([[_pose_facing(x, 2.5, heading) for x in centres]])
-        arrive_t = score_trajectories_by_ESDF(
-            traj, np.full((50, 50), 5.0, dtype=np.float32), zeros, zeros, zeros, origin,
-            resolution, 0.1, *ROBOT_CONFIG.collision_footprint(), target[0], target[1],
-            float(cam[0]), float(cam[1]), float(cam[2]), ARRIVE_M, 1, 1, 0.5, False, dt)[5][0]
-        c, s = np.cos(heading), np.sin(heading)
-        R = np.array([[s, 0.0, c], [-c, 0.0, s], [0.0, -1.0, 0.0]])
-        first = None
-        for i, x in enumerate(centres[1:], start=1):
-            T = np.eye(4)
-            T[:3, :3] = R
-            T[:3, 3] = np.array([x, 2.5, 0.0]) + R @ cam
-            if ROBOT_CONFIG.arrival_distance(T, target) < ARRIVE_M:
-                first = i
-                break
-        assert first is not None and abs(arrive_t - first * dt) < 1e-9, heading
 
 
 def test_the_route_left_at_a_point_is_from_its_nearest_route_point():
@@ -774,51 +484,10 @@ def _three(scale):
     return tuple(scale) if isinstance(scale, tuple) else (scale, scale, scale)
 
 
-def _planning_sees(monkeypatch, scale):
-    """planning_node's ROBOT_CONFIG as _BODY at `scale` (one factor or front, rear,
-    width): what the shipped methods read."""
-    import tinynav.core.planning_node as planning_node
-    monkeypatch.setattr(planning_node, 'ROBOT_CONFIG', replace(_BODY, footprint_scale=_three(scale)))
-
-
-def test_at_scale_one_the_lattice_is_the_bodys():
-    """The default changes nothing: the same samples, bit for bit, as before the scale."""
-    a = footprint_lattice(*ROBOT_CONFIG.footprint_from_control(), ROBOT_CONFIG.safety_radius)
-    b = footprint_lattice(*replace(ROBOT_CONFIG, footprint_scale=(1.0, 1.0, 1.0)).collision_footprint(),
-                          ROBOT_CONFIG.safety_radius)
-    assert all(np.array_equal(x, y) for x, y in zip(a, b))
-
-
-def test_a_scale_shrinks_the_lattice_and_keeps_its_pitch():
-    """0.8 spans 0.8 of the body each way, and the pitch is still safety_radius's, so the
-    smaller outline is covered as densely as the body was."""
-    for front, rear, width in ((1.0, 1.0, 1.0), (0.8, 0.8, 0.8), (0.5, 0.5, 0.5),
-                               (1.0, 1.0, 0.6), (0.9, 0.6, 1.0)):
-        fl, rl, hw = replace(_BODY, footprint_scale=(front, rear, width)).collision_footprint()
-        off_fwd, off_lat = footprint_lattice(fl, rl, hw, _BODY.safety_radius)
-        assert np.isclose(off_fwd.max(), front * 0.42) and np.isclose(off_fwd.min(), -rear * 0.42)
-        assert np.isclose(off_lat.max(), width * 0.18) and np.isclose(off_lat.min(), -width * 0.18)
-        assert (off_fwd[0], off_lat[0]) == (0.0, 0.0)
-        samples = np.stack([off_fwd, off_lat], axis=1)
-        grid = np.stack(np.meshgrid(np.linspace(-rl, fl, 41), np.linspace(-hw, hw, 41)), -1).reshape(-1, 2)
-        worst = np.linalg.norm(grid[:, None] - samples[None], axis=2).min(axis=1).max()
-        assert worst <= _BODY.safety_radius + 1e-9, ((front, rear, width), worst)
-
-
-def test_at_0_8_an_obstacle_on_the_body_edge_no_longer_vetoes_standing(monkeypatch):
-    """The scorer's collision is the scaled lattice: an obstacle cell on the body's nose
-    corner is a collision at 1.0 and clearance (here past safety_radius) at 0.8."""
-    _planning_sees(monkeypatch, 1.0)
-    assert _score_rows((0.42, -0.18), back_step=_RES)[0] == float('inf')
-    _planning_sees(monkeypatch, 0.8)
-    assert _score_rows((0.42, -0.18), back_step=_RES)[0] == 0.0
-
-
 def test_planning_reads_the_body_footprint_only_to_log_it():
-    """Every collision use -- the lattice and scoring, the body hits, the front scan and
-    reverse gate, the strict-follow and around-obstacles widths, the decay under the
-    body -- goes through collision_footprint; the body's own numbers are only logged
-    next to it. ARRIVE_M is planned_arrival_radius, which stays the body's."""
+    """Every collision use -- the circles, the cells under the body, the strict-follow
+    width, the decay under the body -- goes through collision_footprint; the body's own
+    numbers are only logged next to it. ARRIVE_M is planned_arrival_radius, which stays the body's."""
     tree = ast.parse(open(os.path.join(os.path.dirname(__file__), '..', 'tinynav', 'core',
                                        'planning_node.py')).read())
     body = {'footprint_from_control', 'front_len', 'rear_len', 'half_width'}
@@ -938,10 +607,8 @@ def test_the_factors_in_use_go_out_every_second_unchanged_too(monkeypatch):
     assert logged == []
 
 
-def test_a_new_scale_reaches_the_checks_and_compiles_nothing(monkeypatch):
-    """SCAN's circles and their margin follow the node's outline from the switch, and the
-    njit scorer takes the outline as arguments: scoring at other factors adds no
-    specialisation, so a map's scale costs no recompile mid-run."""
+def test_a_new_scale_reaches_the_checks(monkeypatch):
+    """SCAN's circles and their margin follow the node's outline from the switch."""
     import tinynav.core.planning_node as planning_node
     from tinynav.core.robot_specs import circles_over
     node, _, _, _ = _scale_node(monkeypatch)
@@ -956,14 +623,6 @@ def test_a_new_scale_reaches_the_checks_and_compiles_nothing(monkeypatch):
             circles_over(0.42, 0.42, 0.18, _BODY.body_circles)[1] - 0.18))
         assert node._circle_margin() == pytest.approx(
             planning_node.ROBOT_CONFIG.scan_side_clearance - (r - 0.6 * 0.18))
-
-    nose_corner = (0.42, -0.18)
-    _planning_sees(monkeypatch, 1.0)
-    _score_rows(nose_corner, back_step=_RES)
-    compiled = len(score_trajectories_by_ESDF.signatures)
-    _planning_sees(monkeypatch, (0.9, 0.6, 0.8))
-    _score_rows(nose_corner, back_step=_RES)
-    assert len(score_trajectories_by_ESDF.signatures) == compiled
 
 
 def test_the_provider_declares_what_the_planner_reads():
@@ -989,31 +648,25 @@ def test_the_provider_declares_what_the_planner_reads():
 
 
 def test_what_the_body_stands_on_does_not_veto_moving_off_it():
-    """An obstacle under the rear corner: every row starts on it, so every row was inf
-    and the robot could not leave. Off the body, a row moving away is clear, and one
-    carrying the corner further into the obstacle still collides."""
+    """An obstacle under the rear corner. Off the body (sdf_off_the_body), standing and a
+    row moving away pass the gate's circle test, and one carrying the corner further into
+    the obstacle still collides."""
+    sb = pytest.importorskip('tinynav.tinynav_scan_bind')
+    from tinynav.core.robot_specs import circles_over
     fl, rl, hw = 0.55, 0.55, 0.225
     mask = np.zeros(_SHAPE, dtype=bool)
     for x in np.arange(-0.9, -0.45, _RES):           # a block behind the rear-right corner
         for y in np.arange(-0.6, -0.15, _RES):
             mask[_cell((x, y))] = True
-    esdf = distance_transform_edt(~mask).astype(np.float32) * _RES
-    off = esdf_off_the_body(mask, esdf, np.append(_ORIGIN, 0.0), _RES, (0.0, 0.0), (1.0, 0.0),
-                            fl, rl, hw)
-    q = matrix_to_quat(np.array([[0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]))
+    off = sdf_off_the_body(mask, np.append(_ORIGIN, 0.0), _RES, (0.0, 0.0), (1.0, 0.0), fl, rl, hw)
+    circ, r = circles_over(fl, rl, hw, 4)
 
-    def row(dx):
-        return [[dx * k, 0.0, 0.0, *q] for k in range(6)]
-    path_dist, remaining, route_heading = _flat_fields(_SHAPE)
-
-    def scores(e):
-        return score_trajectories_by_ESDF(np.array([row(0.0), row(0.1), row(-0.1)]), e,
-                                          path_dist, remaining, route_heading,
-                                          np.append(_ORIGIN, 0.0), _RES, 0.05, fl, rl, hw)[0]
-    assert all(s == float('inf') for s in scores(esdf)), 'the corner is on the obstacle'
-    still, away, deeper = scores(off)
-    assert still < float('inf') and away < float('inf')
-    assert deeper == float('inf'), 'backing further into it is still a collision'
+    def why(dx):
+        poses = np.c_[dx * np.arange(6), np.zeros(6), np.zeros(6)]
+        return sb.rows_clear(off, distance_to_unseen(np.zeros(_SHAPE, bool), _RES), float(_ORIGIN[0]),
+                             float(_ORIGIN[1]), _RES, poses, circ, r, 0.0)['why']
+    assert why(0.0) == '' and why(0.1) == ''
+    assert why(-0.1) == 'collides', 'backing further into it is still a collision'
 
 
 def test_the_body_off_nothing_leaves_the_map_as_it_is():

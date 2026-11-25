@@ -666,12 +666,10 @@ class NodeTest(unittest.TestCase):
         return (self.n.origin, RES, np.asarray(xy, float), np.array([np.cos(th), np.sin(th)]),
                 *ROBOT_CONFIG.footprint_from_control())
 
-    def _checks(self, mask, xy, th, target):
-        body = self._body(xy, th)
-        esdf = pn.esdf_off_the_body(mask, (distance_transform_edt(~mask) * RES).astype(np.float32),
-                                    *body) - pn.SCAN_FOOT_CLEARANCE_M
-        flat = np.zeros(SHAPE)
-        return (esdf, esdf, flat, flat, flat, np.asarray(target, float), False)
+    def _esdf(self, mask, xy, th):
+        """As the frame builds it: the footprint held SCAN_FOOT_CLEARANCE_M off the obstacles."""
+        return pn.esdf_off_the_body(mask, (distance_transform_edt(~mask) * RES).astype(np.float32),
+                                    *self._body(xy, th)) - pn.SCAN_FOOT_CLEARANCE_M
 
     def _gate(self, mask, xy, th):
         """(grid, unseen): _scan_refusal's grids for the body at `xy` facing `th` (rad), unrelieved."""
@@ -712,17 +710,8 @@ class NodeTest(unittest.TestCase):
         return max(2.5, 2.5 * length) if later else max(1.5, 1.5 * length)
 
     def _frame(self, mask, xy, th, target, now):
-        body = self._body(xy, th)
-        # As the frame builds them: the footprint held SCAN_FOOT_CLEARANCE_M off the obstacles.
-        esdf = pn.esdf_off_the_body(mask, (distance_transform_edt(~mask) * RES).astype(np.float32),
-                                    *body) - pn.SCAN_FOOT_CLEARANCE_M
-        behind = mask | self.n.unknown_cells()
-        esdf_back = pn.esdf_off_the_body(behind, (distance_transform_edt(~behind) * RES).astype(np.float32),
-                                         *body) - pn.SCAN_FOOT_CLEARANCE_M
-        flat = np.zeros(SHAPE)
-        checks = (esdf, esdf_back, flat, flat, flat, np.asarray(target, float), False)
-        return self.n._plan_scan(np.array([xy[0], xy[1], 0.0]), th, mask, body, np.asarray(target, float),
-                                 31, now, checks)
+        return self.n._plan_scan(np.array([xy[0], xy[1], 0.0]), th, mask, self._body(xy, th),
+                                 np.asarray(target, float), 31, now, self._esdf(mask, xy, th))
 
     def test_it_plans_round_the_box_and_drives_on_it(self):
         mask = _corridor()
@@ -1381,16 +1370,14 @@ class NodeTest(unittest.TestCase):
     def test_the_gate_reads_circles_not_the_footprint(self):
         # A wall 0.03 m off the body's side from x 0.6 on: the footprint clears it, the circles'
         # bulge past the side (radius less half-width, 0.07 m on a go2) does not.
-        _, _, half_w = self.n._collision_fp
+        front, rear, half_w = self.n._collision_fp
         self.assertGreater(self.n._circles[1] - half_w, 0.05)
         mask = _box(np.zeros(SHAPE, bool), 0.6, 8, half_w + 0.03, 3)
         row = self._straight(0.0, 1.0)
-        body = self._body([0.0, 0.0], 0.0)
-        esdf = pn.esdf_off_the_body(mask, (distance_transform_edt(~mask) * RES).astype(np.float32), *body)
-        flat = np.zeros(SHAPE)
-        lattice = self.n.score_trajectories(row, np.zeros((1, 3)), esdf, flat, flat, flat, np.zeros(3), False)
-        self.assertTrue(np.isfinite(lattice[0][0]))
-        grid = pn.sdf_off_the_body(mask, *body)
+        for q in row[0]:
+            self.assertFalse((mask & pn.footprint_cells(SHAPE, self.n.origin, RES, q[:2], np.array([1.0, 0.0]),
+                                                        front, rear, half_w)).any())
+        grid = pn.sdf_off_the_body(mask, *self._body([0.0, 0.0], 0.0))
         self.assertEqual(self.n._scan_refusal(row, 0.0, np.zeros(3), 0.0, grid, self._far(SHAPE))[0], 'collides')
 
     def _drive(self, mask, target, frames):
@@ -1452,11 +1439,36 @@ class NodeTest(unittest.TestCase):
         self._frame(mask, [0.0, 0.0], 0.0, target, 100.0)
         row, _, said, _ = self._frame(mask, [0.0, 0.0], 0.0, target, 100.1)
         self.assertTrue(said.startswith('plan'), said)
-        relieved, _ = self.n._scan_relief(mask, self._body([0.0, 0.0], 0.0),
-                                          self._checks(mask, [0.0, 0.0], 0.0, target))
+        relieved, _ = self.n._scan_relief(mask, self._body([0.0, 0.0], 0.0), self._esdf(mask, [0.0, 0.0], 0.0))
         self.assertIsNotNone(relieved)
         out = self._clear(row, relieved)
         self.assertTrue(out['ok'], out)
+
+    def test_a_target_behind_with_unseen_cells_under_the_rear_is_turned_to(self):
+        # The cells behind never seen, from under the rear circle on: the turn about is no
+        # backing, and the way on after it is nose first.
+        circ, r = self.n._circles
+        self.n.unknown_cells = lambda: _unseen_behind(float(circ[:, 0].min() - r) + 0.15)
+        saids = self._run(np.zeros(SHAPE, bool), [-1.5, 0.0], 100.0, 100.4)
+        for said in saids:
+            self.assertTrue(said.startswith(('turn first', 'plan', 'commit')), saids)
+
+    def test_the_rows_as_driven_round_a_bend_are_not_backing(self):
+        # Turning to a trajectory that leaves to the left, and one bending left 90 deg: the
+        # controller translates with up to SCAN_HEADING_THRESHOLD of heading error, which may
+        # not read as sideways onto the unseen cells right behind the robot.
+        circ, r = self.n._circles
+        unseen = _unseen_behind(float(circ[:, 0].min() - r) - 0.05)
+        grid = pn.sdf_off_the_body(np.zeros(SHAPE, bool), *self._body([0.0, 0.0], 0.0))
+        for ctrl in ([[0.0, 0.0]] * 3 + [[0.0, 0.3], [0.0, 0.7], [0.0, 1.0]] + [[0.0, 1.0]] * 2,
+                     [[0.0, 0.0]] * 3 + [[0.3, 0.0], [0.5, 0.2], [0.5, 0.5], [0.5, 0.9]] + [[0.5, 0.9]] * 2):
+            ctrl = np.array(ctrl)
+            row, turn, _ = self.n._scan_rows(dict(ctrl=ctrl, ts=1.0, duration=float(len(ctrl) - 3)), 0.0,
+                                             np.zeros(3), 0.0, 31)
+            driven = self.n._scan_executed(row, 0.0)
+            self.assertTrue(self._clear(driven, grid, unseen)['ok'], self._clear(driven, grid, unseen))
+            self.assertIsNone(self.n._scan_refusal(row, turn, np.zeros(3), 0.0, grid,
+                                                   pn.distance_to_unseen(unseen, RES))[0])
 
 
 

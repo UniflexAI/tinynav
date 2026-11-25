@@ -257,225 +257,6 @@ def heading_of_pose7(pose7):
     return np.arctan2(2.0 * (qy * qz - qw * qx), 2.0 * (qx * qz + qw * qy))
 
 
-@njit(cache=True, nogil=True)
-def angle_between(a, b):
-    """|a - b| folded into [0, pi]. `math_utils.wrap_angle` in njit form."""
-    d = a - b
-    return abs(np.arctan2(np.sin(d), np.cos(d)))
-
-
-@njit(cache=True, nogil=True)
-def footprint_lattice(front_len, rear_len, half_w, safety_radius):
-    """Body-frame (forward, left) offsets covering the footprint, centre first.
-
-    **Five points -- centre plus corners -- leave a hole where it hurts most.** On a
-    b2 (0.80 x 0.30 m) the middle of the front edge sits 0.15 m from either front
-    corner, so an obstacle touching the robot's nose would read min ESDF 0.15 m: above
-    safety_radius, scored 0.0, open space.
-
-    A lattice of pitch (dx, dy) leaves every footprint point within
-    sqrt((dx/2)^2 + (dy/2)^2) of a sample, so pitch <= safety_radius*sqrt(2) makes
-    "every sample clears safety_radius" a proof that the whole footprint does. The
-    pitch follows from safety_radius; it is not a knob.
-    """
-    pitch = safety_radius * np.sqrt(2.0)
-    n_long = int(np.ceil((front_len + rear_len) / pitch)) + 1
-    n_lat = int(np.ceil((2.0 * half_w) / pitch)) + 1
-    if n_long < 2:
-        n_long = 2
-    if n_lat < 2:
-        n_lat = 2
-    fwd = np.empty(n_long * n_lat + 1, dtype=np.float64)
-    lat = np.empty(n_long * n_lat + 1, dtype=np.float64)
-    # Index 0 is the centre and stays the centre: the route lookups read it.
-    fwd[0] = 0.0
-    lat[0] = 0.0
-    n = 1
-    for a in range(n_long):
-        f = -rear_len + (front_len + rear_len) * a / (n_long - 1)
-        for b in range(n_lat):
-            l = -half_w + (2.0 * half_w) * b / (n_lat - 1)
-            if f == 0.0 and l == 0.0:
-                continue                      # already sample 0
-            fwd[n] = f
-            lat[n] = l
-            n += 1
-    return fwd[:n], lat[:n]
-
-
-@njit(cache=True, nogil=True)
-def score_trajectories_by_ESDF(trajectories, ESDF_map, path_dist_map, remaining_map,
-                                route_heading_map, origin, resolution, safety_radius=0.1,
-                                front_len=0.35, rear_len=0.35, half_w=0.15,
-                                target_x=0.0, target_y=0.0, cam_x=0.0, cam_y=0.0, cam_z=0.0,
-                                arrive_m=0.0, arrive_ticks=2, tick_steps=5, band=0.5,
-                                has_route=True, dt=0.1):
-    """
-    Score trajectories by ESDF clearance over the footprint, sampled on a lattice fine
-    enough that no obstacle can hide between the samples (see below), plus two lookups
-    against the global route (path_dist_map, remaining_map -- see build_route_fields),
-    which share ESDF_map's shape, origin and resolution.
-    :return: per trajectory, the obstacle score (inf on collision), the step index of the
-             minimum clearance, the worst (max) distance from the trajectory center to the
-             route over the whole trajectory, the route arc length still ahead of its end
-             cell, and how far its end heading is from the route's own direction there;
-             then for the time cost: when map_node's arrival would fire (inf if it does
-             not), and at the end the distance from the route, the heading off the bearing
-             to the target, and the xy distance to it. Arrival is the target inside
-             `arrive_m` of the camera (`cam_*`, the body offset of
-             camera_to_robot_center) or of the control centre, where the route has run
-             out, for `arrive_ticks` samples `tick_steps` apart.
-    """
-    scores = []
-    occ_points = []
-    path_costs = []
-    end_heading_errs = []
-    end_remainings = []
-    arrive_ts = []
-    end_devs = []
-    end_goal_errs = []
-    end_goal_dxys = []
-    ESDF_rows, ESDF_cols = ESDF_map.shape
-
-    off_fwd, off_lat = footprint_lattice(front_len, rear_len, half_w, safety_radius)
-    n_samp = len(off_fwd)
-
-    for t in range(len(trajectories)):
-        traj = trajectories[t]
-        min_dist_for_traj = float('inf')
-        closest_step_for_traj = -1
-        path_cost_max = 0.0
-        path_cost_n = 0
-        traveled_arc = 0.0
-        start_remaining = 1e3
-        start_x_img = int((traj[0, 0] - origin[0]) / resolution)
-        start_y_img = int((traj[0, 1] - origin[1]) / resolution)
-        if 0 <= start_x_img < ESDF_rows and 0 <= start_y_img < ESDF_cols:
-            start_remaining = float(remaining_map[start_x_img, start_y_img])
-        arrive_t = np.inf
-        inside_n = 0
-
-        for i in range(len(traj)):
-            x_world, y_world = traj[i, 0], traj[i, 1]
-            if i > 0:
-                dx = x_world - traj[i - 1, 0]
-                dy = y_world - traj[i - 1, 1]
-                traveled_arc += (dx * dx + dy * dy) ** 0.5
-            qx, qy, qz, qw = traj[i, 3], traj[i, 4], traj[i, 5], traj[i, 6]
-
-            # world XY forward from quaternion (body +Z forward)
-            fwd_x = 2.0 * (qx * qz + qw * qy)
-            fwd_y = 2.0 * (qy * qz - qw * qx)
-            n = (fwd_x * fwd_x + fwd_y * fwd_y) ** 0.5
-            if n > 1e-6:
-                fwd_x /= n
-                fwd_y /= n
-            else:
-                fwd_x, fwd_y = 1.0, 0.0
-            left_x = -fwd_y
-            left_y = fwd_x
-
-            # A held pose (a row padded to the longest, _hold_to) reads what the step
-            # before it did, so its footprint is not read again.
-            held = (i > 0 and x_world == traj[i - 1, 0] and y_world == traj[i - 1, 1]
-                    and qx == traj[i - 1, 3] and qy == traj[i - 1, 4]
-                    and qz == traj[i - 1, 5] and qw == traj[i - 1, 6])
-            for k in range(0 if held else n_samp):
-                cx = x_world + fwd_x * off_fwd[k] + left_x * off_lat[k]
-                cy = y_world + fwd_y * off_fwd[k] + left_y * off_lat[k]
-                x_img = int((cx - origin[0]) / resolution)
-                y_img = int((cy - origin[1]) / resolution)
-                if 0 <= x_img < ESDF_rows and 0 <= y_img < ESDF_cols:
-                    dist = ESDF_map[x_img, y_img]
-                    if dist < min_dist_for_traj:
-                        min_dist_for_traj = dist
-                        closest_step_for_traj = i
-                    if k == 0:  # route adherence is measured on the center only
-                        center_path_dist = float(path_dist_map[x_img, y_img])
-                        if center_path_dist > path_cost_max:
-                            path_cost_max = center_path_dist
-                        path_cost_n += 1
-
-            if arrive_m > 0.0 and i > 0 and i % tick_steps == 0 and arrive_t == np.inf:
-                xi = int((x_world - origin[0]) / resolution)
-                yi = int((y_world - origin[1]) / resolution)
-                rem = 1e3
-                if 0 <= xi < ESDF_rows and 0 <= yi < ESDF_cols:
-                    rem = float(remaining_map[xi, yi])
-                if start_remaining < 1e3:
-                    rem = max(rem, start_remaining - traveled_arc)
-                cam_dx = (x_world + (1.0 - 2.0 * (qy * qy + qz * qz)) * cam_x
-                          + 2.0 * (qx * qy - qz * qw) * cam_y + 2.0 * (qx * qz + qy * qw) * cam_z
-                          - target_x)
-                cam_dy = (y_world + 2.0 * (qx * qy + qz * qw) * cam_x
-                          + (1.0 - 2.0 * (qx * qx + qz * qz)) * cam_y + 2.0 * (qy * qz - qx * qw) * cam_z
-                          - target_y)
-                r2 = arrive_m * arrive_m
-                if ((cam_dx * cam_dx + cam_dy * cam_dy < r2
-                     or (x_world - target_x) ** 2 + (y_world - target_y) ** 2 < r2)
-                        and (not has_route or rem <= band)):
-                    inside_n += 1
-                    if inside_n >= arrive_ticks:
-                        arrive_t = i * dt
-                else:
-                    inside_n = 0
-
-        if path_cost_n > 0:
-            path_costs.append(path_cost_max)
-        else:
-            path_costs.append(1e3)  # the whole trajectory left the grid
-
-        end_x_img = int((traj[-1, 0] - origin[0]) / resolution)
-        end_y_img = int((traj[-1, 1] - origin[1]) / resolution)
-        if 0 <= end_x_img < ESDF_rows and 0 <= end_y_img < ESDF_cols:
-            end_remaining = float(remaining_map[end_x_img, end_y_img])
-        else:
-            end_remaining = 1e3
-
-        # How far the trajectory ends up pointing from the way the route runs there.
-        # Measured at the end cell, on the same body-+z-forward convention the rest of
-        # this file uses. 0 when the end left the grid: an off-grid end is already
-        # punished through path_cost/remaining, and a heading against a route we cannot
-        # look up would be a number invented from nothing.
-        end_heading_err = 0.0
-        if 0 <= end_x_img < ESDF_rows and 0 <= end_y_img < ESDF_cols:
-            end_heading_err = angle_between(heading_of_pose7(traj[-1]),
-                                            route_heading_map[end_x_img, end_y_img])
-        end_heading_errs.append(end_heading_err)
-        if start_remaining < 1e3:
-            end_remaining = max(end_remaining, start_remaining - traveled_arc)
-        end_remainings.append(end_remaining)
-        arrive_ts.append(arrive_t)
-        end_dev = 1e3
-        if 0 <= end_x_img < ESDF_rows and 0 <= end_y_img < ESDF_cols:
-            end_dev = float(path_dist_map[end_x_img, end_y_img])
-        end_devs.append(end_dev)
-        to_x = target_x - traj[-1, 0]
-        to_y = target_y - traj[-1, 1]
-        end_goal_errs.append(angle_between(np.arctan2(to_y, to_x), heading_of_pose7(traj[-1])))
-        end_goal_dxys.append((to_x * to_x + to_y * to_y) ** 0.5)
-
-        if min_dist_for_traj < 1e-3:  # collision
-            scores.append(float('inf'))
-        elif min_dist_for_traj != float('inf'):
-            if min_dist_for_traj > safety_radius:
-                scores.append(0.0)
-            else:
-                max_steps = len(traj)
-                decay_factor = (max_steps - closest_step_for_traj) / max_steps
-                # Zeroed at safety_radius so the term is CONTINUOUS across the margin.
-                # A bare 1/d steps from 0 to ~1/safety_radius there, and that step outweighs
-                # every other term -- a cell flickering at the margin decides the pick.
-                base_score = (1.0 / (min_dist_for_traj + 1e-3)
-                              - 1.0 / (safety_radius + 1e-3))
-                scores.append(decay_factor * base_score)
-        else:
-            scores.append(0.0)
-        occ_points.append(closest_step_for_traj)
-    return (scores, occ_points, path_costs, end_remainings, end_heading_errs,
-            arrive_ts, end_devs, end_goal_errs, end_goal_dxys)
-
-
 _FOOTPRINT_LAST = [None, None]
 
 
@@ -553,15 +334,14 @@ def esdf_off_the_body(obstacle_mask, ESDF_map, origin, resolution, center_xy, fw
     """ESDF_map, or, when the body already stands on obstacle cells, the ESDF with
     those cells taken out.
 
-    **What the body already stands on cannot veto every way off it.** One footprint
-    sample on an obstacle cell at the pose every candidate starts from makes every row
-    inf -- standing, turning and backing alike -- so the planner stops exactly when it
-    has to choose a way out, and stays stopped. That happens whenever the body is
-    inside an obstacle's skirt: something it has just passed, or a ghost in the grid.
-    With those cells out, a row that carries the body onto any other obstacle cell
-    still collides, so it can move off or along what it stands on, never further in.
-    The rectangle is grown by a cell: footprint_lattice's edge samples can fall in a
-    cell whose centre lies outside it.
+    **What the body already stands on cannot veto every way off it.** An obstacle cell
+    under the pose every candidate starts from refuses every row -- standing, turning and
+    backing alike -- so the planner stops exactly when it has to choose a way out, and
+    stays stopped. That happens whenever the body is inside an obstacle's skirt:
+    something it has just passed, or a ghost in the grid. With those cells out, a row
+    that carries the body onto any other obstacle cell still collides, so it can move off
+    or along what it stands on, never further in. The rectangle is grown by a cell: an
+    edge of the body can fall in a cell whose centre lies outside it.
     """
     under = obstacle_mask & footprint_cells(
         obstacle_mask.shape, origin, resolution, center_xy, fwd_xy,
@@ -1337,9 +1117,9 @@ class PlanningNode(Node):
     def _use_footprint_scale(self, scale):
         """Check collision over the body times `scale` (front, rear, width). The outline
         and its circles are computed here, once per change: SCAN's body, its circles and
-        their margin, the scorer, strict follow's half-width and the cells cleared under
-        the body all read _collision_fp / _circles each frame, and SCAN and the njit scorer
-        take them as arguments, so nothing is rebuilt or recompiled."""
+        their margins, strict follow's half-width and the cells cleared under the body all
+        read _collision_fp / _circles each frame, and SCAN takes them as arguments, so
+        nothing is rebuilt."""
         self._footprint_scale_in_use = tuple(float(f) for f in scale)
         self._collision_fp = replace(ROBOT_CONFIG, footprint_scale=self._footprint_scale_in_use
                                      ).collision_footprint()
@@ -1386,12 +1166,6 @@ class PlanningNode(Node):
         poses = np.concatenate([trajectories[i][::self.PATH_POSE_STRIDE] for i in indices])
         self._path_msg = path_of(poses, header, getattr(self, '_path_msg', None))
         self.path_pub.publish(self._path_msg)
-
-    def _no_route_fields(self, shape):
-        """build_route_fields' maps for no route, for `shape`; built once."""
-        if getattr(self, '_no_route', None) is None or self._no_route[0].shape != tuple(shape):
-            self._no_route = build_route_fields([], shape, self.origin, self.resolution)
-        return self._no_route
 
     def _route_in_world(self):
         """The cached global route (map frame) transformed into this node's world/odom
@@ -1531,7 +1305,7 @@ class PlanningNode(Node):
         return self._cols
 
     def _scan_frame(self, header, T, init_p, obstacle_mask, body, target, route_blocked, rem_here, has_route,
-                    follow, checks):
+                    follow, esdf):
         """The frame once the maps are built: the trajectory to drive (_plan_scan), or standing
         still -- the route blocked, or arrived -- published, logged, and sent to the gate topic."""
         now = header.stamp.sec + header.stamp.nanosec * 1e-9
@@ -1551,7 +1325,7 @@ class PlanningNode(Node):
         else:
             with Timer(text="[scan] Elapsed time: {milliseconds:.0f} ms"):
                 row, p, said, stopped = self._plan_scan(init_p, theta0, obstacle_mask, body, target, n, now,
-                                                        checks)
+                                                        esdf)
             said = 'scan=' + said
         if stopped:
             # The words log counters read a standstill by.
@@ -1638,6 +1412,7 @@ class PlanningNode(Node):
                                         np.c_[rows[0, :, :2], heading_of_pose7(rows[0].T)], circ, circ_r,
                                         self._gate_margin())
             return out['why'] or None
+        faced = row
         if abs(turn) > SCAN_TURN_CHECK_RAD:
             # A B2's body sweeps 0.6 m about its centre: the turn is checked as rows of its own.
             angles = theta0 + np.linspace(0.0, turn, max(2, int(np.ceil(abs(turn) / 0.1)) + 1))
@@ -1648,8 +1423,13 @@ class PlanningNode(Node):
             tp = np.array([[0.0, np.sign(turn), np.sign(turn)]])
             if self.mover_costs(spin, tp, np.ones(1, dtype=bool))[0][0]:
                 return 'turn movers', p
-        driven = self._scan_executed(row, theta0)
-        for rows in (row, driven):
+            # The turn being the spin's, the rows are judged from the turned pose, as the
+            # controller turns to it before it goes: from the robot's, a turn about and a few mm
+            # on read as backing.
+            faced = row.copy()
+            faced[0, 0] = pose7_from(row[0, :1, :2], [theta0 + turn], row[0, 0, 2])[0]
+        driven = self._scan_executed(faced, theta0)
+        for rows in (faced, driven):
             refusal = why(rows)
             if refusal:
                 return refusal, p
@@ -1695,14 +1475,13 @@ class PlanningNode(Node):
         centres, radii = self._mover_forecast(times)
         return times, np.ascontiguousarray(centres, dtype=np.float64), np.ascontiguousarray(radii, dtype=np.float64)
 
-    def _scan_relief(self, obstacle_mask, body, checks):
+    def _scan_relief(self, obstacle_mask, body, esdf):
         """(sdf, way_sdf) where the body stands pressed into what it is held to: the planner's
         signed distance raised by its circles' own shortfall of _circle_margin() (start_relief),
         which the gate (_scan_refusal) reads too, and the same raised by the cap itself, for the
         A* way (reach) alone: a long body leaving a wall it lies along swings its tail in first,
         which the trajectory may do by a little and an eight-way grid search only by a lot.
-        None, None otherwise. `checks` are _plan_scan's: checks[0] is the distance off the
-        obstacles less SCAN_FOOT_CLEARANCE_M.
+        None, None otherwise. `esdf` is _plan_scan's.
 
         **Only a body stood still is relieved**, and only until it is clear: one driving past an
         obstacle within its circles' bulge is also short, and relieved there it would trade the
@@ -1721,7 +1500,7 @@ class PlanningNode(Node):
             return i[inside], j[inside]
         # Pressed at all -- a circle short on the distance -- before any distance transform: most
         # frames are not.
-        if not (checks[0][cells(circles)] + SCAN_FOOT_CLEARANCE_M < circ_r + self._circle_margin() + res).any():
+        if not (esdf[cells(circles)] + SCAN_FOOT_CLEARANCE_M < circ_r + self._circle_margin() + res).any():
             self._scan_raised = {}
             return None, None
         if not self._scan_raised and self._scan_still is None:
@@ -2094,7 +1873,7 @@ class PlanningNode(Node):
                 return np.asarray(r['point'], float), r['way'], r.get('turns', [])
         return None
 
-    def _plan_scan(self, init_p, theta0, obstacle_mask, body, target, num_steps, now, checks):
+    def _plan_scan(self, init_p, theta0, obstacle_mask, body, target, num_steps, now, esdf):
         """(rows (1, num_steps, 7), params (1, 3), what happened, stopped): the planner's
         trajectory, SCAN-Planner's FSM over tinynav_scan_bind.plan. In order: a frame stood
         like the last one, answered as it was (SCAN_STOOD_REPLAN_S); a move under way (a
@@ -2112,8 +1891,8 @@ class PlanningNode(Node):
         still. A standstill makes room for the turn to the target at most SCAN_AIM_MOVES times,
         and is written out SCAN_DUMP_AFTER_S into it. A body pressed into its clearance is held
         to no more than it starts with (_scan_relief). Every check is the gate (_scan_refusal) on
-        the grid planned on this frame. `checks` are the frame's maps, checks[0] the distance off
-        `obstacle_mask` less SCAN_FOOT_CLEARANCE_M."""
+        the grid planned on this frame. `esdf` is the distance off `obstacle_mask`, the cells under
+        the body taken out (esdf_off_the_body), less SCAN_FOOT_CLEARANCE_M."""
         n = num_steps
         self._scan_target = target
         e = self._escape
@@ -2131,11 +1910,11 @@ class PlanningNode(Node):
             self._scan_stood = stood
             self._scan_dense = stood['out'][0]
             return stood['out']
-        relieved, way_sdf = self._scan_relief(obstacle_mask, body, checks)
+        relieved, way_sdf = self._scan_relief(obstacle_mask, body, esdf)
         # The obstacles alone: the tracked movers are the movers' term's (FAPP's), forecast in time.
-        # checks[0] is the distance less SCAN_FOOT_CLEARANCE_M: the distance is that plus it.
+        # esdf is the distance less SCAN_FOOT_CLEARANCE_M: the distance is that plus it.
         sdf = relieved if relieved is not None else sdf_off_the_body(
-            obstacle_mask, *body, outside=checks[0] + SCAN_FOOT_CLEARANCE_M)
+            obstacle_mask, *body, outside=esdf + SCAN_FOOT_CLEARANCE_M)
         unseen = distance_to_unseen(self.unknown_cells(), self.resolution)
         if self._scan_back is not None:
             t0, rows, what = self._scan_back
@@ -2445,34 +2224,6 @@ class PlanningNode(Node):
         standing in it."""
         return self._obstacles_undilated if SCAN_UNDILATED else obstacle_mask
 
-    def score_trajectories(self, trajectories, params, ESDF_map, path_dist_map, remaining_map,
-                           route_heading_map, target, has_route):
-        """score_trajectories_by_ESDF's columns, as arrays."""
-        front_len, rear_len, half_w = self._collision_fp
-        cam = ROBOT_CONFIG.cam_offset_3d
-
-        def score(trajs):
-            return score_trajectories_by_ESDF(
-                np.ascontiguousarray(trajs), ESDF_map, path_dist_map, remaining_map,
-                route_heading_map, self.origin, self.resolution, ROBOT_CONFIG.safety_radius,
-                front_len, rear_len, half_w, float(target[0]), float(target[1]),
-                float(cam[0]), float(cam[1]), float(cam[2]), ARRIVE_M, ARRIVE_TICKS,
-                int(round(ARRIVE_TICK_S / self._traj_dt)), self.route_terminal_band,
-                bool(has_route), self._traj_dt,
-            )
-
-        cols = [np.array(c, dtype=float) for c in score(trajectories)]
-        # **The pose every candidate starts from is not a choice any of them made.** One
-        # footprint sample on an obstacle cell there makes every row inf, reverse included,
-        # so the scores stop saying which way is out exactly when that is the question. The
-        # reverse rows are scored on the trajectory minus that first pose; steps 1.. are
-        # checked as ever, so a rear that really is blocked is still inf and still refused.
-        back = np.flatnonzero(params[:, 0] < 0.0)
-        if len(back) and trajectories.shape[1] > 1:
-            for col, moved in zip(cols, score(trajectories[back][:, 1:])):
-                col[back] = moved
-        return cols
-
     def _on_depth(self, msg):
         st = msg.header.stamp
         with self._inputs:
@@ -2537,11 +2288,9 @@ class PlanningNode(Node):
             mask[np.ix_((xs >= -rear - 0.35) & (xs <= -rear - 0.1), (ys >= -0.4) & (ys <= 0.2))] = True
             body = (self.origin, res, np.zeros(2), np.array([1.0, 0.0]), front, rear, half_w)
             esdf = esdf_off_the_body(mask, edt(~mask) * res, *body) - SCAN_FOOT_CLEARANCE_M
-            flat = np.zeros(shape)
             target = np.array([-2.0, -0.8, 0.0])
-            checks = (esdf, esdf, flat, flat, flat, target, False)
             for k in range(30):
-                self._plan_scan(np.zeros(3), 0.0, mask, body, target, PLAN_STEPS, 0.1 * k, checks)
+                self._plan_scan(np.zeros(3), 0.0, mask, body, target, PLAN_STEPS, 0.1 * k, esdf)
         finally:
             for k in ('unknown_cells', 'dynamic_cells'):
                 vars(self).pop(k, None)
@@ -2620,17 +2369,15 @@ class PlanningNode(Node):
                          and self._signal_fresh(self._strict_follow_stamp_ns, self._strict_follow_ttl_ns)
                          and self._signal_fresh(self._stop_stamp_ns, self._strict_follow_ttl_ns))
             if strict_on:
-                path_dist_map, remaining_map, route_heading_map, has_route = build_route_fields(
+                path_dist_map, remaining_map, _, has_route = build_route_fields(
                     route_xy if route_xy is not None else [], ESDF_map.shape, self.origin, self.resolution,
                 )
                 xi, yi = ((init_p[:2] - self.origin[:2]) / self.resolution).astype(int)
                 rem_here = (remaining_map[xi, yi] if 0 <= xi < remaining_map.shape[0]
                             and 0 <= yi < remaining_map.shape[1] else 1e3)
             else:
-                # The fields serve strict follow only: the checks take the obstacle column of
-                # score_trajectories alone. Where the robot is on the route is read off the
-                # route itself.
-                path_dist_map, remaining_map, route_heading_map, _ = self._no_route_fields(ESDF_map.shape)
+                # The fields serve strict follow only. Where the robot is on the route is read
+                # off the route itself.
                 has_route = route_on_grid(route_xy, ESDF_map.shape, self.origin, self.resolution)
                 rem_here = route_left_at(route_xy, init_p[:2]) if has_route else 1e3
             _, _, half_w = self._collision_fp
@@ -2661,26 +2408,12 @@ class PlanningNode(Node):
             body = (self.origin, self.resolution, init_p[:2],
                     fwd[:2] / max(float(np.hypot(fwd[0], fwd[1])), 1e-6),
                     *self._collision_fp)
-            # SCAN_UNDILATED plans and checks on the undilated obstacles, the footprint held
-            # SCAN_FOOT_CLEARANCE_M off them: the distances less that, so the checks' "in an
-            # obstacle cell" is "closer than that".
+            # SCAN_UNDILATED plans on the undilated obstacles, the footprint held
+            # SCAN_FOOT_CLEARANCE_M off them: the distance less that (_plan_scan).
             plan_mask = self._plan_mask(obstacle_mask)
-            ESDF_map = esdf_off_the_body(plan_mask, ESDF_map, *body) - SCAN_FOOT_CLEARANCE_M
-            # **Backing goes only where the camera has been.** It backs into what the camera
-            # faces away from, so a cell nothing has been seen in is not free to it. Turns are
-            # not held to this: their corners always sweep where the camera is not looking,
-            # and a robot that has not yet looked round could not turn at all.
-            ESDF_back = None
-            unknown = self.unknown_cells()
-            if unknown.any():
-                behind = plan_mask | unknown
-                ESDF_back = esdf_off_the_body(
-                    behind, edt(~behind) * self.resolution,
-                    *body) - SCAN_FOOT_CLEARANCE_M
+            esdf = esdf_off_the_body(plan_mask, ESDF_map, *body) - SCAN_FOOT_CLEARANCE_M
             self._scan_frame(depth_msg.header, T, init_p, plan_mask, body, target, route_blocked, rem_here,
-                             has_route, follow,
-                             (ESDF_map, ESDF_back, path_dist_map, remaining_map, route_heading_map,
-                              target, has_route))
+                             has_route, follow, esdf)
 
 
 def main(args=None):
