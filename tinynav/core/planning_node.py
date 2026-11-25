@@ -486,7 +486,8 @@ SCAN_TURN_CHECK_RAD = 0.2
 #: The escape (tinynav_scan_bind.escape, _escape_step), the one way out of a standstill: from
 #: ESCAPE_AFTER_S (s) into one -- lasting while the robot stays within ESCAPE_EPISODE_M (m) of
 #: where it first stood and no plan is driven: at once as SCAN stands, a frame later for a body
-#: pressed into its clearance, the relieved grid (_scan_relief) SCAN's first --, a few forward,
+#: with a circle within one grid cell of its clearance (_scan_pressed), the relieved grid
+#: (_scan_relief) SCAN's first --, a few forward,
 #: back, sidestep and turn moves to where SCAN drives on are searched for within max(1.5 m,
 #: 1.5 body lengths), max(2.5 m, 2.5 body lengths) from the second round, and driven at
 #: SCAN_SPOT_SPEED. Where the search finds the start already free to go, it turns in place
@@ -1531,8 +1532,8 @@ class PlanningNode(Node):
         return times, np.ascontiguousarray(centres, dtype=np.float64), np.ascontiguousarray(radii, dtype=np.float64)
 
     def _scan_pressed(self, body, esdf):
-        """Whether a circle of the body is short of its radius and _circle_margin() on the
-        distance, to the cell. `body` and `esdf` are _plan_scan's."""
+        """Whether a circle of the body is within one grid cell (the resolution) of its radius and
+        _circle_margin() on the distance, or nearer. `body` and `esdf` are _plan_scan's."""
         origin, res, c, fwd = body[:4]
         circ, circ_r = self._circles
         circles = np.asarray(c[:2], float) + circ @ np.array([fwd[:2], [-fwd[1], fwd[0]]])
@@ -1951,8 +1952,9 @@ class PlanningNode(Node):
         way there (_scan_detour); where reach's way turns about within a body length, none,
         further on up to a turn sharper than a right angle --; tried again from random first
         guesses -- and checked; the driven one while it has a way to go and its first
-        SCAN_EMERGENCY_S pass the checks; the escape's next step (_escape_step), but on a
-        pressed body's first frame stood; standing still. A standstill is written out
+        SCAN_EMERGENCY_S pass the checks; the escape's next step (_escape_step), but on the
+        first frame stood of a body with a circle within one grid cell of its clearance
+        (_scan_pressed); standing still. A standstill is written out
         SCAN_DUMP_AFTER_S into it. A body pressed into its clearance is held
         to no more than it starts with (_scan_relief). Every check is the gate (_scan_refusal) on
         the grid planned on this frame. `esdf` is the distance off `obstacle_mask`, the cells under
