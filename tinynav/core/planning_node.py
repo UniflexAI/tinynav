@@ -715,11 +715,12 @@ SCAN_SPOT_SPEED = 0.3
 SCAN_SIDESTEP_M = (0.1, 0.2, 0.3, 0.4, 0.5)
 SCAN_SIDESTEP_CHECKS = 4
 SCAN_ESCAPE_WAIT_S = 0.5
-#: One standstill -- from the first frame with no plan to the next plan driven, or to the target
-#: moving SCAN_TARGET_MOVED_M -- makes room for the turn to the target, with no plan to make it
-#: for, at most SCAN_AIM_MOVES times: each move restarts the frames stood, and nothing else
-#: ends such moves. Moves for a plan's own refused turn, and back-offs, are not counted.
-SCAN_AIM_MOVES = 2
+#: With no plan to make it for, room is made for the turn to the target only where the body
+#: cannot turn all the way round (_scan_turns_round): with room all round, no step aside makes a
+#: way appear. One standstill -- from the first frame with no plan to the next plan driven, or to
+#: the target moving SCAN_TARGET_MOVED_M -- makes such moves at most SCAN_AIM_MOVES times (a
+#: step cut short, or short of where it was planned to end, takes another).
+SCAN_AIM_MOVES = 6
 #: SCAN_DUMP_AFTER_S (s) into a standstill, the planner's view is written once to the
 #: stuck_dump_dir parameter's directory (empty: none) as an .npz, to replay offline.
 SCAN_DUMP_AFTER_S = 3.0
@@ -1792,16 +1793,19 @@ class PlanningNode(Node):
                 if refusal is not None:
                     continue
                 there = np.r_[p, init_p[2]]
-                # All the way round as the rows are checked, and as reach holds the circles: a
-                # place reach still finds no way from would be stepped from again.
-                sdf = esdf + SCAN_FOOT_CLEARANCE_M
-                if (all(self._scan_free(sdf, p, theta0 + a) for a in np.linspace(0.0, 2 * np.pi, 36, endpoint=False))
-                        and self._scan_spin(there, theta0, 2 * np.pi, checks) is not None):
+                if self._scan_turns_round(there, theta0, checks):
                     return rows, f'sidestep ({name} {d:.2f} m)'
                 if fallback[0] is None and self._scan_refusal(rows[:, -1:].repeat(2, axis=1), turn, there,
                                                               theta0, *checks)[0] is None:
                     fallback = rows, f'sidestep ({name} {d:.2f} m)'
         return fallback
+
+    def _scan_turns_round(self, p, theta0, checks):
+        """Whether the body at `p` can turn all the way round: as the rows are checked, and as
+        reach holds the circles (else reach still finds no way from there, and it steps again)."""
+        sdf = checks[0] + SCAN_FOOT_CLEARANCE_M
+        return (all(self._scan_free(sdf, p[:2], theta0 + a) for a in np.linspace(0.0, 2 * np.pi, 36, endpoint=False))
+                and self._scan_spin(p, theta0, 2 * np.pi, checks) is not None)
 
     def _scan_spin(self, init_p, theta0, turn, checks):
         """(1, S, 7) rows turning by `turn` (rad) where the robot stands, when they pass the
@@ -2158,7 +2162,7 @@ class PlanningNode(Node):
             # that turn alone (turned to where no plan leads, it found none from there either).
             d = float(np.arctan2(aim[1] - init_p[1], aim[0] - init_p[0])) - theta0
             lead = float(np.arctan2(np.sin(d), np.cos(d)))
-            if abs(lead) > SCAN_TURN_CHECK_RAD:
+            if abs(lead) > SCAN_TURN_CHECK_RAD and not self._scan_turns_round(init_p, theta0, checks):
                 escape = self._scan_escape(init_p, theta0, lead, checks, now, n, spin=False, aim=True)
                 if escape is not None:
                     return escape

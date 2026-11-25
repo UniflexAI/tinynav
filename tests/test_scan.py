@@ -769,13 +769,21 @@ class NodeTest(unittest.TestCase):
         _, _, said, _ = self._frame(np.zeros(SHAPE, bool), [0.0, 0.0], 0.0, [1.0, 0.0], 100.0)
         self.assertIn('to turn', said)
 
+    def test_with_room_to_turn_round_no_room_is_made_for_the_turn_to_the_target(self):
+        # No plan, the target off the nose, room all round: stepping aside makes no way appear
+        # (each step would only restart the frames stood, for ever).
+        self._stub(None, plan=lambda *a, **k: dict(ok=False, reason='no'))
+        for k in range(60):
+            _, _, said, _ = self._frame(np.zeros(SHAPE, bool), [0.0, 0.0], 0.0, [-1.0, 1.0], 100.0 + 0.1 * k)
+            self.assertFalse(said.startswith(('turn spot', 'sidestep')), said)
+
     def test_room_made_for_the_turn_to_the_target_is_capped(self):
-        # No plan, the target off the nose: room is made for the turn to it, but not for ever
-        # (each move restarts the frames stood, so nothing else would end it).
+        # The rig's 15:15 scene, the robot not getting anywhere (the frames keep its pose).
+        mask, c, th, target = self._rig_1515()
         self._stub(None, plan=lambda *a, **k: dict(ok=False, reason='no'))
         started, prev = 0, ''
-        for k in range(200):
-            _, _, said, _ = self._frame(np.zeros(SHAPE, bool), [0.0, 0.0], 0.0, [-1.0, 1.0], 100.0 + 0.1 * k)
+        for k in range(300):
+            _, _, said, _ = self._frame(mask, c, th, target, 100.0 + 0.1 * k)
             head = said.split(' (')[0]
             if head != prev and head in ('turn spot', 'sidestep'):
                 started += 1
