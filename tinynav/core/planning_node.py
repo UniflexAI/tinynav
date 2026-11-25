@@ -515,7 +515,7 @@ def _footprint_cells(grid_xy_shape, origin, resolution, center_xy, fwd_xy, front
 
 
 #: How much of a reverse row has to be over cells the camera has seen: 0.5 s at the
-#: trajectories' 0.1 s step, 0.075 m at BACK_OFF_SPEED. The next plan asks again a tenth of a
+#: trajectories' 0.1 s step, 0.075 m at 0.15 m/s. The next plan asks again a tenth of a
 #: second later, so the robot backs as far as the seen floor goes and no further.
 REVERSE_SEEN_STEPS = 5
 
@@ -539,6 +539,19 @@ def distance_to_unseen(unknown, resolution):
     if not unknown.any():
         return np.full(unknown.shape, 1e3, np.float32)
     return edt(~unknown) * np.float32(resolution)
+
+
+def _escape_label(moves):
+    """The escape's moves, runs of one summed: 'back 0.20, left 0.10, turn -90'."""
+    runs = []
+    for mv in moves:
+        name = 'turn' if mv.startswith('turn') else mv
+        amount = (45 if mv == 'turn+' else -45) if name == 'turn' else 0.1
+        if runs and runs[-1][0] == name:
+            runs[-1][1] += amount
+        else:
+            runs.append([name, amount])
+    return ', '.join(f'{k} {a:+.0f}' if k == 'turn' else f'{k} {a:.2f}' for k, a in runs)
 
 
 def esdf_off_the_body(obstacle_mask, ESDF_map, origin, resolution, center_xy, fwd_xy,
@@ -613,12 +626,8 @@ def start_relief(sdf_off, sdf_plain, origin, resolution, center_xy, points, need
     return np.maximum(sdf_off, sdf_plain + raise_m * w).astype(np.float32), raise_m
 
 
-#: The clearance (m) the body's circles keep beyond a tracked mover's forecast disc; and how
-#: far (m) and how fast (m/s) a robot that has stood SCAN_BACK_AFTER_S backs straight off what
-#: it faces, to plan again from there.
+#: The clearance (m) the body's circles keep beyond a tracked mover's forecast disc.
 MOVER_MARGIN_M = 0.1
-BACK_OFF_M = 0.4
-BACK_OFF_SPEED = 0.15
 #: How often (s) the planner repeats that track_movers is on and no movers frame is coming.
 MOVERS_WARN_S = 10.0
 
@@ -691,9 +700,29 @@ SCAN_DETOUR_STEP_M = 0.25
 SCAN_DETOUR_TRIES = 2
 SCAN_LOOK_S = 0.8
 SCAN_TURN_CHECK_RAD = 0.2
-#: Stood still SCAN_BACK_AFTER_S (s), it backs straight off BACK_OFF_M at BACK_OFF_SPEED,
-#: on the seen cells, when that passes the checks: the trajectory itself never backs.
-SCAN_BACK_AFTER_S = 2.0
+#: The escape (tinynav_scan_bind.escape, _escape_step): ESCAPE_AFTER_S (s) into a standstill
+#: -- one lasting while the robot stays within ESCAPE_EPISODE_M (m) of where it first stood and
+#: no plan is driven; step 1's moves (_scan_escape) inside it do not end it, and stop being
+#: made --, a few forward, back, sidestep and turn moves to where SCAN drives on are searched
+#: for within max(1.5 m, 1.5 body lengths), max(2.5 m, 2.5 body lengths) from the second
+#: round, and driven at SCAN_SPOT_SPEED. A round fails when the search finds nothing, nothing it
+#: finds passes the checks, or the moves under way are refused more than ESCAPE_RESEARCHES
+#: times; stood again within ESCAPE_AGAIN_M (m) of the last escape's start or end, that one
+#: failed too. ESCAPE_ROUNDS failed, it gives up until the target moves SCAN_TARGET_MOVED_M or
+#: the robot gets ESCAPE_RESET_M (m) from where it did; that far from both ends of the last
+#: escape, the rounds start over. Blocked by unseen cells, it first turns toward them where it
+#: can and looks ESCAPE_LOOK_S (s), once a round. A search stops at ESCAPE_BUDGET_MS, at
+#: ESCAPE_MAX_EXPAND poses, or after ESCAPE_GOAL_CHECKS ways to the target looked for.
+ESCAPE_AFTER_S = 2.0
+ESCAPE_EPISODE_M = 0.3
+ESCAPE_RESET_M = 1.0
+ESCAPE_AGAIN_M = 0.5
+ESCAPE_ROUNDS = 3
+ESCAPE_RESEARCHES = 2
+ESCAPE_LOOK_S = 1.0
+ESCAPE_GOAL_CHECKS = 5
+ESCAPE_MAX_EXPAND = 30000
+ESCAPE_BUDGET_MS = 25.0
 #: A body that starts pressed into its clearance (start_relief): the raise fades over
 #: SCAN_RELIEF_M (m) past the body's reach; it is SCAN_RELIEF_SLACK_M (m) more than the
 #: shortfall -- room for the tail a long body swings in as it turns off a wall it lies along,
@@ -1121,6 +1150,7 @@ class PlanningNode(Node):
         # answer of the last frame stood (_plan_scan's reuse); where standstills are written.
         self._scan_escape_after = -np.inf
         self._scan_episode = None
+        self._escape = self._escape_said = None
         self._scan_target = None
         self._scan_stood = None
         self.declare_parameter('stuck_dump_dir', '')
@@ -1500,6 +1530,7 @@ class PlanningNode(Node):
         here_arrived = (ROBOT_CONFIG.arrival_distance(T, target) < ARRIVE_M
                         and (not has_route or rem_here <= self.route_terminal_band))
         stopped = False
+        self._escape_said = None
         if route_blocked or here_arrived:
             row = np.repeat(pose7_from(init_p[None, :2], [theta0], init_p[2])[None], n, axis=1)
             p, said = np.zeros((1, 3)), 'scan=stand (' + ('blocked' if route_blocked else 'arrived') + ')'
@@ -1533,6 +1564,7 @@ class PlanningNode(Node):
             'sel_vx': round(float(p[0, 0]), 3),
             'sel_omega': round(float(p[0, 1]), 3),
             'follow': follow,
+            **({'escape': self._escape_said} if self._escape_said else {}),
         })))
         self.publish_selected_path(row, [0], header)
         if self._scan_dense is not None:
@@ -1729,14 +1761,19 @@ class PlanningNode(Node):
         return (tuple(unrelieved_people(f) for f in fields) + tuple(checks[2:]),
                 unrelieved_people(sdf), unrelieved_people(way_sdf))
 
-    def _scan_standstill(self, now):
-        """The standstill under way (since, moves made, the target, whether written), begun at
-        `now` when there is none or its target has moved SCAN_TARGET_MOVED_M."""
+    def _scan_standstill(self, now, xy=None):
+        """The standstill under way (since, where, moves made, the target, whether written), begun
+        at `now` when there is none, its target has moved SCAN_TARGET_MOVED_M, or the robot, at
+        `xy` when given, is ESCAPE_EPISODE_M from where it began."""
         ep, target = self._scan_episode, self._scan_target
         if ep is None or (target is not None and ep['target'] is not None
-                          and np.hypot(*(np.asarray(target[:2], float) - ep['target'])) > SCAN_TARGET_MOVED_M):
+                          and np.hypot(*(np.asarray(target[:2], float) - ep['target'])) > SCAN_TARGET_MOVED_M) \
+                or (xy is not None and ep['xy'] is not None and np.hypot(*(xy - ep['xy'])) > ESCAPE_EPISODE_M):
             ep = self._scan_episode = dict(since=now, aim_moves=0, written=False,
+                                           xy=None if xy is None else np.array(xy, float),
                                            target=None if target is None else np.asarray(target[:2], float))
+        elif xy is not None and ep['xy'] is None:
+            ep['xy'] = np.array(xy, float)
         return ep
 
     def _scan_escape(self, init_p, theta0, turn, checks, now, n, spin=True, aim=False):
@@ -1765,6 +1802,127 @@ class PlanningNode(Node):
         rest = _hold_to(rows, n)[:, :n]
         self._scan_dense = rest
         return rest, self._scan_refusal(rest, 0.0, init_p, theta0, *checks)[1], what, False
+
+    def _escape_step(self, init_p, theta0, goal, checks, grid, now, n):
+        """(_plan_scan's return, or None to stand; what to add to why it stands): the escape's
+        next step (ESCAPE_AFTER_S & co.) on the grid `grid` toward the local target `goal` -- a
+        search, the look toward unseen cells it asks for, or its moves set to be driven --, or
+        nothing while it waits, has given up, or has no goal."""
+        e = self._escape
+        if e is None:
+            e = self._escape = dict(target=np.asarray(self._scan_target[:2], float), round=1, state=None,
+                                    researches=0, looked=False, start=None, end=None, after=-np.inf,
+                                    refused=False, last=None, gave_up=None)
+        here = np.asarray(init_p[:2], float)
+        if e['state'] == 'give_up':
+            if np.hypot(*(here - e['gave_up'])) <= ESCAPE_RESET_M:
+                return None, 'give up'
+            e.update(state=None, round=1, start=None, end=None)
+        if goal is None or now < e['after']:
+            return None, ''
+        if e['state'] is None and e['start'] is not None:
+            d = min(np.hypot(*(here - e['start'])), np.hypot(*(here - e['end'])))
+            if d > ESCAPE_RESET_M:
+                e['round'] = 1
+            elif d <= ESCAPE_AGAIN_M:
+                e['round'] += 1
+            e.update(start=None, end=None, researches=0, looked=False)
+        elif e['state'] == 'drive':          # its moves refused under way
+            e['researches'] += 1
+
+        def failed(how):
+            e.update(round=e['round'] + 1, researches=0, looked=False, state=None, start=None, end=None,
+                     after=now + SCAN_ESCAPE_WAIT_S)
+            if e['round'] <= ESCAPE_ROUNDS:
+                return None, f'escape {how}'
+            e.update(state='give_up', gave_up=here)
+            self._escape_said = 'give_up'
+            return None, f'escape {how}; give up'
+
+        if e['round'] > ESCAPE_ROUNDS:
+            return failed('again')
+        if e['researches'] > ESCAPE_RESEARCHES:
+            return failed('refused under way')
+        self._escape_said = 'search'
+        length = float(sum(self._collision_fp[:2]))
+        radius = max(2.5, 2.5 * length) if e['round'] > 1 else max(1.5, 1.5 * length)
+        circ_fwd, circ_r = self._circles
+        route = self._route_in_world()
+        t0 = time.monotonic()
+        r = self._scan.escape(grid, distance_to_unseen(self.unknown_cells(), self.resolution), float(self.origin[0]),
+                              float(self.origin[1]), self.resolution, np.r_[here, theta0], np.asarray(goal, float),
+                              np.zeros((0, 2)) if route is None else np.asarray(route, float), list(circ_fwd), circ_r,
+                              self._circle_margin(), radius=radius, sidestep=ROBOT_CONFIG.max_lateral_vel > 0,
+                              max_expand=ESCAPE_MAX_EXPAND, goal_checks=ESCAPE_GOAL_CHECKS,
+                              goal_expand=SCAN_PARAMS['astar_max_expand'], budget_ms=ESCAPE_BUDGET_MS)
+        ms = (time.monotonic() - t0) * 1e3
+        moves = list(r.get('moves', []))
+        e['last'] = dict(kind=r['kind'], round=e['round'], radius=radius, moves=moves, ms=round(ms, 2),
+                         expanded=int(r.get('expanded', 0)), budget=bool(r.get('budget', False)))
+        frame_log('INFO', f"escape search: round {e['round']} radius {radius:.1f} m: {r['kind']}, "
+                          f"expanded {r.get('expanded')}, checks {r.get('checks')}, {ms:.1f} ms"
+                          f"{', budget' if r.get('budget') else ''}, moves {_escape_label(moves)}")
+        if r['kind'] == 'start':
+            e.update(state=None, after=now + SCAN_ESCAPE_WAIT_S)
+            return None, 'escape: free to go'
+        if r['kind'] == 'unknown' and not e['looked']:
+            rows, turn = self._escape_look(init_p, theta0, float(r['look_yaw']), checks)
+            if rows is not None:
+                e.update(looked=True, state='look')
+                return self._escape_drive(rows, f'look ({np.degrees(turn):+.0f})', init_p, theta0, checks, now, n), ''
+        if r['kind'] != 'found':
+            return failed(r['kind'])
+        for poses, moves in [(r['poses'], r['moves'])] + list(r.get('others', [])):
+            poses = np.asarray(poses, float)
+            rows = self._escape_rows(poses, moves, init_p[2])
+            if self._scan_refusal(rows, 0.0, init_p, theta0, *checks)[0] is None:
+                e.update(state='drive', start=here, end=poses[-1, :2].copy())
+                self._scan_episode = None
+                return self._escape_drive(rows, f'escape ({_escape_label(moves)})', init_p, theta0, checks, now, n), ''
+        return failed('refused')
+
+    def _escape_drive(self, rows, what, init_p, theta0, checks, now, n):
+        """_plan_scan's return for the escape's rows (1, S, 7), set to be driven on (_scan_back)."""
+        self._scan_back, self._scan_still = (now, rows, what), None
+        self._escape_said = 'look' if what.startswith('look') else 'drive'
+        rest = _hold_to(rows, n)[:, :n]
+        self._scan_dense = rest
+        return rest, self._scan_refusal(rest, 0.0, init_p, theta0, *checks)[1], what, False
+
+    def _escape_rows(self, poses, moves, z):
+        """(1, S, 7) rows through the escape's `poses` (M, 3) every traj_dt: translations at
+        SCAN_SPOT_SPEED (sidesteps no faster than max_lateral_vel) facing as they start, turns in
+        place at the controller's yaw rate."""
+        dt = self._traj_dt
+        w = min(SCAN_MAX_VYAW, ROBOT_CONFIG.max_angular_vel)
+        pts, heads = [poses[0, :2]], [poses[0, 2]]
+        for a, b, mv in zip(poses[:-1], poses[1:], moves):
+            if mv.startswith('turn'):
+                s = np.arange(1, max(1, int(np.ceil(abs(b[2] - a[2]) / (w * dt)))) + 1)
+                s = s / s[-1]
+                pts += [a[:2]] * len(s)
+                heads += list(a[2] + s * (b[2] - a[2]))
+            else:
+                v = min(SCAN_SPOT_SPEED, ROBOT_CONFIG.max_lateral_vel) if mv in ('left', 'right') else SCAN_SPOT_SPEED
+                s = np.arange(1, max(1, int(np.ceil(np.hypot(*(b[:2] - a[:2])) / (v * dt)))) + 1)
+                s = s / s[-1]
+                pts += list(a[:2] + np.outer(s, b[:2] - a[:2]))
+                heads += [a[2]] * len(s)
+        return pose7_from(np.array(pts), np.array(heads), z)[None]
+
+    def _escape_look(self, init_p, theta0, look_yaw, checks):
+        """(rows (1, S, 7), turn (rad)): the largest turn in place toward `look_yaw` that passes
+        the checks (unseen cells are no obstacle to them), in sixths, at least 10 deg, then held
+        ESCAPE_LOOK_S; (None, 0) when none does."""
+        full = float(np.arctan2(np.sin(look_yaw - theta0), np.cos(look_yaw - theta0)))
+        for turn in full * np.arange(6, 0, -1) / 6:
+            if abs(turn) < np.radians(10):
+                break
+            rows = self._scan_spin(init_p, theta0, turn, checks)
+            if rows is not None:
+                hold = int(round(ESCAPE_LOOK_S / self._traj_dt))
+                return np.concatenate([rows, np.repeat(rows[:, -1:], hold, axis=1)], axis=1), turn
+        return None, 0.0
 
     def _scan_sidestep(self, init_p, theta0, turn, checks):
         """(rows (1, S, 7), what): facing as it does, to the nearest place SCAN_SIDESTEP_M off to
@@ -1966,14 +2124,20 @@ class PlanningNode(Node):
         for that turn (_scan_escape) or stood, further on up to a turn sharper than a right
         angle --; tried again from random first guesses -- and checked; the driven one while it
         has a way to go and its first SCAN_EMERGENCY_S pass the checks; room made for the turn a
-        refused plan starts with, or, stood, for the turn to the target (_scan_escape); standing
-        still, and after SCAN_BACK_AFTER_S backing straight off. A standstill makes room for the
-        turn to the target at most SCAN_AIM_MOVES times, and is written out SCAN_DUMP_AFTER_S into
-        it. A body
-        pressed into its clearance is held to no more than it starts with (_scan_relief).
+        refused plan starts with, or, stood, for the turn to the target (_scan_escape) -- from
+        ESCAPE_AFTER_S into a standstill the escape's moves instead (_escape_step) --; standing
+        still. A standstill makes room for the turn to the target at most SCAN_AIM_MOVES times,
+        and is written out SCAN_DUMP_AFTER_S into it. A body pressed into its clearance is held
+        to no more than it starts with (_scan_relief).
         `checks` are _scan_refusal's map arguments after the row."""
         n = num_steps
         self._scan_target = target
+        e = self._escape
+        if e is not None and np.hypot(*(np.asarray(target[:2], float) - e['target'])) > SCAN_TARGET_MOVED_M:
+            if self._scan_back is not None and self._scan_back[2].startswith(('escape', 'look')):
+                self._scan_back = None
+            e = self._escape = None
+        self._escape_said = 'give_up' if e is not None and e['state'] == 'give_up' else None
         stood, self._scan_stood = self._scan_stood, None
         if (stood is not None and self._scan_back is None and self._scan_traj is None
                 and now - stood['now'] < SCAN_STOOD_REPLAN_S
@@ -1987,12 +2151,17 @@ class PlanningNode(Node):
         if self._scan_back is not None:
             t0, rows, what = self._scan_back
             k = int(round((now - t0) / self._traj_dt))
+            escaping = what.startswith(('escape', 'look')) and self._escape is not None
             if k < rows.shape[1] - 1:
                 rest = _hold_to(rows[:, k:], n)
                 refusal, p = self._scan_refusal(rest, 0.0, init_p, theta0, *checks)
                 if refusal is None:
                     self._scan_dense = rest
+                    if escaping:
+                        self._escape_said = 'look' if what.startswith('look') else 'drive'
                     return rest, p, what, False
+            elif escaping and what.startswith('escape'):
+                self._escape['state'] = None     # driven: SCAN's again
             self._scan_back = None
         traj, why = self._scan_traj, ''
         if traj is not None:
@@ -2161,7 +2330,15 @@ class PlanningNode(Node):
                 self._scan_dense = dense
                 return row, p, f'kept ({why})', False
         self._scan_traj = None
-        if spot_turn is not None:
+        episode = self._scan_standstill(now, init_p[:2])
+        if (self._escape is not None and self._escape['state'] is not None) or now - episode['since'] >= ESCAPE_AFTER_S:
+            escape, note = self._escape_step(init_p, theta0, aim, checks, sdf if way_sdf is None else way_sdf,
+                                             now, n)
+            if escape is not None:
+                return escape
+            if note:
+                why = f'{why}; {note}'
+        elif spot_turn is not None:
             escape = self._scan_escape(init_p, theta0, spot_turn, checks, now, n)
             if escape is not None:
                 return escape
@@ -2175,26 +2352,9 @@ class PlanningNode(Node):
                 if escape is not None:
                     return escape
         still = np.repeat(pose7_from(init_p[None, :2], [theta0], init_p[2])[None], n, axis=1)
-        episode = self._scan_standstill(now)
         stood_before = self._scan_still is not None
         if self._scan_still is None:
             self._scan_still = now
-        elif now - self._scan_still >= SCAN_BACK_AFTER_S:
-            back = BACK_OFF_M / BACK_OFF_SPEED
-            k = int(round(back / self._traj_dt))
-            fwd = np.array([np.cos(theta0), np.sin(theta0)])
-            pos = init_p[:2] - np.outer(np.minimum(np.arange(k + 1), k) * self._traj_dt * BACK_OFF_SPEED, fwd)
-            rows = _hold_to(pose7_from(pos, np.full(len(pos), theta0), init_p[2])[None], max(n, k + 1))
-            refusal, p = self._scan_refusal(rows[:, :n], 0.0, init_p, theta0, *checks)
-            # Every step of it on cells the camera has seen, not just a reverse row's first.
-            if refusal is None and checks[1] is not None and not np.isfinite(
-                    self.score_trajectories(rows[:, :n], p, checks[1], *checks[2:])[0][0]):
-                refusal = 'unseen'
-            if refusal is None:
-                self._scan_back, self._scan_still = (now, rows, 'back off'), None
-                self._scan_dense = rows[:, :n]
-                return rows[:, :n], p, f'back off ({why})', False
-            why = f'{why}; back {refusal}'
         frame_log('INFO', reach_said)
         if self._stuck_dump_dir and not episode['written'] and now - episode['since'] >= SCAN_DUMP_AFTER_S:
             episode['written'] = True
@@ -2213,7 +2373,7 @@ class PlanningNode(Node):
         """The planner's view of a standstill, as an .npz in stuck_dump_dir: the grid it plans
         on and the unknown cells (packed bits), the grid's origin and resolution, the pose
         (x, y, heading), the target, the route in this frame, the body's circles and margin,
-        and why it stands."""
+        why it stands, and the escape's round, state and last search (JSON)."""
         route = self._route_in_world()
         name = os.path.join(self._stuck_dump_dir, time.strftime('stuck_%Y%m%d_%H%M%S') + f'_{now:.1f}.npz')
         os.makedirs(self._stuck_dump_dir, exist_ok=True)
@@ -2223,7 +2383,9 @@ class PlanningNode(Node):
                             target=np.asarray(target, float),
                             route=np.zeros((0, 2)) if route is None else np.asarray(route, float),
                             circles=np.r_[self._circles[0], self._circles[1]], margin=self._circle_margin(),
-                            collision_fp=np.asarray(self._collision_fp, float), why=why)
+                            collision_fp=np.asarray(self._collision_fp, float), why=why,
+                            escape=json.dumps({} if self._escape is None else dict(
+                                round=self._escape['round'], state=self._escape['state'], last=self._escape['last'])))
         frame_log('WARN', f'standstill written to {name}')
 
     def mover_costs(self, trajectories, params, is_turn, now=None):
@@ -2369,7 +2531,7 @@ class PlanningNode(Node):
         on a Jetson. The scene is then forgotten."""
         keep = ('origin', 'resolution', '_scan_traj', '_scan_back', '_scan_still', '_scan_dense',
                 '_scan_raised', '_scan_fails', '_scan_escape_after', '_scan_episode', '_scan_stood',
-                '_scan_target', '_scan_frozen')
+                '_scan_target', '_scan_frozen', '_escape', '_escape_said')
         missing = object()
         saved = {k: vars(self).get(k, missing) for k in keep}
         overrides = {k: vars(self)[k] for k in ('unknown_cells', 'dynamic_cells') if k in vars(self)}

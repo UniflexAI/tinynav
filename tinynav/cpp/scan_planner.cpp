@@ -1122,7 +1122,7 @@ py::dict reach(const SdfArray &sdf, double ox, double oy, double res, Eigen::Vec
 // A goal is a pose from which grid_astar finds an in-map way to `target` with no turn about past
 // its start -- SCAN drives on from there --, facing within a right angle of the target and moved
 // or turned from the start; at most `goal_checks` are searched for, the best of those found by
-// cost plus ESCAPE_W_ROUTE times the distance to `route`. Past `budget_ms` (0: none) it stops
+// cost plus ESCAPE_W_ROUTE times the distance to `route` (`others`: the rest, as (poses, moves)). Past `budget_ms` (0: none) it stops
 // with what it has, `budget` set.
 constexpr double ESCAPE_STEP_M = 0.10;
 constexpr int ESCAPE_SAMPLES = 4;   // a move checked every 0.025 m
@@ -1297,19 +1297,26 @@ py::dict escape(const SdfArray &sdf, const SdfArray &unseen, double ox, double o
     }
     return out;
   }
-  int best = std::min_element(goals.begin(), goals.end())->second;
-  std::vector<int> ids;
-  for (int c = best; c != -1; c = parent[c]) ids.push_back(c);
-  std::reverse(ids.begin(), ids.end());
-  Eigen::MatrixXd poses(ids.size(), 3);
-  std::vector<std::string> moves;
-  for (size_t k = 0; k < ids.size(); k++) {
-    poses.row(k) << pose[ids[k]](0), pose[ids[k]](1), yaw0 + (ids[k] % ESCAPE_BINS) * M_PI / 4;
-    if (k > 0) moves.push_back(MOVES[static_cast<int>(move[ids[k]])]);
-  }
+  std::sort(goals.begin(), goals.end());
+  auto way = [&](int goal) {
+    std::vector<int> ids;
+    for (int c = goal; c != -1; c = parent[c]) ids.push_back(c);
+    std::reverse(ids.begin(), ids.end());
+    Eigen::MatrixXd poses(ids.size(), 3);
+    std::vector<std::string> moves;
+    for (size_t k = 0; k < ids.size(); k++) {
+      poses.row(k) << pose[ids[k]](0), pose[ids[k]](1), yaw0 + (ids[k] % ESCAPE_BINS) * M_PI / 4;
+      if (k > 0) moves.push_back(MOVES[static_cast<int>(move[ids[k]])]);
+    }
+    return py::make_tuple(poses, moves);
+  };
+  const py::tuple best = way(goals[0].second);
+  py::list others;
+  for (size_t k = 1; k < goals.size(); k++) others.append(way(goals[k].second));
   out["kind"] = "found";
-  out["poses"] = poses;
-  out["moves"] = moves;
+  out["poses"] = best[0];
+  out["moves"] = best[1];
+  out["others"] = others;   // the next best, best first
   return out;
 }
 
