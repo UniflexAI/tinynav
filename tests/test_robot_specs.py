@@ -174,5 +174,5 @@ def test_scan_plans_no_ramp_or_speed_the_controller_cannot_follow(name):
 def test_the_g1_plans_at_its_open_speed_on_its_own_ramp():
     g1 = TYPES['G1_CONFIG']
     assert (g1.traj_max_vel, g1.open_linear_vel) == (0.8, 0.8)
-    assert (g1.traj_max_acc, g1.max_linear_acc, g1.max_linear_decel) == (0.3, 0.3, 0.3)
+    assert (g1.traj_max_acc, g1.max_linear_acc, g1.max_linear_decel) == (0.3, 0.3, 0.6)
     assert g1.obstacle.step_height_m == 0.20

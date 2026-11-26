@@ -359,12 +359,12 @@ G1_CONFIG = RobotConfig(
     camera_fwd=0.064, camera_left=0.035,
     safety_radius=0.15,
     min_linear_vel=0.2, min_angular_vel=0.3,
-    # Half the default ramp both ways, against falls (8038 has run 0.3 since
+    # Half the default ramp speeding up, against falls (8038 has run 0.3 since
     # 2026-10-21); SCAN plans at the same acceleration, so it plans no ramp the
-    # controller cannot follow.
-    max_linear_acc=0.3, max_linear_decel=0.3, traj_max_acc=0.3,
+    # controller cannot follow. Braking keeps the default 0.6 (max_linear_decel).
+    max_linear_acc=0.3, traj_max_acc=0.3,
     # Faster than the default 0.6 m/s and 0.75 rad/s (8038, 2026-11-24): SCAN plans at
-    # the open speed. At 0.3 m/s^2, 0.8 m/s stops in ~1.1 m, inside the 5 m local grid.
+    # the open speed.
     open_linear_vel=0.8, traj_max_vel=0.8, max_angular_vel=1.0,
     # Turns to a heading at 0.6 rad/s, not the default 0.35 (8038, 2026-11-24): a face
     # of 120-180 deg took 9-12 s.
