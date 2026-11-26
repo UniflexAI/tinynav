@@ -1466,8 +1466,10 @@ constexpr double SMOOTH_INIT_SPEED = 0.3, SMOOTH_INIT_YAW = 0.8;
 constexpr double SMOOTH_W_PENALTY = 1e6, SMOOTH_W_ENERGY = 1e-5, SMOOTH_W_TIME = 1.0;
 constexpr int SMOOTH_STEPS = 8;   // integration intervals per piece: every 0.0125 m or 5.6 deg of a move
 // L-BFGS stops at SMOOTH_MAX_ITER iterations, or when the cost fell by less than
-// SMOOTH_STOP_RATE (relative) over the last 3.
-constexpr int SMOOTH_MAX_ITER = 300;
+// SMOOTH_STOP_RATE (relative) over the last 3. It crawls along the hinges near the optimum: past
+// 150 iterations a solve gains about 1% of its duration and costs as much again (the Jetson's
+// frame budget holds a blend and a rest rung at 150).
+constexpr int SMOOTH_MAX_ITER = 150;
 constexpr double SMOOTH_STOP_RATE = 1e-7;
 // What validation lets the samples miss the costs' limits by: clearance (m), tube (m), limits (x).
 constexpr double SMOOTH_TOL_CLEAR = 0.01, SMOOTH_TOL_TUBE = 0.02, SMOOTH_TOL_LIMIT = 1.1;
