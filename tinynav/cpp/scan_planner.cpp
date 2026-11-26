@@ -1190,6 +1190,20 @@ double to_route(const Eigen::MatrixXd &route, const Eigen::Vector2d &p, Eigen::V
   return best;
 }
 
+// Whether to_route(route, p) <= r, its segments tried from row `from` on and then those before:
+// it stops at the first within r.
+bool near_route(const Eigen::MatrixXd &route, const Eigen::Vector2d &p, double r, int from) {
+  const int n = static_cast<int>(route.rows());
+  if (n < 2) return n == 0 || (route.row(0).head<2>().transpose() - p).norm() <= r;
+  for (int i = 0; i + 1 < n; i++) {
+    const int k = (from + i) % (n - 1);
+    const Eigen::Vector2d a = route.row(k).head<2>().transpose(), d = route.row(k + 1).head<2>().transpose() - a;
+    const double t = d.squaredNorm() < 1e-12 ? 0.0 : std::clamp((p - a).dot(d) / d.squaredNorm(), 0.0, 1.0);
+    if ((a + t * d - p).norm() <= r) return true;
+  }
+  return false;
+}
+
 py::dict escape(const SdfArray &sdf, const SdfArray &unseen, double ox, double oy, double res, Eigen::Vector3d start,
                 Eigen::Vector2d target, Eigen::MatrixXd route, Eigen::MatrixXd circ, double circ_r,
                 double margin, double radius, bool sidestep, int max_expand, int goal_checks, int goal_expand,
@@ -1480,7 +1494,8 @@ Eigen::VectorXd seen_need(const Grid &u, const Body &body, const Eigen::Vector3d
 // The integrand: cubic hinges on each circle's clearance on the grid (r + margin +
 // SMOOTH_CLEAR_PAD), the distance from the polyline `way` past the tube, and the limits. Where
 // the body moves not forward (rows_fail: more than NOT_FORWARD_RAD off the nose, faster than
-// `still` m/s), each circle keeps `need` (seen_need) off unseen cells on `unseen`.
+// `still` m/s), each circle keeps `need` (seen_need) off unseen cells on `unseen`. `piece_row`:
+// the row of `way` each piece starts at, where the tube's search starts (empty: row 0).
 struct SmoothCost {
   static constexpr int kDerivativeOrder = 2;
   const Grid *g;
@@ -1490,6 +1505,7 @@ struct SmoothCost {
   const Grid *unseen;
   Eigen::VectorXd need;
   double still;
+  std::vector<int> piece_row;
 
   // 3 t^2 - 2 t^3 of t clamped to [0, 1], its derivative into `dt`.
   static double smoothstep(double t, double &dt) {
@@ -1528,7 +1544,7 @@ struct SmoothCost {
     return SMOOTH_W_PENALTY * e * e * e;
   }
 
-  double operator()(const SplineTrajectory::IntegralPointInfo &, const SplineTrajectory::IntegralState<3> &s,
+  double operator()(const SplineTrajectory::IntegralPointInfo &at, const SplineTrajectory::IntegralState<3> &s,
                     SplineTrajectory::IntegralGradient<3> &d) const {
     const Eigen::Vector2d xy = s.p.head<2>(), vxy = s.v.head<2>(), axy = s.a.head<2>();
     const double h = s.p(2), w = s.v(2);
@@ -1553,10 +1569,14 @@ struct SmoothCost {
     }
     cost += ws * seen_cost;
     d.v.head<2>() += seen_cost * dws_dv, d.p(2) += seen_cost * dws_dh;
-    Eigen::Vector2d near;
-    const double off = to_route(*way, xy, &near);
-    cost += hinge(off - lim.tube, de);
-    if (de > 0.0) d.p.head<2>() += de * (xy - near) / off;
+    // Within the tube the hinge is nil: only a sample past it needs the nearest point.
+    const size_t piece = static_cast<size_t>(at.segment_index);
+    if (!near_route(*way, xy, lim.tube, piece < piece_row.size() ? piece_row[piece] : 0)) {
+      Eigen::Vector2d near;
+      const double off = to_route(*way, xy, &near);
+      cost += hinge(off - lim.tube, de);
+      if (de > 0.0) d.p.head<2>() += de * (xy - near) / off;
+    }
     // Body-frame speeds; d fwd / d h = lat, d lat / d h = -fwd.
     const double fwd = vxy.dot(u), lat = vxy.dot(l);
     cost += hinge(fwd - lim.v_fwd, de);
@@ -1657,7 +1677,10 @@ const char *smooth_span(const Grid &g, const Grid &u, const Body &body, const Ei
   opts.energy_weight = SMOOTH_W_ENERGY;
   opts.duration_weight = SMOOTH_W_TIME;
   opts.integration_steps = SMOOTH_STEPS;
-  SmoothObjective obj{SmoothCost{&g, &body, &span, lim, &u, seen_need(u, body, span.row(0).transpose()), STILL_M / dt}};
+  std::vector<int> piece_row(knots.begin(), knots.end() - 1);
+  for (int &k : piece_row) k -= a;
+  SmoothObjective obj{SmoothCost{&g, &body, &span, lim, &u, seen_need(u, body, span.row(0).transpose()), STILL_M / dt,
+                                 piece_row}};
   SmoothOptimizer opt;
   if (!opt.prepare(in, opts, obj)) return "solver";
   SmoothSolve solve{opt, obj, opt.initialGuess(), Eigen::VectorXd(), t0, budget_ms};
