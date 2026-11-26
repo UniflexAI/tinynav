@@ -1580,16 +1580,18 @@ struct SmoothObjective {
   SmoothCost integral;
 };
 
-// Why the samples `rows` (S, 3) at `times` from `poly` may not be driven: "tube", "limits",
-// "clearance" or "unseen"; "" when they may.
-const char *smooth_refusal(const SmoothOptimizer::Polynomial &poly, const std::vector<double> &times,
-                           const Eigen::MatrixXd &rows,
+using SmoothPoly = SmoothOptimizer::Polynomial;
+using SmoothState = SmoothPoly::Derivatives<2>;
+
+// Why the samples `rows` (S, 3), with their `states` (x, y, heading and their first two rates),
+// may not be driven: "tube", "limits", "clearance" or "unseen"; "" when they may.
+const char *smooth_refusal(const std::vector<SmoothState> &states, const Eigen::MatrixXd &rows,
                            const Grid &g, const Grid &u, const Body &body, const Eigen::MatrixXd &way,
                            const SmoothLimits &lim, double dt) {
   // A millimetre a row sideways is no sidestep (rows_fail's STILL_M).
   const double still = STILL_M / dt;
-  for (size_t k = 0; k < times.size(); k++) {
-    const auto s = poly.evaluateDerivatives<2>(times[k]);
+  for (size_t k = 0; k < states.size(); k++) {
+    const auto &s = states[k];
     if (to_route(way, rows.row(k).head<2>().transpose()) > lim.tube + SMOOTH_TOL_TUBE) return "tube";
     const Eigen::Vector2d f(std::cos(s[0](2)), std::sin(s[0](2)));
     const double fwd = s[1].head<2>().dot(f), lat = s[1](1) * f(0) - s[1](0) * f(1), w = s[1](2);
@@ -1631,15 +1633,67 @@ struct SmoothSolve {
   }
 };
 
+// The quintic from rest at `way` row a to rest at row b (the unwrapped search poses), through
+// moves a .. b - 1, into `poly`: "", or "solver" / "budget" (past `budget_ms` from `t0`; 0: none).
+// Knots where the move changes, and every SMOOTH_RUN_MOVES moves of a run; the interior knots and
+// the durations are optimised. The tube is about rows a .. b, the seen need from row a.
+const char *smooth_span(const Grid &g, const Grid &u, const Body &body, const Eigen::MatrixXd &way, int a, int b,
+                        const std::vector<std::string> &moves, const SmoothLimits &lim, double dt,
+                        Clock::time_point t0, double budget_ms, int &evals, SmoothPoly &poly) {
+  const Eigen::MatrixXd span = way.middleRows(a, b - a + 1);
+  SplineTrajectory::SplineInput<3> in;
+  std::vector<int> knots{a};
+  for (int k = a; k < b; k++)
+    if (k + 1 == b || moves[k] != moves[k + 1] || k + 1 - knots.back() == SMOOTH_RUN_MOVES) knots.push_back(k + 1);
+  in.waypoints.resize(knots.size(), 3);
+  for (size_t i = 0; i < knots.size(); i++) in.waypoints.row(i) = way.row(knots[i]);
+  for (size_t i = 1; i < knots.size(); i++) {
+    double len = 0.0;
+    for (int k = knots[i - 1]; k < knots[i]; k++) len += (way.row(k + 1).head<2>() - way.row(k).head<2>()).norm();
+    const double turn = std::abs(way(knots[i], 2) - way(knots[i - 1], 2));
+    in.durations.push_back(len / SMOOTH_INIT_SPEED + turn / (SMOOTH_INIT_YAW * lim.w_max));
+  }
+  SplineTrajectory::OptimizerOptions opts;
+  opts.energy_weight = SMOOTH_W_ENERGY;
+  opts.duration_weight = SMOOTH_W_TIME;
+  opts.integration_steps = SMOOTH_STEPS;
+  SmoothObjective obj{SmoothCost{&g, &body, &span, lim, &u, seen_need(u, body, span.row(0).transpose()), STILL_M / dt}};
+  SmoothOptimizer opt;
+  if (!opt.prepare(in, opts, obj)) return "solver";
+  SmoothSolve solve{opt, obj, opt.initialGuess(), Eigen::VectorXd(), t0, budget_ms};
+  lbfgs::lbfgs_parameter_t prm;
+  lbfgs::lbfgs_load_default_parameters(&prm);
+  prm.mem_size = 16;
+  prm.max_iterations = SMOOTH_MAX_ITER;
+  prm.g_epsilon = 1e-8;
+  prm.past = 3;
+  prm.delta = SMOOTH_STOP_RATE;
+  Eigen::VectorXd x = solve.x;
+  double fx;
+  const int r = lbfgs::lbfgs_optimize(static_cast<int>(x.size()), x.data(), &fx, SmoothSolve::cost, nullptr,
+                                      SmoothSolve::progress, &solve, &prm);
+  evals += solve.evals;
+  if (solve.over) return "budget";
+  // A stalled line search leaves the last point it accepted: the samples' checks judge it.
+  if ((r < 0 && r != lbfgs::LBFGSERR_MAXIMUMITERATION && r != lbfgs::LBFGSERR_MAXIMUMLINESEARCH &&
+       r != lbfgs::LBFGSERR_MINIMUMSTEP) || !std::isfinite(fx) || !opt.update(x))
+    return "solver";
+  poly = opt.polynomial();
+  return "";
+}
+
 // The escape's `poses` (M, 3: x, y, heading at each move's end, the first where the body stands)
-// and `moves` (M - 1 labels) as one quintic in (x, y, heading) from rest to rest, sampled every
-// `dt` s: {ok, why, poses (S, 3; none on "solver" or "budget"), duration (s), ms, iters (cost
-// evaluations)}. Knots where the move changes, and every SMOOTH_RUN_MOVES moves of a run; the
-// interior knots and the durations are optimised, the ends fixed. The heading is unwrapped: it
-// starts at poses[0]'s and ends at poses[-1]'s plus a multiple of 2 pi. Not ok, `why`: "solver" (no trajectory), "budget" (past `budget_ms`, 0: none), or the
-// samples' refusal -- "tube" (off the searched polyline by more than `tube` + SMOOTH_TOL_TUBE),
-// "limits" (past SmoothLimits by more than SMOOTH_TOL_LIMIT), "clearance" or "unseen" (rows_fail
-// with `margin` less SMOOTH_TOL_CLEAR).
+// and `moves` (M - 1 labels) as quintics in (x, y, heading) from rest to rest (smooth_span),
+// sampled every `dt` s: {ok, why, rung, poses (S, 3; none on "solver" or "budget"), duration (s),
+// ms, iters (cost evaluations, both rungs)}. The first rung, "blend", is one quintic over all the
+// moves. When it is refused and `budget_ms` (0: none) is not spent, the second, "rest", stops
+// where a translation meets a turn or a turn a translation -- the seen rule refuses a backing
+// blended into a turn that swings a circle toward unseen cells -- and blends only the runs between;
+// `rung` is the last tried, and `why` its. The heading is unwrapped: it starts at poses[0]'s and
+// ends at poses[-1]'s plus a multiple of 2 pi. Not ok, `why`: "solver" (no trajectory), "budget",
+// or the samples' refusal -- "tube" (off the searched polyline by more than `tube` +
+// SMOOTH_TOL_TUBE), "limits" (past SmoothLimits by more than SMOOTH_TOL_LIMIT), "clearance" or
+// "unseen" (rows_fail with `margin` less SMOOTH_TOL_CLEAR).
 py::dict escape_smooth(const SdfArray &sdf, const SdfArray &unseen, double ox, double oy, double res,
                        Eigen::MatrixXd poses, std::vector<std::string> moves, Eigen::MatrixXd circ, double circ_r,
                        double margin, double v_fwd, double v_back, double v_side, double acc, double w_max,
@@ -1654,59 +1708,45 @@ py::dict escape_smooth(const SdfArray &sdf, const SdfArray &unseen, double ox, d
   const SmoothLimits lim{v_fwd, v_back, v_side, acc, w_max, lat_max, tube};
   Eigen::MatrixXd way = poses;
   for (int k = 1; k < way.rows(); k++) way(k, 2) = way(k - 1, 2) + wrap_angle(poses(k, 2) - way(k - 1, 2));
-  SplineTrajectory::SplineInput<3> in;
-  std::vector<int> knots{0};
-  for (int k = 0; k < static_cast<int>(moves.size()); k++)
-    if (k + 1 == static_cast<int>(moves.size()) || moves[k] != moves[k + 1] || k + 1 - knots.back() == SMOOTH_RUN_MOVES)
-      knots.push_back(k + 1);
-  in.waypoints.resize(knots.size(), 3);
-  for (size_t i = 0; i < knots.size(); i++) in.waypoints.row(i) = way.row(knots[i]);
-  for (size_t i = 1; i < knots.size(); i++) {
-    double len = 0.0;
-    for (int k = knots[i - 1]; k < knots[i]; k++) len += (way.row(k + 1).head<2>() - way.row(k).head<2>()).norm();
-    const double turn = std::abs(way(knots[i], 2) - way(knots[i - 1], 2));
-    in.durations.push_back(len / SMOOTH_INIT_SPEED + turn / (SMOOTH_INIT_YAW * w_max));
-  }
-  py::dict out;
-  auto finish = [&](const char *why, const Eigen::MatrixXd &rows, double duration, int iters) {
-    out["ok"] = std::string(why).empty(), out["why"] = why, out["poses"] = rows, out["duration"] = duration;
-    out["ms"] = std::chrono::duration<double, std::milli>(Clock::now() - t0).count(), out["iters"] = iters;
-    return out;
+  const int m = static_cast<int>(moves.size());
+  std::vector<int> rests{0};
+  for (int k = 1; k < m; k++)
+    if ((moves[k].rfind("turn", 0) == 0) != (moves[k - 1].rfind("turn", 0) == 0)) rests.push_back(k);
+  rests.push_back(m);
+  int evals = 0;
+  Eigen::MatrixXd rows(0, 3);
+  double duration = 0.0;
+  // One rung: rest to rest between the `cuts` (way rows), the rows sampled across them.
+  auto rung = [&](const std::vector<int> &cuts) -> const char * {
+    std::vector<SmoothPoly> polys(cuts.size() - 1);
+    for (size_t i = 0; i + 1 < cuts.size(); i++) {
+      const char *why = smooth_span(g, u, body, way, cuts[i], cuts[i + 1], moves, lim, dt, t0, budget_ms, evals,
+                                    polys[i]);
+      if (*why) return rows.resize(0, 3), duration = 0.0, why;
+    }
+    duration = 0.0;
+    for (const auto &p : polys) duration += p.duration();
+    const int n = static_cast<int>(std::ceil(duration / dt - 1e-9)) + 1;
+    std::vector<SmoothState> states(n);
+    rows.resize(n, 3);
+    size_t i = 0;
+    double from = 0.0;     // the time polys[i] starts at
+    for (int k = 0; k < n; k++) {
+      const double t = std::min(k * dt, duration);
+      while (i + 1 < polys.size() && t > from + polys[i].duration()) from += polys[i++].duration();
+      states[k] = polys[i].evaluateDerivatives<2>(polys[i].startTime() + std::min(t - from, polys[i].duration()));
+      rows.row(k) = states[k][0].transpose();
+    }
+    return smooth_refusal(states, rows, g, u, body, way, lim, dt);
   };
-  SplineTrajectory::OptimizerOptions opts;
-  opts.energy_weight = SMOOTH_W_ENERGY;
-  opts.duration_weight = SMOOTH_W_TIME;
-  opts.integration_steps = SMOOTH_STEPS;
-  SmoothObjective obj{SmoothCost{&g, &body, &way, lim, &u, seen_need(u, body, way.row(0).transpose()), STILL_M / dt}};
-  SmoothOptimizer opt;
-  if (!opt.prepare(in, opts, obj)) return finish("solver", Eigen::MatrixXd(0, 3), 0.0, 0);
-  SmoothSolve solve{opt, obj, opt.initialGuess(), Eigen::VectorXd(), t0, budget_ms};
-  lbfgs::lbfgs_parameter_t prm;
-  lbfgs::lbfgs_load_default_parameters(&prm);
-  prm.mem_size = 16;
-  prm.max_iterations = SMOOTH_MAX_ITER;
-  prm.g_epsilon = 1e-8;
-  prm.past = 3;
-  prm.delta = SMOOTH_STOP_RATE;
-  Eigen::VectorXd x = solve.x;
-  double fx;
-  const int r = lbfgs::lbfgs_optimize(static_cast<int>(x.size()), x.data(), &fx, SmoothSolve::cost, nullptr,
-                                      SmoothSolve::progress, &solve, &prm);
-  if (solve.over) return finish("budget", Eigen::MatrixXd(0, 3), 0.0, solve.evals);
-  // A stalled line search leaves the last point it accepted: the samples' checks judge it.
-  if ((r < 0 && r != lbfgs::LBFGSERR_MAXIMUMITERATION && r != lbfgs::LBFGSERR_MAXIMUMLINESEARCH &&
-       r != lbfgs::LBFGSERR_MINIMUMSTEP) || !std::isfinite(fx) || !opt.update(x))
-    return finish("solver", Eigen::MatrixXd(0, 3), 0.0, solve.evals);
-  const auto &poly = opt.polynomial();
-  const double t_start = poly.startTime(), duration = poly.duration();
-  const int n = static_cast<int>(std::ceil(duration / dt - 1e-9)) + 1;
-  std::vector<double> times(n);
-  Eigen::MatrixXd rows(n, 3);
-  for (int k = 0; k < n; k++) {
-    times[k] = t_start + std::min(k * dt, duration);
-    rows.row(k) = poly.evaluate(times[k]).transpose();
-  }
-  return finish(smooth_refusal(poly, times, rows, g, u, body, way, lim, dt), rows, duration, solve.evals);
+  const char *why = rung({0, m}), *name = "blend";
+  const bool spent = budget_ms > 0.0 && std::chrono::duration<double, std::milli>(Clock::now() - t0).count() > budget_ms;
+  if (*why && std::string(why) != "budget" && rests.size() > 2 && !spent) why = rung(rests), name = "rest";
+  py::dict out;
+  out["ok"] = std::string(why).empty(), out["why"] = why, out["rung"] = name, out["poses"] = rows;
+  out["duration"] = duration, out["iters"] = evals;
+  out["ms"] = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+  return out;
 }
 
 // (cost, gradient (3, 3): rows d/dp, d/dv, d/da) of escape_smooth's integrand alone at the

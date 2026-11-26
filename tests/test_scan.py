@@ -623,6 +623,16 @@ def _chain_s(moves, w_max, lat):
                for mv in moves)
 
 
+def _pocket_by_unseen():
+    """(mask, unseen, start): _pocket a cell to the left, the cells back-left of the body unseen
+    with the rear circle 0.006 m past its radius off them, the robot at `start` facing +x."""
+    y0 = RES / 2
+    xs = OX + (np.arange(SHAPE[0]) + 0.5) * RES
+    ys = OY + (np.arange(SHAPE[1]) + 0.5) * RES
+    unseen = (xs[:, None] < -0.2) & (ys[None, :] > y0 + CIRC_R + 0.006)
+    return np.roll(_pocket(), 1, axis=1), unseen, [0.0, y0, 0.0]
+
+
 def _open_edge():
     """Free up to the grid's edge at x 8, one box far off so the distance is finite."""
     return _box(np.zeros(SHAPE, bool), -2.0, -1.5, -3.0, 3.0)
@@ -676,6 +686,7 @@ class SmoothTest(unittest.TestCase):
         r = self._escape(mask, start, target, sdf=sdf, origin=origin)
         out = self._smooth(r['poses'], r['moves'], sdf, origin=origin)
         self._assert_drives(out, r['poses'])
+        self.assertEqual(out['rung'], 'blend')
         self.assertTrue(self._rows_clear(out['poses'], sdf, origin=origin)['ok'])
         self.assertLess(out['duration'], _chain_s(r['moves'], self.W_MAX, self.LAT))
 
@@ -710,21 +721,55 @@ class SmoothTest(unittest.TestCase):
         self.assertTrue(self._rows_clear(out['poses'], sdf, unseen=nearer)['ok'])
 
     def test_escape_smooth_backs_and_turns_along_unseen_cells_at_their_radius(self):
-        # The pocket a cell to the left, the cells back-left of the body unseen with the rear
-        # circle 0.006 m past its radius off them: the search backs along them and turns left,
-        # which swings the nose toward them; the smoothing keeps them as the gate does.
-        y0 = RES / 2
-        xs = OX + (np.arange(SHAPE[0]) + 0.5) * RES
-        ys = OY + (np.arange(SHAPE[1]) + 0.5) * RES
-        unseen = (xs[:, None] < -0.2) & (ys[None, :] > y0 + CIRC_R + 0.006)
-        mask = np.roll(_pocket(), 1, axis=1)
+        # The search backs along the unseen cells and turns left, which swings the nose toward
+        # them; the blended smoothing keeps them as the gate does.
+        mask, unseen, start = _pocket_by_unseen()
         sdf = _sdf(mask)
-        r = self._escape(mask, [0.0, y0, 0.0], [-1.5, y0], seen=~unseen)
+        r = self._escape(mask, start, [-1.5, start[1]], seen=~unseen)
         self.assertEqual(r['moves'], ['back'] * 4 + ['turn+', 'back', 'turn+'])
         self.assertTrue(self._rows_clear(r['poses'], sdf, unseen=unseen)['ok'])
         out = self._smooth(r['poses'], r['moves'], sdf, unseen=unseen)
         self._assert_drives(out, r['poses'])
+        self.assertEqual(out['rung'], 'blend')
         self.assertTrue(self._rows_clear(out['poses'], sdf, unseen=unseen)['ok'])
+
+    def test_escape_smooth_rests_between_backing_and_a_turn_swinging_toward_unseen_cells(self):
+        # Every way to the target behind and right backs along the unseen cells and turns right,
+        # swinging the tail toward them: blended, the back runs into the turn, which the seen rule
+        # refuses; at rest between them, the gate passes the rows.
+        mask, unseen, start = _pocket_by_unseen()
+        sdf = _sdf(mask)
+        r = self._escape(mask, start, [-1.5, -0.5], seen=~unseen)
+        for poses, moves in [(r['poses'], r['moves'])] + list(r['others']):
+            self.assertEqual((moves[:5], moves[5]), (['back'] * 5, 'turn-'))
+            out = self._smooth(poses, moves, sdf, unseen=unseen)
+            self._assert_drives(out, poses)
+            self.assertEqual(out['rung'], 'rest', moves)
+            self.assertTrue(self._rows_clear(out['poses'], sdf, unseen=unseen)['ok'], moves)
+            self.assertLess(out['duration'], _chain_s(moves, self.W_MAX, self.LAT))
+
+    def test_escape_smooth_refuses_where_unseen_cells_wrap_the_end(self):
+        # Backing out of the pocket into unseen cells behind and both sides, the rear circle
+        # ending within its radius of them: no way of driving it keeps the seen rule.
+        xs = OX + (np.arange(SHAPE[0]) + 0.5) * RES
+        ys = OY + (np.arange(SHAPE[1]) + 0.5) * RES
+        unseen = _unseen_behind(-0.8) | ((xs[:, None] < -0.3) & (np.abs(ys[None, :]) > 0.3))
+        moves = ['back'] * 5 + ['turn+'] * 2
+        out = self._smooth(_escape_way(moves)['poses'], moves, _sdf(_pocket()), unseen=unseen)
+        self.assertEqual((out['ok'], out['why'], out['rung']), (False, 'unseen', 'rest'))
+
+    def test_escape_smooth_from_a_pressed_start_gets_no_nearer_unseen_cells(self):
+        # The rear circle 0.03 m inside its radius of the unseen cells behind: sidestepping along
+        # them it keeps its distance, need its start distance; turning after, it rests first.
+        x = -float(np.max(-CIRC[:, 0])) - (CIRC_R - 0.03)
+        unseen = _unseen_behind(x + RES / 2)
+        sdf = _sdf(_open_edge())
+        for moves, rung in ((['left'] * 3, 'blend'), (['left'] * 3 + ['turn+'] * 2, 'rest')):
+            poses = _escape_way(moves)['poses']
+            out = self._smooth(poses, moves, sdf, unseen=unseen)
+            self._assert_drives(out, poses)
+            self.assertEqual(out['rung'], rung)
+            self.assertTrue(self._rows_clear(out['poses'], sdf, unseen=unseen)['ok'], moves)
 
     def test_escape_smooth_drives_forward_by_unseen_cells_as_if_seen(self):
         # Forward toward unseen cells ahead-left, within the circles' radius of them by the end:
@@ -764,7 +809,7 @@ class SmoothTest(unittest.TestCase):
         mask, sdf, origin, start, target = self._rig_1515()
         r = self._escape(mask, start, target, sdf=sdf, origin=origin)
         out = self._smooth(r['poses'], r['moves'], sdf, origin=origin, budget_ms=1e-6)
-        self.assertEqual((out['ok'], out['why']), (False, 'budget'))
+        self.assertEqual((out['ok'], out['why'], out['rung']), (False, 'budget', 'blend'))
 
     def test_escape_smooth_stays_on_the_grid(self):
         # Nose to the grid's edge at x 8 -- the front circle 0.03 m inside it --, a turn left
@@ -1435,16 +1480,30 @@ class NodeTest(unittest.TestCase):
         rows = self.n._scan_back[1]
         self.assertEqual(rows.shape[1], int(np.ceil(smooth['duration'] / self.n._traj_dt - 1e-9)) + 1)
 
+    def test_a_smoothing_at_rest_says_so(self):
+        way = _escape_way(['back'] * 3)
+        self._no_plan(lambda *a, **k: way)
+        smooth = self.n._scan.escape_smooth
+        self.n._scan.escape_smooth = lambda *a, **k: dict(smooth(*a, **k), rung='rest')
+        logged = []
+        with mock.patch.object(pn, 'frame_log', lambda level, text: logged.append(text)):
+            said = self._run(np.zeros(SHAPE, bool), [3.0, 0.0], 100.0, 100.0 + pn.ESCAPE_AFTER_S + 1.0,
+                             until='escape (')[-1]
+        self.assertEqual(said, 'escape (back 0.30; smooth (rest))')
+        self.assertRegex([s for s in logged if s.startswith('escape search')][-1],
+                         r'smooth \(rest\): ok [\d.]+ ms \d+ it [\d.]+ s')
+
     def test_a_failed_smoothing_drives_the_move_chain(self):
         way = _escape_way(['back'] * 3)
         self._no_plan(lambda *a, **k: way)
         self.n._scan.escape_smooth = lambda *a, **k: dict(ok=False, why='solver', poses=np.zeros((0, 3)),
-                                                          duration=0.0, ms=0.5, iters=7)
+                                                          duration=0.0, ms=0.5, iters=7, rung='rest')
         said = self._run(np.zeros(SHAPE, bool), [3.0, 0.0], 100.0, 100.0 + pn.ESCAPE_AFTER_S + 1.0,
                          until='escape (')[-1]
         self.assertTrue(said.endswith('; chain: solver)'), said)
         np.testing.assert_allclose(self.n._scan_back[1], self.n._escape_rows(way['poses'], way['moves'], 0.0))
-        self.assertEqual(self.n._escape['last']['smooth'], dict(ok=False, why='solver', ms=0.5, iters=7, duration=0.0))
+        self.assertEqual(self.n._escape['last']['smooth'],
+                         dict(ok=False, why='solver', ms=0.5, iters=7, duration=0.0, rung='rest'))
 
     def test_smoothed_rows_the_gate_refuses_fall_back_to_the_chain(self):
         # Smoothed through _cell's wall at the nose: the gate refuses them, the moves back pass.
@@ -1452,7 +1511,7 @@ class NodeTest(unittest.TestCase):
         self._no_plan(lambda *a, **k: way)
         through = np.c_[np.arange(13) * 0.1, np.zeros(13), np.zeros(13)]
         self.n._scan.escape_smooth = lambda *a, **k: dict(ok=True, why='', poses=through, duration=1.2, ms=1.0,
-                                                          iters=40)
+                                                          iters=40, rung='blend')
         said = self._run(_cell(), [3.0, 0.0], 100.0, 100.0 + pn.ESCAPE_AFTER_S + 1.0, until='escape (')[-1]
         self.assertEqual(said, 'escape (back 0.30; chain: gate)')
         np.testing.assert_allclose(self.n._scan_back[1], self.n._escape_rows(way['poses'], way['moves'], 0.0))
@@ -1469,7 +1528,8 @@ class NodeTest(unittest.TestCase):
         def spending(*a, budget_ms, **k):
             given.append(((time.monotonic() - searched_at[-1]) * 1e3, budget_ms))
             time.sleep(budget_ms / 1e3)
-            return dict(ok=False, why='budget', poses=np.zeros((0, 3)), duration=0.0, ms=budget_ms, iters=1)
+            return dict(ok=False, why='budget', poses=np.zeros((0, 3)), duration=0.0, ms=budget_ms, iters=1,
+                        rung='blend')
         self.n._scan.escape_smooth = spending
         chain = self.n._escape_rows
         self.n._escape_rows = lambda *a: chains.append(1) or chain(*a)
@@ -1541,7 +1601,7 @@ class NodeTest(unittest.TestCase):
             self.n._dump_standstill(mask, np.r_[c, 0.0], th, target, 100.2, 'test')
             z = np.load(os.path.join(d, os.listdir(d)[0]))
             smooth = json.loads(str(z['escape']))['last']['smooth']
-        self.assertEqual(set(smooth), {'ok', 'why', 'ms', 'iters', 'duration'})
+        self.assertEqual(set(smooth), {'ok', 'why', 'ms', 'iters', 'duration', 'rung'})
         self.assertTrue(smooth['ok'])
 
     def test_three_failed_rounds_give_up_until_the_target_changes(self):

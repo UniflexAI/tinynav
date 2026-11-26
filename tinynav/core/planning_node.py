@@ -330,10 +330,16 @@ def _escape_label(moves):
     return ', '.join(f'{k} {a:+.0f}' if k == 'turn' else f'{k} {a:.2f}' for k, a in runs)
 
 
+def _smooth_name(info):
+    """'smooth', or 'smooth (rest)' for escape_smooth's rung at rest between translations and turns."""
+    return 'smooth' if info['rung'] == 'blend' else f"smooth ({info['rung']})"
+
+
 def _smooth_label(info):
-    """The escape's smoothing for the log: 'smooth: ok 3.1 ms 120 it 2.4 s' or 'fallback(<why>)'."""
+    """The escape's smoothing for the log: 'smooth: ok 3.1 ms 120 it 2.4 s' or 'fallback(<why>)',
+    'smooth (rest): ...' for the rung at rest."""
     how = 'ok' if info['ok'] else f"fallback({info['why']})"
-    return f"smooth: {how} {info['ms']:.1f} ms {info['iters']} it {info['duration']:.1f} s"
+    return f"{_smooth_name(info)}: {how} {info['ms']:.1f} ms {info['iters']} it {info['duration']:.1f} s"
 
 
 def esdf_off_the_body(obstacle_mask, ESDF_map, origin, resolution, center_xy, fwd_xy,
@@ -1741,11 +1747,11 @@ class PlanningNode(Node):
             poses = np.asarray(poses, float)
             left = ESCAPE_FRAME_BUDGET_MS - (time.monotonic() - t0) * 1e3
             rows, smooth = (self._escape_smooth_rows(poses, moves, init_p[2], way_grid, unseen, left) if left > 0.0
-                            else (None, dict(ok=False, why='budget', ms=0.0, iters=0, duration=0.0)))
+                            else (None, dict(ok=False, why='budget', ms=0.0, iters=0, duration=0.0, rung='blend')))
             if rows is not None and self._scan_refusal(rows, 0.0, init_p, theta0, grid, unseen)[0] is not None:
                 rows, smooth = None, dict(smooth, ok=False, why='gate')
             e['last']['smooth'] = smooth
-            how = 'smooth'
+            how = _smooth_name(smooth)
             if rows is None:
                 how, rows = f"chain: {smooth['why']}", self._escape_rows(poses, moves, init_p[2])
                 if self._scan_refusal(rows, 0.0, init_p, theta0, grid, unseen)[0] is not None:
@@ -1767,8 +1773,8 @@ class PlanningNode(Node):
         return rest, self._scan_refusal(rest, 0.0, init_p, theta0, grid, unseen)[1], what, False
 
     def _escape_smooth_rows(self, poses, moves, z, grid, unseen, budget_ms):
-        """(rows (1, S, 7) every traj_dt, or None; info: ok, why, ms, iters, duration): the escape's
-        `poses` (M, 3) and `moves` as one trajectory from rest to rest (tinynav_scan_bind.escape_smooth)
+        """(rows (1, S, 7) every traj_dt, or None; info: ok, why, ms, iters, duration, rung): the escape's
+        `poses` (M, 3) and `moves` as a trajectory from rest to rest (tinynav_scan_bind.escape_smooth)
         on `grid`, the grid the search ran on, at the escape's speeds, within `budget_ms` (> 0).
         None when it fails, `why` says how. The rows are not gated: the caller runs them through
         _scan_refusal."""
@@ -1780,7 +1786,7 @@ class PlanningNode(Node):
             w_max=min(SCAN_MAX_VYAW, ROBOT_CONFIG.max_angular_vel), lat_max=ROBOT_CONFIG.max_lateral_vel,
             tube=ESCAPE_TUBE_M, dt=self._traj_dt, budget_ms=budget_ms)
         info = dict(ok=bool(out['ok']), why=str(out['why']), ms=round(float(out['ms']), 2), iters=int(out['iters']),
-                    duration=float(out['duration']))
+                    duration=float(out['duration']), rung=str(out['rung']))
         if not info['ok']:
             return None, info
         p = np.asarray(out['poses'], float)
