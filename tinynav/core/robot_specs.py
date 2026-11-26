@@ -82,13 +82,15 @@ class RobotConfig:
     #: would use it is defined relative to camera height (ObstacleConfig).
     camera_fwd: float
     camera_left: float
+    #: A margin (m) no check reads: the planner logs it and pilot's device router reports it.
+    #: The planner's clearances are its own (planning_node's SCAN_MARGIN_M, _circle_margin()).
     safety_radius: float = 0.1
     #: What collision checking multiplies front_len, rear_len and half_width by, one
     #: factor each (front, rear, width -- FOOTPRINT_SCALE_DIRECTIONS; collision_footprint),
     #: so a rig can be let through a passage its outline says it does not fit, on the
     #: side where it is tight. The fields themselves stay the body: the arrival radii
     #: are measured in it, and a smaller check must not move where a POI counts as
-    #: reached. safety_radius is the margin around whatever is checked and is not scaled.
+    #: reached. safety_radius is not scaled.
     #: Set per rig (with_measured_camera), within FOOTPRINT_SCALE_RANGE.
     footprint_scale: tuple = (1.0, 1.0, 1.0)
     # Bounds used to clamp the final published cmd_vel. Placeholder values, same for every robot until

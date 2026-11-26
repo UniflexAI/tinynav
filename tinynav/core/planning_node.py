@@ -529,27 +529,28 @@ ESCAPE_BUDGET_MS = 25.0
 #: Jetson as measured there: each smoothing gets what is left, none once it is spent.
 ESCAPE_FRAME_BUDGET_MS = 30.0
 ESCAPE_TUBE_M = 0.10
-#: A body that starts pressed into its clearance (start_relief): the raise fades over
-#: SCAN_RELIEF_M (m) past the body's reach; it is SCAN_RELIEF_SLACK_M (m) more than the
-#: shortfall -- room for the tail a long body swings in as it turns off a wall it lies along,
+#: A body stood pressed into its clearance (_scan_relief, start_relief): SCAN's grid is raised
+#: by its circles' shortfall of radius + _circle_margin(), whole within the body's reach and
+#: fading to none SCAN_RELIEF_M (m) further out. The raise is SCAN_RELIEF_SLACK_M (m) more than
+#: the shortfall -- room for the tail a long body swings in as it turns off a wall it lies along,
 #: some 7 deg on a B2, and for the grid's cells and the optimizer's interpolation to agree on
-#: the start; it never exceeds what the dilation and the margin add for the circles, and what
-#: the footprint is held off by (the dilation, or SCAN_FOOT_CLEARANCE_M) less SCAN_MARGIN_M
-#: for the footprint, so the body stays that far off the obstacles themselves -- except a body
-#: already further in, raised SCAN_RELIEF_FLOOR_M past its shortfall: its start passes, and
-#: only ways that keep or open its gap. **It never
-#: grows while the body stays pressed** (_scan_relief): raised again from wherever each frame
-#: finds the body, the slack would let it in a little deeper every frame, onto what it is
-#: pressed against.
+#: the start --, never more than what the dilation and _circle_margin() add for the circles, so
+#: the circles stay off the obstacles themselves -- except a body already further in, raised
+#: SCAN_RELIEF_FLOOR_M past its shortfall: its start passes, and only ways that keep or open its
+#: gap. SCAN plans on the grid so raised, reach and the escape's search on it raised by that
+#: cap whole; the gate (_scan_refusal) reads it unrelieved. **It never grows while the body
+#: stays pressed**: raised again from wherever each frame finds the body, the slack would let it
+#: in a little deeper every frame, onto what it is pressed against.
 SCAN_RELIEF_M = 0.3
 SCAN_RELIEF_SLACK_M = 0.05
 SCAN_RELIEF_FLOOR_M = 0.01
-#: Step 1 (_scan_escape), from ESCAPE_AFTER_S into a standstill only where the escape's search
-#: finds the start free to go. Refused only for the turn its trajectory starts with -- in place,
-#: or lagging behind the trajectory as the controller drives it --, it turns where it stands
-#: when that passes, else drives straight along its heading -- ahead first, then back onto seen
-#: cells -- at SCAN_SPOT_SPEED (m/s), at most SCAN_SPOT_M (m), to the nearest place where the
-#: body can turn about; then it plans again.
+#: Step 1 (_scan_escape) runs first in a standstill; from ESCAPE_AFTER_S the escape's search runs
+#: instead, and where it finds the start free to go (`start`) step 1's moves go on, the escape's
+#: turn toward the way made only when step 1 makes no move. A plan refused only for the turn its
+#: trajectory starts with -- in place, or lagging behind the trajectory as the controller drives
+#: it --, step 1 turns where it stands when that passes, else drives straight along its heading --
+#: ahead first, then back onto seen cells -- at SCAN_SPOT_SPEED (m/s), at most SCAN_SPOT_M (m), to
+#: the nearest place where the body can turn about; then it plans again.
 SCAN_SPOT_M = 2.0
 SCAN_SPOT_SPEED = 0.3
 #: Stood with no plan and no room for the turn ahead or behind, it steps sideways at the same
@@ -1795,22 +1796,25 @@ class PlanningNode(Node):
     def _escape_rows(self, poses, moves, z):
         """(1, S, 7) rows through the escape's `poses` (M, 3) every traj_dt: translations at
         SCAN_SPOT_SPEED (sidesteps no faster than max_lateral_vel) facing as they start, turns in
-        place at the controller's yaw rate."""
+        place at the controller's yaw rate, each the short way between its ends' headings (the
+        search's are the start's plus a multiple of 45 deg in [0, 360): a turn- from the start
+        ends at +315)."""
         dt = self._traj_dt
         w = min(SCAN_MAX_VYAW, ROBOT_CONFIG.max_angular_vel)
         pts, heads = [poses[0, :2]], [poses[0, 2]]
         for a, b, mv in zip(poses[:-1], poses[1:], moves):
             if mv.startswith('turn'):
-                s = np.arange(1, max(1, int(np.ceil(abs(b[2] - a[2]) / (w * dt)))) + 1)
+                turn = float(np.arctan2(np.sin(b[2] - a[2]), np.cos(b[2] - a[2])))
+                s = np.arange(1, max(1, int(np.ceil(abs(turn) / (w * dt)))) + 1)
                 s = s / s[-1]
                 pts += [a[:2]] * len(s)
-                heads += list(a[2] + s * (b[2] - a[2]))
+                heads += list(heads[-1] + s * turn)
             else:
                 v = min(SCAN_SPOT_SPEED, ROBOT_CONFIG.max_lateral_vel) if mv in ('left', 'right') else SCAN_SPOT_SPEED
                 s = np.arange(1, max(1, int(np.ceil(np.hypot(*(b[:2] - a[:2])) / (v * dt)))) + 1)
                 s = s / s[-1]
                 pts += list(a[:2] + np.outer(s, b[:2] - a[:2]))
-                heads += [a[2]] * len(s)
+                heads += [heads[-1]] * len(s)
         return pose7_from(np.array(pts), np.array(heads), z)[None]
 
     def _escape_look(self, init_p, theta0, look_yaw, grid, unseen):

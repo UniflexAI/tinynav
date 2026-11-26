@@ -340,13 +340,15 @@ def _bind(**over):
 
 
 def _escape_way(moves, start=(0.0, 0.0, 0.0)):
-    """An escape search's answer: `moves` from `start`."""
-    poses = [np.asarray(start, float)]
+    """An escape search's answer: `moves` from `start`, headings as the search gives them --
+    the start's plus a multiple of 45 deg in [0, 360), so a turn- from the start reads +315."""
+    poses, b = [np.asarray(start, float)], 0
     for mv in moves:
         x, y, h = poses[-1]
         f, l = np.array([np.cos(h), np.sin(h)]), np.array([-np.sin(h), np.cos(h)])
         d = {'forward': 0.1 * f, 'back': -0.1 * f, 'left': 0.1 * l, 'right': -0.1 * l}.get(mv, np.zeros(2))
-        poses.append(np.r_[x + d[0], y + d[1], h + {'turn+': np.pi / 4, 'turn-': -np.pi / 4}.get(mv, 0.0)])
+        b = (b + {'turn+': 1, 'turn-': -1}.get(mv, 0)) % 8
+        poses.append(np.r_[x + d[0], y + d[1], start[2] + b * np.pi / 4])
     return dict(kind='found', poses=np.array(poses), moves=list(moves), expanded=len(moves), checks=1, budget=False)
 
 
@@ -838,6 +840,16 @@ class SmoothTest(unittest.TestCase):
         self._assert_drives(out, wrapped)
         self.assertAlmostEqual(out['poses'][-1, 2], 3.0 + np.pi / 2, places=6)
         self.assertLess(out['duration'], _chain_s(moves, self.W_MAX, self.LAT))
+
+    def test_escape_smooth_turns_on_past_a_whole_turn(self):
+        # Nine turn- in place: the search's headings run 315, 270, ..., 0, 315 deg; the smoothing
+        # turns -405 deg the short way each step, never back by +315.
+        moves = ['turn-'] * 9
+        poses = _escape_way(moves)['poses']
+        out = self._smooth(poses, moves, _sdf(_open_edge()))
+        self._assert_drives(out, poses)
+        self.assertAlmostEqual(out['poses'][-1, 2], -9 * np.pi / 4, places=6)
+        self.assertLessEqual(np.diff(out['poses'][:, 2]).max(), 1e-9)
 
     def test_the_smoothing_integrands_gradient_matches_its_cost(self):
         sdf = _sdf(_corridor())
@@ -1516,6 +1528,50 @@ class NodeTest(unittest.TestCase):
         self.assertEqual(said, 'escape (back 0.30; chain: gate)')
         np.testing.assert_allclose(self.n._scan_back[1], self.n._escape_rows(way['poses'], way['moves'], 0.0))
         self.assertEqual(self.n._escape['last']['smooth']['why'], 'gate')
+
+    def test_the_move_chain_turns_the_short_way(self):
+        # The search's own answer backing out of the pocket and turning right: its heading after
+        # a turn- from the start reads +315 deg, which the chain turns as -45, at the yaw rate.
+        mask, unseen, start = _pocket_by_unseen()
+        r = sb.escape(_sdf(mask), pn.distance_to_unseen(unseen, RES), OX, OY, RES, np.asarray(start, float),
+                      np.array([-1.5, -0.5]), np.zeros((0, 2)), CIRC, CIRC_R, pn.SCAN_CIRCLE_MARGIN_M, 1.5, True,
+                      200000, pn.ESCAPE_GOAL_CHECKS, 100000)
+        moves = r['moves']
+        self.assertEqual((moves[:5], moves[5]), (['back'] * 5, 'turn-'))
+        self.assertAlmostEqual(r['poses'][6, 2], 7 * np.pi / 4)
+        rows = self.n._escape_rows(r['poses'], moves, 0.0)
+        heads = np.unwrap([pn.heading_of_pose7(q) for q in rows[0]])
+        w = min(pn.SCAN_MAX_VYAW, ROBOT_CONFIG.max_angular_vel) * self.n._traj_dt
+        net = np.pi / 4 * (moves.count('turn+') - moves.count('turn-'))
+        self.assertAlmostEqual(heads[-1] - heads[0], net)
+        self.assertLessEqual(np.abs(np.diff(heads)).max(), w + 1e-9)
+        turns = sum(mv.startswith('turn') for mv in moves)
+        self.assertEqual(int((np.abs(np.diff(heads)) > 1e-9).sum()), turns * int(np.ceil(np.pi / 4 / w)))
+
+    @dilated
+    def test_escape_candidates_are_gated_on_the_grid_unrelieved(self):
+        # Stood pressed to _pressed's wall, the search (stubbed) answers a sidestep 0.06 m toward
+        # it, and the smoothing (stubbed) the same: the relieved grid searched on passes it at
+        # the gate's margin, the gate's own grid does not, so neither the smoothed rows nor the
+        # chain are driven (stuck_unseen_go2).
+        way = dict(kind='found', poses=np.array([[0.0, 0.0, 0.0], [0.0, 0.06, 0.0]]), moves=['left'], expanded=1,
+                   checks=1, budget=False)
+        searched = []
+        self._no_plan(lambda *a, **k: searched.append(a[0]) or way)
+        chain = self.n._escape_rows(way['poses'], way['moves'], 0.0)
+        poses = np.c_[chain[0, :, :2], [pn.heading_of_pose7(q) for q in chain[0]]]
+        self.n._scan.escape_smooth = lambda *a, **k: dict(ok=True, why='', poses=poses, ms=1.0, iters=10, rung='blend',
+                                                          duration=(len(poses) - 1) * self.n._traj_dt)
+        self.n._scan_escape = lambda *a, **k: None       # step 1 finds nothing
+        saids = self._run(_pressed(), [3.0, -0.2], 100.0, 100.0 + pn.ESCAPE_AFTER_S + 1.0, until='escape (')
+        self.assertTrue(searched)
+        self.assertTrue(self.n._scan_raised)
+        self.assertFalse(any(s.startswith('escape (') for s in saids), saids[-3:])
+        self.assertTrue(any('escape refused' in s for s in saids), saids[-3:])
+        self.assertEqual(self.n._escape['last']['smooth']['why'], 'gate')
+        gate, unseen = self._gate(_pressed(), [0.0, 0.0], 0.0)
+        self.assertIsNone(self.n._scan_refusal(chain, 0.0, np.zeros(3), 0.0, searched[-1], unseen)[0])
+        self.assertEqual(self.n._scan_refusal(chain, 0.0, np.zeros(3), 0.0, gate, unseen)[0], 'collides')
 
     def test_the_smoothing_shares_one_frame_budget_with_the_search(self):
         # Twelve candidates into _cell's wall, each smoothing spending all it is given: what is

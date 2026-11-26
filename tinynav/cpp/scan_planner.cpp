@@ -1454,9 +1454,9 @@ struct SmoothLimits {
   }
 };
 
-// A run of one move is split into pieces of at most this many moves: one quintic piece per run
-// rises and falls like a bell (peak 1.875 times the mean), and free interior knots let the speed
-// hold near its cap instead. 1 over 2: a 90 deg turn takes 1.95 s, not 2.96, at like cost.
+// A knot every SMOOTH_RUN_MOVES moves of a run of one move (smooth_span): a quintic piece from
+// rest to rest peaks at 1.875 times its mean speed, so a run in one piece is slow on average;
+// with a free knot per move the speed holds near its cap through the run.
 constexpr int SMOOTH_RUN_MOVES = 1;
 // The pieces' first durations: translations at SCAN_SPOT_SPEED (m/s), as the move chain drives
 // them, turns at this fraction of w_max.
@@ -1466,9 +1466,9 @@ constexpr double SMOOTH_INIT_SPEED = 0.3, SMOOTH_INIT_YAW = 0.8;
 constexpr double SMOOTH_W_PENALTY = 1e6, SMOOTH_W_ENERGY = 1e-5, SMOOTH_W_TIME = 1.0;
 constexpr int SMOOTH_STEPS = 8;   // integration intervals per piece: every 0.0125 m or 5.6 deg of a move
 // L-BFGS stops at SMOOTH_MAX_ITER iterations, or when the cost fell by less than
-// SMOOTH_STOP_RATE (relative) over the last 3. It crawls along the hinges near the optimum: past
-// 150 iterations a solve gains about 1% of its duration and costs as much again (the Jetson's
-// frame budget holds a blend and a rest rung at 150).
+// SMOOTH_STOP_RATE (relative) over the last 3. The cap trades solve time against about 1 % of
+// the trajectory's duration: near the optimum it crawls along the hinges. Wherever it stops,
+// validation (smooth_refusal) judges the samples.
 constexpr int SMOOTH_MAX_ITER = 150;
 constexpr double SMOOTH_STOP_RATE = 1e-7;
 // What validation lets the samples miss the costs' limits by: clearance (m), tube (m), limits (x).
@@ -1614,12 +1614,13 @@ const char *smooth_refusal(const std::vector<SmoothState> &states, const Eigen::
   const double still = STILL_M / dt;
   for (size_t k = 0; k < states.size(); k++) {
     const auto &s = states[k];
-    if (to_route(way, rows.row(k).head<2>().transpose()) > lim.tube + SMOOTH_TOL_TUBE) return "tube";
+    // Written as !(x <= limit): a NaN refuses.
+    if (!(to_route(way, rows.row(k).head<2>().transpose()) <= lim.tube + SMOOTH_TOL_TUBE)) return "tube";
     const Eigen::Vector2d f(std::cos(s[0](2)), std::sin(s[0](2)));
     const double fwd = s[1].head<2>().dot(f), lat = s[1](1) * f(0) - s[1](0) * f(1), w = s[1](2);
-    if (fwd > SMOOTH_TOL_LIMIT * lim.v_fwd || -fwd > SMOOTH_TOL_LIMIT * lim.v_back ||
-        std::abs(lat) > SMOOTH_TOL_LIMIT * lim.lateral(w) + still || std::abs(w) > SMOOTH_TOL_LIMIT * lim.w_max ||
-        s[2].head<2>().norm() > SMOOTH_TOL_LIMIT * lim.acc)
+    if (!(fwd <= SMOOTH_TOL_LIMIT * lim.v_fwd) || !(-fwd <= SMOOTH_TOL_LIMIT * lim.v_back) ||
+        !(std::abs(lat) <= SMOOTH_TOL_LIMIT * lim.lateral(w) + still) ||
+        !(std::abs(w) <= SMOOTH_TOL_LIMIT * lim.w_max) || !(s[2].head<2>().norm() <= SMOOTH_TOL_LIMIT * lim.acc))
       return "limits";
   }
   const Body loose{body.off, body.r, body.margin - SMOOTH_TOL_CLEAR};
@@ -1732,7 +1733,7 @@ py::dict escape_smooth(const SdfArray &sdf, const SdfArray &unseen, double ox, d
   const Body body = make_body(circ, circ_r, margin);
   const SmoothLimits lim{v_fwd, v_back, v_side, acc, w_max, lat_max, tube};
   Eigen::MatrixXd way = poses;
-  for (int k = 1; k < way.rows(); k++) way(k, 2) = way(k - 1, 2) + wrap_angle(poses(k, 2) - way(k - 1, 2));
+  for (int k = 1; k < way.rows(); k++) way(k, 2) = way(k - 1, 2) + wrap_angle(poses(k, 2) - poses(k - 1, 2));
   const int m = static_cast<int>(moves.size());
   std::vector<int> rests{0};
   for (int k = 1; k < m; k++)
@@ -1751,6 +1752,7 @@ py::dict escape_smooth(const SdfArray &sdf, const SdfArray &unseen, double ox, d
     }
     duration = 0.0;
     for (const auto &p : polys) duration += p.duration();
+    if (!std::isfinite(duration)) return rows.resize(0, 3), duration = 0.0, "solver";
     const int n = static_cast<int>(std::ceil(duration / dt - 1e-9)) + 1;
     std::vector<SmoothState> states(n);
     rows.resize(n, 3);
