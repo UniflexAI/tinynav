@@ -701,9 +701,56 @@ class SmoothTest(unittest.TestCase):
         self._assert_drives(out, r['poses'])
         self.assertTrue(self._rows_clear(out['poses'], sdf, unseen=unseen)['ok'])
         self.assertLess(out['duration'], _chain_s(r['moves'], self.W_MAX, self.LAT))
-        # The unseen cells 0.2 m nearer, where the search finds no way: the same moves are refused.
-        out = self._smooth(r['poses'], r['moves'], sdf, unseen=_unseen_behind(-0.8))
-        self.assertEqual((out['ok'], out['why']), (False, 'unseen'))
+        # The unseen cells 0.2 m nearer, where the search finds no way: the chain backs the rear
+        # circle within its radius of them, the smoothing swings it aside as it backs and turns.
+        nearer = _unseen_behind(-0.8)
+        self.assertEqual(self._rows_clear(r['poses'], sdf, unseen=nearer)['why'], 'unseen')
+        out = self._smooth(r['poses'], r['moves'], sdf, unseen=nearer)
+        self._assert_drives(out, r['poses'])
+        self.assertTrue(self._rows_clear(out['poses'], sdf, unseen=nearer)['ok'])
+
+    def test_escape_smooth_backs_and_turns_along_unseen_cells_at_their_radius(self):
+        # The pocket a cell to the left, the cells back-left of the body unseen with the rear
+        # circle 0.006 m past its radius off them: the search backs along them and turns left,
+        # which swings the nose toward them; the smoothing keeps them as the gate does.
+        y0 = RES / 2
+        xs = OX + (np.arange(SHAPE[0]) + 0.5) * RES
+        ys = OY + (np.arange(SHAPE[1]) + 0.5) * RES
+        unseen = (xs[:, None] < -0.2) & (ys[None, :] > y0 + CIRC_R + 0.006)
+        mask = np.roll(_pocket(), 1, axis=1)
+        sdf = _sdf(mask)
+        r = self._escape(mask, [0.0, y0, 0.0], [-1.5, y0], seen=~unseen)
+        self.assertEqual(r['moves'], ['back'] * 4 + ['turn+', 'back', 'turn+'])
+        self.assertTrue(self._rows_clear(r['poses'], sdf, unseen=unseen)['ok'])
+        out = self._smooth(r['poses'], r['moves'], sdf, unseen=unseen)
+        self._assert_drives(out, r['poses'])
+        self.assertTrue(self._rows_clear(out['poses'], sdf, unseen=unseen)['ok'])
+
+    def test_escape_smooth_drives_forward_by_unseen_cells_as_if_seen(self):
+        # Forward toward unseen cells ahead-left, within the circles' radius of them by the end:
+        # the seen rule holds no forward motion.
+        moves = ['forward'] * 8
+        poses = _escape_way(moves, start=(0.0, RES / 2, 0.0))['poses']
+        xs = OX + (np.arange(SHAPE[0]) + 0.5) * RES
+        ys = OY + (np.arange(SHAPE[1]) + 0.5) * RES
+        unseen = (xs[:, None] > 0.6) & (ys[None, :] > 0.15)
+        sdf = _sdf(_open_edge())
+        out = self._smooth(poses, moves, sdf, unseen=unseen)
+        self._assert_drives(out, poses)
+        np.testing.assert_allclose(out['poses'], self._smooth(poses, moves, sdf)['poses'], atol=1e-3)
+        far = pn.distance_to_unseen(unseen, RES)
+        i, j = np.floor((_centres(out['poses'][-1, :2], out['poses'][-1, 2]) - [OX, OY]) / RES).astype(int).T
+        self.assertLess(far[i, j].min(), CIRC_R)
+        # The integrand there: moving forward, as with every cell seen; backing, the seen rule's.
+
+        def f(v, u):
+            return sb.smooth_cost(sdf, pn.distance_to_unseen(u, RES), OX, OY, RES, poses, CIRC, CIRC_R,
+                                  pn.SCAN_CIRCLE_MARGIN_M, 0.6, 0.3, 0.3, 0.6, 1.0, 0.3, 0.1, self.DT, poses[-1],
+                                  np.array(v, float), np.zeros(3))
+        nothing = np.zeros(SHAPE, bool)
+        for got, want in zip(f([0.3, 0.0, 0.0], unseen), f([0.3, 0.0, 0.0], nothing)):
+            np.testing.assert_array_equal(got, want)
+        self.assertGreater(f([-0.3, 0.0, 0.0], unseen)[0], f([-0.3, 0.0, 0.0], nothing)[0])
 
     def test_escape_smooth_without_lateral_speed_never_sidesteps(self):
         mask, sdf, origin, start, target = self._rig_1515()
@@ -749,15 +796,21 @@ class SmoothTest(unittest.TestCase):
 
     def test_the_smoothing_integrands_gradient_matches_its_cost(self):
         sdf = _sdf(_corridor())
+        unseen = pn.distance_to_unseen(_unseen_behind(-0.7), RES)
         way = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 0.0, 1.0]])
 
         def f(p, v, a):
-            return sb.smooth_cost(sdf, OX, OY, RES, way, CIRC, CIRC_R, pn.SCAN_CIRCLE_MARGIN_M, 0.6, 0.3, 0.3,
-                                  0.6, 1.0, 0.3, 0.1, p, v, a)
+            return sb.smooth_cost(sdf, unseen, OX, OY, RES, way, CIRC, CIRC_R, pn.SCAN_CIRCLE_MARGIN_M, 0.6, 0.3,
+                                  0.3, 0.6, 1.0, 0.3, 0.1, self.DT, p, v, a)
         # The front circle within its clearance of the box, off the tube, too fast forward and
-        # sideways for its turn, accelerating hard; then backing too fast past the yaw cap.
+        # sideways for its turn, accelerating hard; backing too fast past the yaw cap; backing
+        # with the rear circle within its radius of the unseen cells; so slowly, and so near the
+        # nose, that the seen rule's weight is ramping in.
+        slow = 0.75e-3 / self.DT * np.array([np.cos(0.2 + np.radians(42.5)), np.sin(0.2 + np.radians(42.5))])
         for p, v, a in (([1.75, 0.45, 0.3], [0.75, 0.45, 0.4], [0.7, -0.4, 0.2]),
-                        ([0.9, 0.35, 0.2], [-0.45, 0.2, -1.3], [0.1, 0.2, 0.0])):
+                        ([0.9, 0.35, 0.2], [-0.45, 0.2, -1.3], [0.1, 0.2, 0.0]),
+                        ([-0.35, 0.1, 0.2], [-0.2, 0.1, 0.5], [0.0, 0.0, 0.0]),
+                        ([-0.35, 0.1, 0.2], [*slow, 0.5], [0.0, 0.0, 0.0])):
             state = np.array([p, v, a])
             cost, grad = f(*state)
             self.assertGreater(cost, 0.0)

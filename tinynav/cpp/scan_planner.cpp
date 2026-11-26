@@ -1460,15 +1460,66 @@ constexpr double SMOOTH_TOL_CLEAR = 0.01, SMOOTH_TOL_TUBE = 0.02, SMOOTH_TOL_LIM
 // The clearance hinge starts this far (m) past r + margin: a hinge's optimum lies a little
 // inside it, and the gate may hold the rows to the full margin.
 constexpr double SMOOTH_CLEAR_PAD = 0.01;
+// The seen hinge's weight ramps in (smoothstep) from this far (rad) inside NOT_FORWARD_RAD, and
+// from half the still speed to it: the cost stays smooth where rows_fail's seen rule starts to
+// apply, and its gradient shows the optimiser that slowing for a turn, or turning the motion
+// toward the nose, lifts it.
+constexpr double SMOOTH_SEEN_RAMP_RAD = 5.0 * M_PI / 180.0;
+
+// The distance each circle of `body` at `start` (x, y, heading) is held off unseen cells on `u`
+// where it moves not forward: SMOOTH_CLEAR_PAD past r, or what it has at the start when less --
+// a circle starting nearer is held no nearer, not pushed out.
+Eigen::VectorXd seen_need(const Grid &u, const Body &body, const Eigen::Vector3d &start) {
+  const Eigen::Vector2d f(std::cos(start(2)), std::sin(start(2)));
+  Eigen::VectorXd need(body.size());
+  for (int k = 0; k < body.size(); k++)
+    need(k) = std::min(body.r + SMOOTH_CLEAR_PAD, u.at(centre(body, k, start.head<2>(), f)));
+  return need;
+}
 
 // The integrand: cubic hinges on each circle's clearance on the grid (r + margin +
-// SMOOTH_CLEAR_PAD), the distance from the polyline `way` past the tube, and the limits.
+// SMOOTH_CLEAR_PAD), the distance from the polyline `way` past the tube, and the limits. Where
+// the body moves not forward (rows_fail: more than NOT_FORWARD_RAD off the nose, faster than
+// `still` m/s), each circle keeps `need` (seen_need) off unseen cells on `unseen`.
 struct SmoothCost {
   static constexpr int kDerivativeOrder = 2;
   const Grid *g;
   const Body *body;
   const Eigen::MatrixXd *way;
   SmoothLimits lim;
+  const Grid *unseen;
+  Eigen::VectorXd need;
+  double still;
+
+  // 3 t^2 - 2 t^3 of t clamped to [0, 1], its derivative into `dt`.
+  static double smoothstep(double t, double &dt) {
+    dt = 0.0;
+    if (t <= 0.0) return 0.0;
+    if (t >= 1.0) return 1.0;
+    dt = 6.0 * t * (1.0 - t);
+    return t * t * (3.0 - 2.0 * t);
+  }
+
+  // The seen hinge's weight at velocity `vxy` with the nose `u` (left `l`): 1 where rows_fail
+  // judges the step, 0 well inside forward or still; its derivatives into `dv` and `dh`.
+  double seen_weight(const Eigen::Vector2d &vxy, const Eigen::Vector2d &u, const Eigen::Vector2d &l,
+                     Eigen::Vector2d &dv, double &dh) const {
+    dv.setZero(), dh = 0.0;
+    const double speed = vxy.norm();
+    if (speed <= 0.5 * still) return 0.0;
+    const double cos_off = std::clamp(vxy.dot(u) / speed, -1.0, 1.0), off = std::acos(cos_off);
+    double ds, da;
+    const double w_speed = smoothstep(2.0 * speed / still - 1.0, ds);
+    const double w_dir = smoothstep((off - NOT_FORWARD_RAD) / SMOOTH_SEEN_RAMP_RAD + 1.0, da);
+    dv = w_dir * ds * 2.0 / still * vxy / speed;
+    if (da > 0.0) {
+      // d off = -d cos_off / sin(off); sin(off) > sin(40 deg) here.
+      const double k = -w_speed * da / SMOOTH_SEEN_RAMP_RAD / std::sin(off) / speed;
+      dv += k * (u - cos_off * vxy / speed);
+      dh = k * vxy.dot(l);
+    }
+    return w_speed * w_dir;
+  }
 
   // SMOOTH_W_PENALTY e^3 for e > 0, its derivative into `de`.
   static double hinge(double e, double &de) {
@@ -1482,17 +1533,26 @@ struct SmoothCost {
     const Eigen::Vector2d xy = s.p.head<2>(), vxy = s.v.head<2>(), axy = s.a.head<2>();
     const double h = s.p(2), w = s.v(2);
     const Eigen::Vector2d u(std::cos(h), std::sin(h)), l(-u(1), u(0));
-    double cost = 0.0, de;
+    double cost = 0.0, de, seen_cost = 0.0, dws_dh;
+    Eigen::Vector2d dws_dv;
+    const double ws = seen_weight(vxy, u, l, dws_dv, dws_dh);
     for (int k = 0; k < body->size(); k++) {
       const Eigen::Vector2d c = centre(*body, k, xy, u);
       const Eigen::Vector2d dc_dh = body->off(k, 0) * l - body->off(k, 1) * u;
       Eigen::Vector2d grad;
       const double dist = g->at(c, &grad);
       cost += hinge(body->r + body->margin + SMOOTH_CLEAR_PAD - dist, de);
-      const Eigen::Vector2d dc = -de * grad;
+      Eigen::Vector2d dc = -de * grad;
+      if (ws > 0.0) {
+        const double seen = unseen->at(c, &grad);
+        seen_cost += hinge(need(k) - seen, de);
+        dc -= ws * de * grad;
+      }
       d.p.head<2>() += dc;
       d.p(2) += dc.dot(dc_dh);
     }
+    cost += ws * seen_cost;
+    d.v.head<2>() += seen_cost * dws_dv, d.p(2) += seen_cost * dws_dh;
     Eigen::Vector2d near;
     const double off = to_route(*way, xy, &near);
     cost += hinge(off - lim.tube, de);
@@ -1617,7 +1677,7 @@ py::dict escape_smooth(const SdfArray &sdf, const SdfArray &unseen, double ox, d
   opts.energy_weight = SMOOTH_W_ENERGY;
   opts.duration_weight = SMOOTH_W_TIME;
   opts.integration_steps = SMOOTH_STEPS;
-  SmoothObjective obj{SmoothCost{&g, &body, &way, lim}};
+  SmoothObjective obj{SmoothCost{&g, &body, &way, lim, &u, seen_need(u, body, way.row(0).transpose()), STILL_M / dt}};
   SmoothOptimizer opt;
   if (!opt.prepare(in, opts, obj)) return finish("solver", Eigen::MatrixXd(0, 3), 0.0, 0);
   SmoothSolve solve{opt, obj, opt.initialGuess(), Eigen::VectorXd(), t0, budget_ms};
@@ -1650,14 +1710,18 @@ py::dict escape_smooth(const SdfArray &sdf, const SdfArray &unseen, double ox, d
 }
 
 // (cost, gradient (3, 3): rows d/dp, d/dv, d/da) of escape_smooth's integrand alone at the
-// state p, v, a (x, y, heading and their rates), about the polyline `way` (M, 3): for tests.
-py::tuple smooth_cost(const SdfArray &sdf, double ox, double oy, double res, Eigen::MatrixXd way, Eigen::MatrixXd circ,
-                      double circ_r, double margin, double v_fwd, double v_back, double v_side, double acc,
-                      double w_max, double lat_max, double tube, Eigen::Vector3d p, Eigen::Vector3d v,
-                      Eigen::Vector3d a) {
+// state p, v, a (x, y, heading and their rates), about the polyline `way` (M, 3) from its first
+// pose, rows every `dt` s: for tests.
+py::tuple smooth_cost(const SdfArray &sdf, const SdfArray &unseen, double ox, double oy, double res,
+                      Eigen::MatrixXd way, Eigen::MatrixXd circ, double circ_r, double margin, double v_fwd,
+                      double v_back, double v_side, double acc, double w_max, double lat_max, double tube, double dt,
+                      Eigen::Vector3d p, Eigen::Vector3d v, Eigen::Vector3d a) {
+  check_grids(sdf, unseen);
   const Grid g{sdf.data(), static_cast<int>(sdf.shape(0)), static_cast<int>(sdf.shape(1)), res, ox, oy};
+  const Grid u{unseen.data(), g.nx, g.ny, res, ox, oy};
   const Body body = make_body(circ, circ_r, margin);
-  const SmoothCost c{&g, &body, &way, {v_fwd, v_back, v_side, acc, w_max, lat_max, tube}};
+  const SmoothCost c{&g, &body, &way, {v_fwd, v_back, v_side, acc, w_max, lat_max, tube}, &u,
+                     seen_need(u, body, way.row(0).transpose()), STILL_M / dt};
   SplineTrajectory::IntegralState<3> s;
   s.p = p, s.v = v, s.a = a;
   SplineTrajectory::IntegralGradient<3> d;
@@ -1750,9 +1814,10 @@ PYBIND11_MODULE(tinynav_scan_bind, m) {
         py::arg("res"), py::arg("poses"), py::arg("moves"), py::arg("circ"), py::arg("circ_r"), py::arg("margin"),
         py::arg("v_fwd"), py::arg("v_back"), py::arg("v_side"), py::arg("acc"), py::arg("w_max"), py::arg("lat_max"),
         py::arg("tube"), py::arg("dt"), py::arg("budget_ms") = 0.0);
-  m.def("smooth_cost", &smooth_cost, py::arg("sdf"), py::arg("ox"), py::arg("oy"), py::arg("res"), py::arg("way"),
-        py::arg("circ"), py::arg("circ_r"), py::arg("margin"), py::arg("v_fwd"), py::arg("v_back"), py::arg("v_side"),
-        py::arg("acc"), py::arg("w_max"), py::arg("lat_max"), py::arg("tube"), py::arg("p"), py::arg("v"), py::arg("a"));
+  m.def("smooth_cost", &smooth_cost, py::arg("sdf"), py::arg("unseen"), py::arg("ox"), py::arg("oy"), py::arg("res"),
+        py::arg("way"), py::arg("circ"), py::arg("circ_r"), py::arg("margin"), py::arg("v_fwd"), py::arg("v_back"),
+        py::arg("v_side"), py::arg("acc"), py::arg("w_max"), py::arg("lat_max"), py::arg("tube"), py::arg("dt"),
+        py::arg("p"), py::arg("v"), py::arg("a"));
   m.def("evaluate", &evaluate, py::arg("ctrl"), py::arg("ts"), py::arg("times"));
   m.def("dyn_cost", &dyn_cost, py::arg("ctrl"), py::arg("ts"), py::arg("circ"), py::arg("circ_r"), py::arg("params"),
         py::arg("mover_times"), py::arg("mover_centres"), py::arg("mover_radii"));
