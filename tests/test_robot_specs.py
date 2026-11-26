@@ -157,3 +157,22 @@ def test_a_scale_that_is_not_a_scale_is_refused(tmp_path, capsys, bad):
     path.write_text('{"forward_m": 0.3, "left_m": 0.0, "footprint_scale": %s}' % bad)
     assert with_measured_camera(GO2_CONFIG, path) is GO2_CONFIG
     assert str(path) in capsys.readouterr().err
+
+
+@pytest.mark.parametrize('name', sorted(TYPES))
+def test_the_open_speed_is_within_the_model_s_ceiling(name):
+    assert TYPES[name].open_linear_vel <= TYPES[name].max_linear_vel
+
+
+@pytest.mark.parametrize('name', sorted(TYPES))
+def test_scan_plans_no_ramp_or_speed_the_controller_cannot_follow(name):
+    c = TYPES[name]
+    assert c.traj_max_acc <= c.max_linear_acc
+    assert c.traj_max_vel <= c.max_linear_vel
+
+
+def test_the_g1_plans_at_its_open_speed_on_its_own_ramp():
+    g1 = TYPES['G1_CONFIG']
+    assert (g1.traj_max_vel, g1.open_linear_vel) == (0.8, 0.8)
+    assert (g1.traj_max_acc, g1.max_linear_acc, g1.max_linear_decel) == (0.3, 0.3, 0.3)
+    assert g1.obstacle.step_height_m == 0.20

@@ -90,5 +90,6 @@ def test_every_quadruped_brakes_harder_than_it_accelerates(name):
     assert getattr(robot_specs, f'{name}_CONFIG').max_linear_decel > 0.6
 
 
-def test_a_robot_nobody_has_measured_keeps_the_symmetric_ramp():
-    assert robot_specs.G1_CONFIG.max_linear_decel == 0.6
+def test_the_g1_ramps_alike_both_ways():
+    g1 = robot_specs.G1_CONFIG
+    assert g1.max_linear_decel == g1.max_linear_acc == 0.3

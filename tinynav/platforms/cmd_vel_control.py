@@ -33,8 +33,9 @@ SCAN_SPIN_ACC = 2.0
 #: position error is the speed asked for. planning_node models it (_scan_executed).
 SCAN_KP_POS = 0.8
 #: How fast (m/s^2) the commanded forward and sideways speeds may grow (_gentle; the 1 s
-#: path's forward speed too). planning_node models it (_scan_executed).
-SCAN_MAX_LINEAR_ACC = 0.6
+#: path's forward speed too): the model's max_linear_acc. planning_node models it
+#: (_scan_executed).
+SCAN_MAX_LINEAR_ACC = ROBOT_CONFIG.max_linear_acc
 #: The VIO is judged against the chassis's leg odometry (/unitree/odometry) over this window
 #: (s): what each says the body turned and moved. Walking and turning on a B2 the two agree
 #: to 6.9 deg and about 0.2 m at most, the VIO's own jumps aside (5 bags, 2026-11-19).
@@ -210,8 +211,8 @@ class CmdVelControlNode(Node):
         self.path_stale_stop_s = 0.8
         self.path_stale_slow_factor = 3.5
         self.path_stale_stop_factor = 5.0
-        self.max_linear_acc = SCAN_MAX_LINEAR_ACC   # m/s^2, speeding up
-        self.max_linear_decel = self.robot.max_linear_decel  # m/s^2, slowing down (per robot)
+        self.max_linear_acc = SCAN_MAX_LINEAR_ACC   # m/s^2, speeding up (per model)
+        self.max_linear_decel = self.robot.max_linear_decel  # m/s^2, slowing down (per model)
         self.max_angular_acc = 0.8  # rad/s^2
         self.max_angular_speed = self.robot.max_angular_vel  # rad/s
         self.max_forward_speed = self.robot.max_linear_vel  # m/s

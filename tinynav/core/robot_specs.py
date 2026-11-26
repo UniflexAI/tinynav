@@ -38,6 +38,11 @@ class ObstacleConfig:
     #: above the band are floating obstacles and keep a single-voxel noise floor.
     ground_band_m: float = 0.3
     dilation_cells: int = 0
+    #: What tops out lower than this above the floor is floor (m): a step or a bump the
+    #: robot walks over, not an obstacle. A cell's highest occupied voxel is measured
+    #: from the floor (FLOOR_CLEARANCE_M under robot_z_bottom). 0 is off: the band and
+    #: the span filter alone decide. A climb region keeps its own step rule.
+    step_height_m: float = 0.0
 
 
 
@@ -99,13 +104,23 @@ class RobotConfig:
     max_linear_vel: float = 1.0
     min_angular_vel: float = 0.1
     max_angular_vel: float = 0.75
+    #: The open-space forward speed with no capture-speed prior (m/s), at most
+    #: max_linear_vel: what pilot's nav_node.driver caps a prior-less leg at
+    #: (`robot.open_speed`). SCAN plans at traj_max_vel, which a model that raises this
+    #: raises with it.
+    open_linear_vel: float = 0.6
+    #: How fast cmd_vel_control lets the commanded linear speed grow (m/s^2), and so
+    #: what planning's controller model (controller_drive) ramps at. Per model: a
+    #: humanoid pitches over on a ramp a quadruped takes in its stride. Slowing down is
+    #: max_linear_decel.
+    max_linear_acc: float = 0.6
     #: The slowest turn in place, where the gait needs more than min_angular_vel to
     #: take a step at all (`FREE_GAIT_FLOORS`); 0 is no floor beyond it.
     min_spin_vel: float = 0.0
-    #: How fast cmd_vel_control may slow the robot down (m/s^2). Speeding up stays at
-    #: its 0.6; braking does not have to, and at 0.6 a stop from 0.6 m/s takes a full
-    #: second of travel toward whatever the planner stopped for. The default keeps that
-    #: for a robot nobody has measured braking on.
+    #: How fast cmd_vel_control may slow the robot down (m/s^2), apart from
+    #: max_linear_acc: at 0.6 a stop from 0.6 m/s takes a full second of travel toward
+    #: whatever the planner stopped for. The default keeps that for a robot nobody has
+    #: measured braking on.
     max_linear_decel: float = 0.6
     #: The local trajectory's limits (SCAN's, and the controller tracking it):
     #: its speed and acceleration (m/s, m/s^2), and the sideways speed (m/s) the controller
@@ -123,6 +138,10 @@ class RobotConfig:
     #: How many equal circles stand in for the footprint where a check is against
     #: points rather than a grid (the movers' forecasts): more is a tighter cover.
     body_circles: int = 2
+    #: How fast pilot turns in place to a heading (rad/s): its lookat_turn -- an
+    #: arrival's face, the turn server, the dock's alignment. 0.35 is what it ran for
+    #: every model; lookat_turn's lead and pulse are tuned to it.
+    face_turn_vel: float = 0.35
     obstacle: ObstacleConfig = field(default_factory=ObstacleConfig)
 
     @property
@@ -328,11 +347,23 @@ G1_CONFIG = RobotConfig(
     camera_fwd=0.064, camera_left=0.035,
     safety_radius=0.15,
     min_linear_vel=0.2, min_angular_vel=0.3,
+    # Half the default ramp both ways, against falls (8038 has run 0.3 since
+    # 2026-10-21); SCAN plans at the same acceleration, so it plans no ramp the
+    # controller cannot follow.
+    max_linear_acc=0.3, max_linear_decel=0.3, traj_max_acc=0.3,
+    # Faster than the default 0.6 m/s and 0.75 rad/s (8038, 2026-11-24): SCAN plans at
+    # the open speed. At 0.3 m/s^2, 0.8 m/s stops in ~1.1 m, inside the 5 m local grid.
+    open_linear_vel=0.8, traj_max_vel=0.8, max_angular_vel=1.0,
+    # Turns to a heading at 0.6 rad/s, not the default 0.35 (8038, 2026-11-24): a face
+    # of 120-180 deg took 9-12 s.
+    face_turn_vel=0.6,
     # Pelvis 0.78 m up ([RLG] g1_config.py base_height_target; [ROS] FK 0.784 at the
     # default stance) + 0.460 = 1.24 m camera height -> -1.18. The default -0.45 left
     # g1 blind below ~0.79 m. The top: the head's top is 0.092 m over the lens
     # ([G1-URDF] glb, 1.344 m vs 1.252 m) + 0.05 -> 0.14.
-    obstacle=ObstacleConfig(robot_z_bottom=-1.18, robot_z_top=0.14),
+    # step_height_m: what tops out under 0.20 m over the floor is floor a g1 steps over
+    # (8038, 2026-11-24): the band's bottom alone left anything over ~0.12 m blocking.
+    obstacle=ObstacleConfig(robot_z_bottom=-1.18, robot_z_top=0.14, step_height_m=0.20),
 )
 
 #: This rig's measured camera offset, over the robot type's. `forward_m` / `left_m`
