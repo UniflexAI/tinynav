@@ -500,6 +500,16 @@ SCAN_DETOUR_STEP_M = 0.25
 SCAN_DETOUR_TRIES = 2
 SCAN_LOOK_S = 0.8
 SCAN_TURN_CHECK_RAD = 0.2
+#: A plan from rest starts along the body's heading (_scan_start_state, the model's
+#: scan_start_along_heading), at its scan_start_speed and SCAN_START_ACC_SHARE of
+#: traj_max_acc, where the local target is within SCAN_START_MAX_OFF_RAD of the nose and
+#: SCAN_START_MIN_M away; one guess, SCAN_START_BUDGET_SHARE of the frame's budget, and
+#: refused, it is planned from rest as SCAN plans it -- not tried along the nose again
+#: for that target until a plan is driven.
+SCAN_START_MAX_OFF_RAD = np.deg2rad(90.0)
+SCAN_START_MIN_M = 0.6
+SCAN_START_ACC_SHARE = 0.8
+SCAN_START_BUDGET_SHARE = 0.5
 #: The escape (tinynav_scan_bind.escape, _escape_step): ESCAPE_AFTER_S (s) into a standstill
 #: -- one lasting while the robot stays within ESCAPE_EPISODE_M (m) of where it first stood and
 #: no plan is driven; step 1's moves (_scan_escape) inside it do not end it, and stop being
@@ -1003,6 +1013,7 @@ class PlanningNode(Node):
         self._scan_raised = {}      # _scan_relief's raise per grid while the body stays pressed
         # Plans failed in a row (continuous_failures_count_): the random first guess's spread.
         self._scan_fails = 0
+        self._scan_along_refused = None   # the target a start along the nose was refused for
         # When a move to make room for a turn may be looked for again (_scan_escape); the
         # standstill under way (_scan_standstill) and the target of the frame planned; the
         # answer of the last frame stood (_plan_scan's reuse); where standstills are written.
@@ -2015,6 +2026,28 @@ class PlanningNode(Node):
                 return np.asarray(r['point'], float), r['way'], r.get('turns', [])
         return None
 
+    def _scan_start_state(self, init_p, theta0, goal, target):
+        """(velocity, acceleration, both (2,)) a plan from rest starts with along the body's
+        heading `theta0` (SCAN_START_*, the model's scan_start_along_heading and
+        scan_start_speed), or None: off; no local target `goal`; one off the nose by more than
+        SCAN_START_MAX_OFF_RAD -- the controller turns to it first, as it did -- or nearer
+        than SCAN_START_MIN_M; or refused along the nose already for this `target`, until a
+        plan is driven (_scan_along_refused)."""
+        if not ROBOT_CONFIG.scan_start_along_heading or goal is None:
+            return None
+        refused = self._scan_along_refused
+        if refused is not None and np.hypot(*(np.asarray(target[:2], float) - refused)) < SCAN_TARGET_MOVED_M:
+            return None
+        d = np.asarray(goal, float) - np.asarray(init_p[:2], float)
+        if np.hypot(*d) < SCAN_START_MIN_M:
+            return None
+        off = float(np.arctan2(d[1], d[0])) - theta0
+        if abs(np.arctan2(np.sin(off), np.cos(off))) >= SCAN_START_MAX_OFF_RAD:
+            return None
+        nose = np.array([np.cos(theta0), np.sin(theta0)])
+        speed = min(ROBOT_CONFIG.scan_start_speed, SCAN_PARAMS['max_vel'])
+        return nose * speed, nose * SCAN_START_ACC_SHARE * SCAN_PARAMS['max_acc']
+
     def _plan_scan(self, init_p, theta0, obstacle_mask, body, target, num_steps, now, esdf):
         """(rows (1, num_steps, 7), params (1, 3), what happened, stopped): the planner's
         trajectory, SCAN-Planner's FSM over tinynav_scan_bind.plan. In order: a frame stood
@@ -2195,38 +2228,57 @@ class PlanningNode(Node):
             if how == ', detour':
                 # Round what the polynomial's straight line runs through: the way first.
                 guesses = ['way'] + [g for g in guesses if g != 'way']
+            starts = [(v0, a0, '')]
+            seed = self._scan_start_state(init_p, theta0, goal, target) if traj is None else None
+            if seed is not None:
+                # Along the nose first, one guess on part of the budget; refused, from rest as
+                # SCAN plans it, with every guess and what is left -- its failure not counted.
+                starts.insert(0, (*seed, ', along'))
             # The plans' own budget: reach's time is not theirs (a dead end's is ~15 ms on a Jetson).
             t_begin = time.monotonic()
-            for attempt, guess in enumerate(guesses[:1 + SCAN_RANDOM_TRIES]):
-                left = SCAN_BUDGET_MS - (time.monotonic() - t_begin) * 1e3
-                if left <= 0.0:
-                    reasons.append('time budget')
-                    break
-                random_init = guess == 'random'
-                out = self._scan.plan(sdf, float(self.origin[0]), float(self.origin[1]), self.resolution,
-                                      np.asarray(init_p[:2], float), v0, a0, goal, goal_v, circ,
-                                      circ_r, self._circle_margin(), SCAN_PARAMS, random_init, self._scan_fails,
-                                      self._scan_fails + attempt, left,
-                                      init_way=way if guess == 'way' else np.zeros((0, 2)),
-                                      mover_times=mover_times, mover_centres=mover_centres, mover_radii=mover_radii)
-                if not out['ok']:
-                    reasons.append(out['reason'])
+            for v_start, a_start, along in starts:
+                tries = guesses[:1] if along else guesses[:1 + SCAN_RANDOM_TRIES]
+                for attempt, guess in enumerate(tries):
+                    left = SCAN_BUDGET_MS - (time.monotonic() - t_begin) * 1e3
+                    if left <= 0.0:
+                        reasons.append('time budget')
+                        break
+                    if along:
+                        left *= SCAN_START_BUDGET_SHARE
+                    random_init = guess == 'random'
+                    out = self._scan.plan(sdf, float(self.origin[0]), float(self.origin[1]), self.resolution,
+                                          np.asarray(init_p[:2], float), v_start, a_start, goal, goal_v, circ,
+                                          circ_r, self._circle_margin(), SCAN_PARAMS, random_init, self._scan_fails,
+                                          self._scan_fails + attempt, left,
+                                          init_way=way if guess == 'way' else np.zeros((0, 2)),
+                                          mover_times=mover_times, mover_centres=mover_centres,
+                                          mover_radii=mover_radii)
+                    if not out['ok']:
+                        reasons.append(('along: ' if along else '') + out['reason'])
+                        if not along:
+                            self._scan_fails += 1
+                        continue
+                    cand = dict(ctrl=out['ctrl'], ts=out['ts'], duration=out['duration'], t=0.0, now=now,
+                                start=np.asarray(init_p[:2], float), target=np.asarray(target[:2], float))
+                    row, turn, dense = self._scan_rows(cand, 0.0, init_p, theta0, n)
+                    refusal, p = self._scan_refusal(row, turn, init_p, theta0, gate, unseen)
+                    if refusal is None:
+                        self._scan_dense = dense
+                        found = (cand, row, p, f"plan ({guess}{how}{along}, "
+                                                f"rebounds {out['rebounds']}, restarts {out['restarts']})")
+                        self._scan_fails = 0
+                        self._scan_along_refused = None
+                        break
+                    reasons.append(('along: ' if along else '') + refusal)
+                    if along:
+                        continue
+                    if refusal in ('turn collides', 'collides') and abs(turn) > SCAN_TURN_CHECK_RAD:
+                        spot_turn = turn
                     self._scan_fails += 1
-                    continue
-                cand = dict(ctrl=out['ctrl'], ts=out['ts'], duration=out['duration'], t=0.0, now=now,
-                            start=np.asarray(init_p[:2], float), target=np.asarray(target[:2], float))
-                row, turn, dense = self._scan_rows(cand, 0.0, init_p, theta0, n)
-                refusal, p = self._scan_refusal(row, turn, init_p, theta0, gate, unseen)
-                if refusal is None:
-                    self._scan_dense = dense
-                    found = (cand, row, p, f"plan ({guess}{how}, "
-                                            f"rebounds {out['rebounds']}, restarts {out['restarts']})")
-                    self._scan_fails = 0
+                if found is not None:
                     break
-                reasons.append(refusal)
-                if refusal in ('turn collides', 'collides') and abs(turn) > SCAN_TURN_CHECK_RAD:
-                    spot_turn = turn
-                self._scan_fails += 1
+                if along:
+                    self._scan_along_refused = np.asarray(target[:2], float)
         if found is not None:
             self._scan_traj, row, p, said = found
             self._scan_still = self._scan_episode = None

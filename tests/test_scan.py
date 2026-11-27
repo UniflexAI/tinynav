@@ -6,6 +6,7 @@ image built before it does not have.
 """
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import tempfile
@@ -1069,6 +1070,117 @@ class NodeTest(unittest.TestCase):
         _, _, said, stopped = self._frame(mask, [0.0, 0.0], 0.0, [3.0, 0.0], 100.0)
         self.assertFalse(stopped, said)
         self.assertTrue(said.startswith('plan'), said)
+
+    def _from_rest_on(self, route, mask=None, along=True, speed=None):
+        """The first frame from rest at the origin facing +x on `route`, the model's start
+        along the nose `along` at `speed` (None: the model's)."""
+        mask = np.zeros(SHAPE, bool) if mask is None else mask
+        self.n._route_in_world = lambda: np.asarray(route, float)
+        cfg = dataclasses.replace(pn.ROBOT_CONFIG, scan_start_along_heading=along,
+                                  **({} if speed is None else {'scan_start_speed': speed}))
+        with mock.patch.object(pn, 'ROBOT_CONFIG', cfg):
+            return self._frame(mask, [0.0, 0.0], 0.0, list(route[-1]), 100.0)
+
+    def _start(self):
+        """(heading the controller is given first, deg off the nose; speed at t=0, m/s) of the
+        trajectory planned."""
+        traj = self.n._scan_traj
+        _, v, _ = sb.evaluate(traj['ctrl'], traj['ts'], np.array([0.0]))
+        return np.rad2deg(pn.heading_of_pose7(self.n._scan_dense[0, 0])), float(np.hypot(*v[0]))
+
+    def test_from_rest_a_route_bending_later_is_set_off_on_along_the_nose(self):
+        """A route turning 45 deg right 2 m on: planned from rest it first swung 44 deg the
+        other way, which the controller turned the body to (8038, 2026-11-27); along the
+        nose it sets off within a few degrees of it, at the model's start speed."""
+        route = [[0.0, 0.0], [2.0, 0.0], [2.0 + 3.0 * np.cos(-np.pi / 4), 3.0 * np.sin(-np.pi / 4)]]
+        _, _, said, stopped = self._from_rest_on(route, along=False)
+        self.assertFalse(stopped, said)
+        swung, _ = self._start()
+        self.assertGreater(swung, 10.0)         # left, away from the bend (44 deg for a g1)
+        self.n._scan_traj = None
+        _, _, said, stopped = self._from_rest_on(route, speed=0.2)
+        self.assertFalse(stopped, said)
+        self.assertIn(', along', said)
+        heading, speed = self._start()
+        self.assertLess(abs(heading), 10.0)
+        self.assertLess(abs(heading), swung - 5.0)
+        self.assertAlmostEqual(speed, 0.2, places=3)
+
+    def test_from_rest_at_no_start_speed_it_sets_off_from_rest_accelerating_along_the_nose(self):
+        """A model with no start speed (every one but the g1): from rest, as it was, its
+        acceleration along the nose -- the swing away from the bend under 70% of what it was
+        (a g1's 44 deg to 19, a go2's 14 to 9: its speed does the rest, test above)."""
+        route = [[0.0, 0.0], [2.0, 0.0], [2.0 + 3.0 * np.cos(-np.pi / 4), 3.0 * np.sin(-np.pi / 4)]]
+        self._from_rest_on(route, along=False)
+        swung, _ = self._start()
+        self.n._scan_traj = None
+        _, _, said, _ = self._from_rest_on(route, speed=0.0)
+        self.assertIn(', along', said)
+        heading, speed = self._start()
+        self.assertLess(abs(heading), 0.7 * swung)
+        self.assertLess(speed, 1e-3)
+
+    def test_a_start_along_the_nose_refused_is_planned_from_rest_as_before(self):
+        """A box 0.55 m in front: the start along the nose runs into it, and the plan is the
+        one from rest, round it."""
+        mask = _box(np.zeros(SHAPE, bool), 0.55, 1.0, -0.5, 0.5)
+        route = [[0.0, 0.0], [4.0, 0.0]]
+        _, _, before, _ = self._from_rest_on(route, mask, along=False)
+        self.n._scan_traj = None
+        _, _, said, stopped = self._from_rest_on(route, mask)
+        self.assertFalse(stopped, said)
+        self.assertNotIn(', along', said)
+        self.assertEqual(said.split(', rebounds')[0], before.split(', rebounds')[0])
+
+    def test_refused_along_the_nose_and_from_rest_that_target_is_not_tried_along_it_again(self):
+        """Standing, every plan refused: the start along the nose is not spent on again each
+        frame for the same target; from rest is tried every frame, as it was."""
+        starts = []
+
+        def no(*a, **k):
+            starts.append(bool(np.asarray(a[5], float).any() or np.asarray(a[6], float).any()))
+            return dict(ok=False, reason='no')
+        self._stub(np.array([[0.0, 0.0], [2.0, 0.0], [4.0, 0.0]]), plan=no)
+        route = [[0.0, 0.0], [4.0, 0.0]]
+        self._from_rest_on(route, speed=0.2)
+        self.assertEqual(starts[0], True)
+        self.assertFalse(any(starts[1:]), starts)
+        del starts[:]
+        self._from_rest_on(route, speed=0.2)
+        self.assertTrue(starts)
+        self.assertFalse(any(starts), starts)
+
+    def test_a_target_behind_the_shoulder_is_not_set_off_on_along_the_nose(self):
+        """At or past a right angle off the nose the controller turns to it first, as it did."""
+        _, _, said, _ = self._from_rest_on([[0.0, 0.0], [-0.5, 2.5]])
+        self.assertNotIn(', along', said)
+
+    def test_switched_off_a_plan_from_rest_is_the_one_from_rest(self):
+        route = [[0.0, 0.0], [2.0, 0.0], [2.0 + 3.0 * np.cos(-np.pi / 4), 3.0 * np.sin(-np.pi / 4)]]
+        _, _, off, _ = self._from_rest_on(route, along=False)
+        ctrl_off = self.n._scan_traj['ctrl'].copy()
+        self.n._scan_traj = None
+        self._from_rest_on(route, along=False)
+        self.assertNotIn(', along', off)
+        np.testing.assert_allclose(self.n._scan_traj['ctrl'], ctrl_off)
+
+    def test_a_plan_while_driving_starts_from_the_driven_one_not_the_nose(self):
+        """Only a plan from rest is set off along the nose: one planned again under way starts
+        at the driven trajectory's velocity, as SCAN does."""
+        route = [[0.0, 0.0], [4.0, 0.0]]
+        self._from_rest_on(route, speed=0.2)
+        calls = []
+
+        def spy(*a, **k):
+            calls.append(np.asarray(a[5], float).copy())
+            return sb.plan(*a, **k)
+        self.n._scan = _bind(plan=spy)
+        traj = self.n._scan_traj
+        traj['t'] = traj['duration']     # driven to its end: planned again, under way
+        cfg = dataclasses.replace(pn.ROBOT_CONFIG, scan_start_along_heading=True, scan_start_speed=0.2)
+        with mock.patch.object(pn, 'ROBOT_CONFIG', cfg):
+            _, _, said, _ = self._frame(np.zeros(SHAPE, bool), [0.0, 0.0], 0.0, [4.0, 0.0], 100.1)
+        self.assertNotIn(', along', said)
 
     def test_its_clock_stands_while_the_controller_turns_first(self):
         mask = np.zeros(SHAPE, bool)

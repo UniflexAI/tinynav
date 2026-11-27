@@ -132,6 +132,18 @@ class RobotConfig:
     traj_max_vel: float = 0.6
     traj_max_acc: float = 0.6
     max_lateral_vel: float = 0.3
+    #: How SCAN starts a trajectory from rest (planning_node._scan_start_state): along
+    #: the body's heading. Planned from rest with no start direction, a B-spline to a
+    #: local target its route bends away from swings out the other way first, and the
+    #: controller turns the body to that swing before following the curve back (8038,
+    #: 2026-11-27: 31 and 58 deg off the nose setting off). Refused along the heading (a
+    #: wall in front), it is planned from rest as before. The rig's file may switch it.
+    scan_start_along_heading: bool = True
+    #: The speed (m/s) such a start sets off at: where commands under the gait's stepping
+    #: floor take no step, that floor, so the trajectory does not spend its first second
+    #: asking for speeds the body stands through; 0 ramps up from rest. The rig's file
+    #: may set it.
+    scan_start_speed: float = 0.0
     #: SCAN's clearance (m) at the body's sides off the obstacles as they are, in place of
     #: the obstacle dilation and its margin; None plans on the dilated grid.
     scan_side_clearance: float | None = None
@@ -389,6 +401,10 @@ G1_CONFIG = RobotConfig(
     # past the heading left it 5 deg past -- the drive that followed turned it back
     # (8038, 2026-11-27 09:33). Aims at the heading.
     face_turn_overshoot_deg=0.0,
+    # Setting off from rest at its stepping floor (min_linear_vel), then up at
+    # traj_max_acc: ramped from zero it was asked under 0.2 m/s for ~0.7 s and stood
+    # through it, a 3 s pause after every turn before a leg (8038, 2026-11-27).
+    scan_start_speed=0.2,
     # Pelvis 0.78 m up ([RLG] g1_config.py base_height_target; [ROS] FK 0.784 at the
     # default stance) + 0.460 = 1.24 m camera height -> -1.18. The default -0.45 left
     # g1 blind below ~0.79 m. The top: the head's top is 0.092 m over the lens
@@ -489,7 +505,8 @@ def with_measured_camera(config, path=CAMERA_OFFSET_PATH):
     offset (`forward_m` / `left_m`, the looper plugin's), the obstacle band's bottom
     FLOOR_CLEARANCE_M above the floor when its height was measured (`floor_at` /
     `up_m`), the footprint (all of FOOTPRINT_FIELDS, written by hand) and the
-    `footprint_scale` collision checking applies to it; the type's value for anything
+    `footprint_scale` collision checking applies to it, SCAN's start from rest
+    (`scan_start_along_heading`, `scan_start_speed`); the type's value for anything
     it does not set. `config` itself when there is no file or it cannot be read. An
     unreadable one is said on stderr, because every process that plans imports this
     and none of them should fail to start over it."""
@@ -509,6 +526,16 @@ def with_measured_camera(config, path=CAMERA_OFFSET_PATH):
         if 'footprint_scale' in doc:
             out = replace(out, footprint_scale=footprint_scale_of(
                 doc['footprint_scale'], path))
+        if 'scan_start_along_heading' in doc:
+            on = doc['scan_start_along_heading']
+            if not isinstance(on, bool):
+                raise ValueError(f'scan_start_along_heading is not true or false: {on!r}')
+            out = replace(out, scan_start_along_heading=on)
+        if 'scan_start_speed' in doc:
+            speed = float(doc['scan_start_speed'])
+            if not 0.0 <= speed <= out.traj_max_vel:
+                raise ValueError(f'scan_start_speed {speed!r} is not within 0..{out.traj_max_vel}')
+            out = replace(out, scan_start_speed=speed)
         if 'floor_at' in doc:
             out = replace(out, obstacle=replace(
                 out.obstacle, robot_z_bottom=-(float(doc['up_m']) - FLOOR_CLEARANCE_M)))

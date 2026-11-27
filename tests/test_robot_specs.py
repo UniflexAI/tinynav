@@ -176,3 +176,36 @@ def test_the_g1_plans_at_its_open_speed_on_its_own_ramp():
     assert (g1.traj_max_vel, g1.open_linear_vel) == (0.8, 0.8)
     assert (g1.traj_max_acc, g1.max_linear_acc, g1.max_linear_decel) == (0.3, 0.3, 0.6)
     assert g1.obstacle.step_height_m == 0.20
+
+
+def test_the_g1_sets_off_at_its_stepping_floor_and_every_other_model_from_rest():
+    """Under min_linear_vel a g1 takes no step (8038, 2026-11-27): a plan from rest sets
+    off at it. Every other model ramps up from rest, as SCAN plans."""
+    g1 = TYPES['G1_CONFIG']
+    assert g1.scan_start_speed == g1.min_linear_vel == 0.2
+    assert {n: c.scan_start_speed for n, c in TYPES.items() if n != 'G1_CONFIG'} == {
+        n: 0.0 for n in TYPES if n != 'G1_CONFIG'}
+    assert all(c.scan_start_along_heading for c in TYPES.values())
+
+
+@pytest.mark.parametrize('name', sorted(TYPES))
+def test_the_start_speed_is_one_scan_may_plan(name):
+    assert 0.0 <= TYPES[name].scan_start_speed <= TYPES[name].traj_max_vel
+
+
+def test_the_rig_s_file_switches_the_start_along_the_nose_and_its_speed(tmp_path):
+    path = tmp_path / 'camera_offset.json'
+    path.write_text(json.dumps({'scan_start_along_heading': False, 'scan_start_speed': 0.0}))
+    got = with_measured_camera(TYPES['G1_CONFIG'], path)
+    assert (got.scan_start_along_heading, got.scan_start_speed) == (False, 0.0)
+    assert replace(got, scan_start_along_heading=True, scan_start_speed=0.2) == TYPES['G1_CONFIG']
+
+
+@pytest.mark.parametrize('bad', ['{"scan_start_along_heading": "false"}', '{"scan_start_along_heading": 0}',
+                                 '{"scan_start_speed": -0.1}', '{"scan_start_speed": 5}',
+                                 '{"scan_start_speed": "fast"}', '{"scan_start_speed": NaN}'])
+def test_a_start_setting_that_is_not_one_is_refused(tmp_path, capsys, bad):
+    path = tmp_path / 'camera_offset.json'
+    path.write_text(bad)
+    assert with_measured_camera(GO2_CONFIG, path) is GO2_CONFIG
+    assert str(path) in capsys.readouterr().err
