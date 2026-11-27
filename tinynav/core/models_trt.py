@@ -11,6 +11,7 @@ from cuda import cudart
 import ctypes
 import einops
 import logging
+import os
 from pathlib import Path
 
 numpy_to_ctypes = {
@@ -22,6 +23,10 @@ numpy_to_ctypes = {
     np.dtype(np.int64):  ctypes.c_int64,
     np.dtype(np.bool_):  ctypes.c_bool
 }
+
+
+def _model_path(filename):
+    return os.path.join(os.environ.get("TINYNAV_MODEL_DIR", "/tinynav/tinynav/models"), filename)
 
 
 def disparity_to_depth(disparity: np.ndarray, baseline: float, focal_length: float) -> np.ndarray:
@@ -146,7 +151,9 @@ class TRTBase:
 
 
 class SuperPointTRT(TRTBase):
-    def __init__(self, engine_path=f"/tinynav/tinynav/models/superpoint_fp16_dynamic_{platform.machine()}.plan"):
+    def __init__(self, engine_path=None):
+        if engine_path is None:
+            engine_path = _model_path(f"superpoint_fp16_dynamic_{platform.machine()}.plan")
         super().__init__(engine_path)
         # model input [1,1,H,W]
         self.input_shape = self.inputs[0]["shape"][2:4] # [H,W]
@@ -182,7 +189,9 @@ class SuperPointTRT(TRTBase):
         return results
 
 class LightGlueTRT(TRTBase):
-    def __init__(self, engine_path=f"/tinynav/tinynav/models/lightglue_fp16_{platform.machine()}.plan"):
+    def __init__(self, engine_path=None):
+        if engine_path is None:
+            engine_path = os.environ.get("TINYNAV_LIGHTGLUE_ENGINE") or _model_path(f"lightglue_fp16_{platform.machine()}.plan")
         super().__init__(engine_path)
 
     # default threshold as
@@ -233,7 +242,9 @@ def tag_output_path(output_path: str, tag: str) -> str:
 
 
 class Dinov2TRT(TRTBase):
-    def __init__(self, engine_path=f"/tinynav/tinynav/models/dinov2_base_224x224_fp16_{platform.machine()}.plan"):
+    def __init__(self, engine_path=None):
+        if engine_path is None:
+            engine_path = _model_path(f"dinov2_base_224x224_fp16_{platform.machine()}.plan")
         super().__init__(engine_path)
 
     def preprocess_image(self, image, target_size=224):
@@ -278,7 +289,9 @@ class Dinov2TRT(TRTBase):
 
 
 class SigLIPImageTRT(TRTBase):
-    def __init__(self, engine_path=f"/tinynav/tinynav/models/siglip_vit_b_16_webli_image_fp16_{platform.machine()}.plan"):
+    def __init__(self, engine_path=None):
+        if engine_path is None:
+            engine_path = _model_path(f"siglip_vit_b_16_webli_image_fp16_{platform.machine()}.plan")
         super().__init__(engine_path)
         if len(self.inputs) != 1:
             raise RuntimeError(f"SigLIP image engine must have 1 input, got {len(self.inputs)}")
@@ -313,15 +326,19 @@ class SigLIPImageTRT(TRTBase):
 class SigLIPTextTRT(TRTBase):
     def __init__(
         self,
-        engine_path=f"/tinynav/tinynav/models/siglip_vit_b_16_webli_text_fp16_{platform.machine()}.plan",
-        tokenizer_path="/tinynav/tinynav/models/siglip_vit_b_16_webli_tokenizer.json",
+        engine_path=None,
+        tokenizer_path=None,
     ):
+        if engine_path is None:
+            engine_path = _model_path(f"siglip_vit_b_16_webli_text_fp16_{platform.machine()}.plan")
         super().__init__(engine_path)
         try:
             from tokenizers import Tokenizer
         except ImportError as exc:
             raise ImportError("SigLIP text retrieval requires the tokenizers package") from exc
 
+        if tokenizer_path is None:
+            tokenizer_path = _model_path("siglip_vit_b_16_webli_tokenizer.json")
         self.tokenizer = Tokenizer.from_file(tokenizer_path)
         self.output_name = self.outputs[0]["name"]
         self.input_by_name = {inp["name"]: inp for inp in self.inputs}
@@ -360,9 +377,9 @@ class SigLIPTextTRT(TRTBase):
 class SigLIPTRT:
     def __init__(
         self,
-        image_engine_path=f"/tinynav/tinynav/models/siglip_vit_b_16_webli_image_fp16_{platform.machine()}.plan",
-        text_engine_path=f"/tinynav/tinynav/models/siglip_vit_b_16_webli_text_fp16_{platform.machine()}.plan",
-        tokenizer_path="/tinynav/tinynav/models/siglip_vit_b_16_webli_tokenizer.json",
+        image_engine_path=None,
+        text_engine_path=None,
+        tokenizer_path=None,
     ):
         self.image_engine_path = image_engine_path
         self.text_engine_path = text_engine_path
@@ -384,8 +401,10 @@ class SigLIPTRT:
 class FoundationStereoTRT(TRTBase):
     def __init__(
         self,
-        engine_path=f"/tinynav/tinynav/models/foundation_stereo_11-33-40_256x320_4_{platform.machine()}.plan",
+        engine_path=None,
     ):
+        if engine_path is None:
+            engine_path = _model_path(f"foundation_stereo_11-33-40_256x320_4_{platform.machine()}.plan")
         super().__init__(engine_path)
         if len(self.inputs) != 2:
             raise RuntimeError(f"FoundationStereo engine must have 2 inputs, got {len(self.inputs)}")
@@ -461,7 +480,9 @@ class RetinifyTRT(TRTBase):
                 pass
         return super()._get_static_shape(name)
 
-    def __init__(self, engine_path=f"/tinynav/tinynav/models/retinify_0_1_5_dynamic_{platform.machine()}.plan"):
+    def __init__(self, engine_path=None):
+        if engine_path is None:
+            engine_path = os.environ.get("TINYNAV_RETINIFY_ENGINE") or _model_path(f"retinify_0_1_5_dynamic_{platform.machine()}.plan")
         super().__init__(engine_path)
         if len(self.inputs) != 2:
             raise RuntimeError(f"Retinify disp-only engine must have 2 inputs, got {len(self.inputs)}")

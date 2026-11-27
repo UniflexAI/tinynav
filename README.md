@@ -202,6 +202,35 @@ Before you begin, make sure you have the following installed:
 - For **x86_64** (PC): [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html) (for GPU support)
 - For **Jetson Orin**: [JetPack SDK](https://developer.nvidia.com/embedded/jetpack) version 6.2 or higher
 
+### JetPack 5.1.1 geometry engines
+
+On an Orin with CUDA 11.4 and TensorRT 8.5.2, build SuperPoint, DINOv2, and the
+FP32 LightGlue compatibility export on the target board. Fetch the model
+weights with Git LFS and use a Python environment with ONNX installed.
+
+```bash
+make -C tinynav/models jetpack51 TRTEXEC=/usr/src/tensorrt/bin/trtexec
+export TINYNAV_MODEL_DIR="$PWD/tinynav/models/build/jetpack51"
+export TINYNAV_LIGHTGLUE_ENGINE="$TINYNAV_MODEL_DIR/lightglue_trt85_fp32_aarch64.plan"
+```
+
+For 448 x 544 (height x width) R1 head stereo inputs, the optional target
+`jetpack51-retinify-r1` builds `retinify_r1_448x544_trt85_aarch64.plan` in that
+directory. Set `TINYNAV_RETINIFY_ENGINE` to its path if using this profile.
+Pass the model paths as seen by the inference process, including any container
+mounts.
+
+Check a plan with `python tests/verify_lightglue_trt85.py --help`. The verifier
+accepts a saved reference pair, an input with an empty keypoint mask, and a
+reference NPZ containing `match_indices` and `score` from the original ONNX.
+Each input directory contains one raw `<tensor-name>.bin` file per ONNX input
+using the input's dtype and shape. The verifier checks exact match indices,
+zero masked matches at the input threshold, and finite scores.
+
+This target covers model building and the standalone matcher check.
+A JetPack 5.1.1 ROS application runtime and semantic mapping support still
+require separate integration.
+
 ## 🚀 Quick Start
 
 1. **Check the environment**

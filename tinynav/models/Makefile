@@ -40,7 +40,19 @@ FLEX_MATCH := flexglue_matcher_prescale_cuda_$(ARCH).plan
 
 ENGINES := $(DINO_ENGINE) $(LIGHTGLUE_ENGINE) $(SUPERPOINT_ENGINE) $(RETINIFY_ENGINE) $(SIGLIP_IMAGE_ENGINE) $(SIGLIP_TEXT_ENGINE)
 
-.PHONY: flexglue help all dinov2 superpoint lightglue retinify foundation_stereo siglip clean
+JETPACK51_DIR := build/jetpack51
+JETPACK51_DINO := $(JETPACK51_DIR)/$(DINO_ENGINE)
+JETPACK51_SUPERPOINT := $(JETPACK51_DIR)/$(SUPERPOINT_ENGINE)
+JETPACK51_LIGHTGLUE_ONNX := $(JETPACK51_DIR)/lightglue_trt85.onnx
+JETPACK51_LIGHTGLUE := $(JETPACK51_DIR)/lightglue_trt85_fp32_$(ARCH).plan
+JETPACK51_RETINIFY := $(JETPACK51_DIR)/retinify_r1_448x544_trt85_$(ARCH).plan
+
+RETINIFY_MIN_SIZE := 480x544
+RETINIFY_OPT_SIZE := 640x544
+RETINIFY_MAX_SIZE := 640x848
+
+
+.PHONY: flexglue help all dinov2 superpoint lightglue retinify foundation_stereo siglip clean jetpack51 jetpack51-retinify-r1
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z0-9_-]+:.*?## .*$$' $(MAKEFILE_LIST) | \
@@ -56,6 +68,20 @@ foundation_stereo: $(FOUNDATION_STEREO_ENGINE) ## Build FoundationStereo engine
 siglip: $(SIGLIP_IMAGE_ENGINE) $(SIGLIP_TEXT_ENGINE) ## Build SigLIP image/text engines
 
 flexglue: $(FLEX_DESC) $(FLEX_MATCH) ## Build both FlexGlue engines
+
+jetpack51: $(JETPACK51_SUPERPOINT) $(JETPACK51_DINO) $(JETPACK51_LIGHTGLUE) ## Build the JetPack 5.1 geometry engines
+jetpack51-retinify-r1: $(JETPACK51_RETINIFY) ## Build Retinify for native R1 stereo frames
+
+$(JETPACK51_DIR):
+	mkdir -p $@
+
+$(JETPACK51_DINO) $(JETPACK51_SUPERPOINT) $(JETPACK51_RETINIFY): | $(JETPACK51_DIR)
+
+$(JETPACK51_LIGHTGLUE_ONNX): $(LIGHTGLUE_ONNX) patch_lightglue_trt85.py | $(JETPACK51_DIR)
+	$(PYTHON) patch_lightglue_trt85.py $< $@
+
+$(JETPACK51_LIGHTGLUE): $(JETPACK51_LIGHTGLUE_ONNX)
+	$(TRTEXEC) --onnx=$< --saveEngine=$@ --noTF32 --avgTiming=1 --buildOnly
 
 $(FLEX_DESC): flexglue_descriptor.onnx
 	$(TRTEXEC) --onnx=$< --saveEngine=$@ --fp16 --skipInference --memPoolSize=workspace:1024
@@ -74,7 +100,7 @@ $(FLEX_MATCH): $(FLEX_MATCH_PATCHED_ONNX)
 	    --minShapes=kpts0:1x1x2,kpts1:1x1x2 --optShapes=kpts0:1x512x2,kpts1:1x512x2 \
 	    --maxShapes=kpts0:1x2048x2,kpts1:1x2048x2
 
-$(DINO_ENGINE): $(DINO_ONNX)
+$(DINO_ENGINE) $(JETPACK51_DINO): $(DINO_ONNX)
 	$(TRTEXEC) --onnx=$< --saveEngine=$@ \
         --shapes='pixel_values':1x3x224x224 --fp16
 
@@ -86,7 +112,7 @@ $(LIGHTGLUE_ENGINE): $(LIGHTGLUE_ONNX)
         --fp16
 
 # SuperPoint: one plan, dynamic (RealSense 240x424 + Looper 320x272).
-$(SUPERPOINT_ENGINE): $(SUPERPOINT_ONNX)
+$(SUPERPOINT_ENGINE) $(JETPACK51_SUPERPOINT): $(SUPERPOINT_ONNX)
 	$(TRTEXEC) --onnx=$< --saveEngine=$@ \
         --minShapes=image:1x1x240x272 \
         --optShapes=image:1x1x320x424 \
@@ -94,14 +120,18 @@ $(SUPERPOINT_ENGINE): $(SUPERPOINT_ONNX)
         --fp16
 
 # Retinify: one plan, one profile; min/max shapes cover RealSense (480x848) and Looper (640x544).
-$(RETINIFY_ENGINE): $(RETINIFY_ONNX)
+$(JETPACK51_RETINIFY): RETINIFY_MIN_SIZE := 448x544
+$(JETPACK51_RETINIFY): RETINIFY_OPT_SIZE := 448x544
+$(JETPACK51_RETINIFY): RETINIFY_MAX_SIZE := 448x544
+$(JETPACK51_RETINIFY): RETINIFY_BUILD_FLAGS := --workspace=1024 --buildOnly
+$(RETINIFY_ENGINE) $(JETPACK51_RETINIFY): $(RETINIFY_ONNX)
 	$(TRTEXEC) --onnx=$< --saveEngine=$@ \
-        --minShapes=left:1x480x544x1,right:1x480x544x1 \
-        --optShapes=left:1x640x544x1,right:1x640x544x1 \
-        --maxShapes=left:1x640x848x1,right:1x640x848x1 \
+        --minShapes=left:1x$(RETINIFY_MIN_SIZE)x1,right:1x$(RETINIFY_MIN_SIZE)x1 \
+        --optShapes=left:1x$(RETINIFY_OPT_SIZE)x1,right:1x$(RETINIFY_OPT_SIZE)x1 \
+        --maxShapes=left:1x$(RETINIFY_MAX_SIZE)x1,right:1x$(RETINIFY_MAX_SIZE)x1 \
         --precisionConstraints=obey \
         --layerPrecisions='/cost_volume/Unsqueeze:fp16,/cost_volume/post_process/conv_block3/conv_block3.0/BatchNormalization:fp32,/cost_volume/post_process/norm/norm.0/BatchNormalization:fp32,/disparity_refinement/disp_block3/disp_block3.2/block/block.0/BatchNormalization:fp32,/disparity_refinement/disp_block3/disp_block3.2/block/block.1/Relu:fp32,/disparity_refinement/disp_block5/disp_block5.9/bn/block/block.0/BatchNormalization:fp32,/disparity_refinement/disp_block5/disp_block5.9/bn/block/block.1/Relu:fp32,/disparity_refinement/disp_block5/disp_block5.10/block/block.0/BatchNormalization:fp32,/disparity_refinement/disp_block5/disp_block5.10/block/block.1/Relu:fp32,/disparity_refinement/upsample2_conv/upsample2_conv.0/BatchNormalization:fp32' \
-        --fp16
+        --fp16 $(RETINIFY_BUILD_FLAGS)
 
 # foundation_stereo.onnx export settings:
 #   --valid_iters 4
