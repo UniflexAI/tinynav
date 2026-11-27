@@ -427,6 +427,20 @@ def test_every_attribute_the_route_reads_is_built_in_init():
     assert not missing, f'_route_in_world reads what __init__ never builds: {missing}'
 
 
+def test_a_frame_reads_the_target_once():
+    """`poi_change_callback` clears `target_pose` from the executor thread while a frame
+    runs on the planning thread. A frame that checks it and reads it again can find it None
+    between the two (yishang-G1, 2026-11-27: arrival_distance on a 0-d array after an
+    arrival), so `sync_callback` takes one snapshot and plans from that."""
+    cls = next(n for n in ast.walk(_planning_source())
+               if isinstance(n, ast.ClassDef) and n.name == 'PlanningNode')
+    fn = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == 'sync_callback')
+    reads = [n.lineno for n in ast.walk(fn)
+             if isinstance(n, ast.Attribute) and isinstance(n.ctx, ast.Load)
+             and isinstance(n.value, ast.Name) and n.value.id == 'self' and n.attr == 'target_pose']
+    assert len(reads) == 1, f'sync_callback reads self.target_pose on lines {sorted(reads)}'
+
+
 # --- the gate's seen rule, the cells under the body --------------------------------
 
 _SHAPE, _RES, _ORIGIN = (160, 160), 0.05, np.array([-3.0, -3.0])

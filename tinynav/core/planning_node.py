@@ -2500,14 +2500,15 @@ class PlanningNode(Node):
 
         with Timer(text="[traj gen] Elapsed time: {milliseconds:.0f} ms"):
             init_p = self.camera_to_robot_center(T)
+            # One read: poi_change_callback clears it from the executor thread mid-frame.
+            target = self.target_pose
             # Nothing to plan toward without a goal. The occupancy grid and the ESDF above
             # are maintained either way.
-            if self.target_pose is None:
+            if target is None:
                 return
 
         with Timer(text="[route fields] Elapsed time: {milliseconds:.0f} ms"):
             route_xy = self._route_in_world()
-            target = self.target_pose
             # Strict follow: an obstacle on the route as far as the carrot aims the planner at
             # map_node's stop pose instead, so it does not start round it early; one as far
             # as the stop pose stands the robot. Off when either stream is stale.
