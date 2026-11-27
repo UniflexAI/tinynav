@@ -363,9 +363,9 @@ G1_CONFIG = RobotConfig(
     # 2026-10-21); SCAN plans at the same acceleration, so it plans no ramp the
     # controller cannot follow. Braking keeps the default 0.6 (max_linear_decel).
     max_linear_acc=0.3, traj_max_acc=0.3,
-    # Faster than the default 0.6 m/s and 0.75 rad/s (8038, 2026-11-24): SCAN plans at
-    # the open speed.
-    open_linear_vel=0.8, traj_max_vel=0.8, max_angular_vel=1.0,
+    # Faster than the default 0.6 m/s and 0.75 rad/s (8038, 2026-11-24). SCAN cruises at
+    # traj_max_vel / 1.2 (scan_planner.cpp's ts), so 0.96 to walk at the open speed.
+    open_linear_vel=0.8, traj_max_vel=0.96, max_angular_vel=1.0,
     # Turns to a heading at 0.6 rad/s, not the default 0.35 (8038, 2026-11-24): a face
     # of 120-180 deg took 9-12 s.
     face_turn_vel=0.6,
