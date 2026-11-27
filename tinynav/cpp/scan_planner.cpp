@@ -905,6 +905,21 @@ struct Optimizer {
   }
 };
 
+// The first guess's duration (s) over `dist` (m): from the start speed `v0` up to `vmax` at `a`, on
+// at it, and down at `a` to the target's speed `v1` -- the speeds the plan is given, so a walking
+// robot heading for a local target it passes at speed is not timed as if it stopped at both ends
+// (with a small `a` the stops alone, 2 vmax / a, outlast the way and the plan sags). Too short to
+// reach `vmax`: the peak the two ramps meet at; too short for that, a steady change from v0 to v1.
+static double first_guess_time(double dist, double v0, double v1, double vmax, double a) {
+  v0 = std::min(v0, vmax);
+  v1 = std::min(v1, vmax);
+  const double ramps = (2 * vmax * vmax - v0 * v0 - v1 * v1) / (2 * a);
+  if (ramps <= dist) return (2 * vmax - v0 - v1) / a + (dist - ramps) / vmax;
+  const double peak = std::sqrt(a * dist + (v0 * v0 + v1 * v1) / 2);
+  if (peak >= std::max(v0, v1)) return (2 * peak - v0 - v1) / a;
+  return 2 * dist / (v0 + v1);
+}
+
 py::dict plan(const SdfArray &sdf, double ox, double oy, double res, Eigen::Vector2d start_p, Eigen::Vector2d start_v,
               Eigen::Vector2d start_a, Eigen::Vector2d target_p, Eigen::Vector2d target_v, Eigen::MatrixXd circ,
               double circ_r, double margin, py::dict params, bool random_init, int failures, unsigned seed,
@@ -943,9 +958,10 @@ py::dict plan(const SdfArray &sdf, double ox, double oy, double res, Eigen::Vect
   // STEP 1: the initial path, a quintic (or two, through a random point) sampled every ts, or a
   // given way resampled.
   double ts = dist > 0.1 ? pp.ctrl_pt_dist / pp.max_vel * 1.2 : pp.ctrl_pt_dist / pp.max_vel * 5;
-  const double time = pp.max_vel * pp.max_vel / pp.max_acc > dist
-                          ? std::sqrt(dist / pp.max_acc)
-                          : (dist - pp.max_vel * pp.max_vel / pp.max_acc) / pp.max_vel + 2 * pp.max_vel / pp.max_acc;
+  // Timed to arrive no faster than it starts: from rest it is SCAN's stop-to-stop timing, whose
+  // slack a start pressed to a wall needs to leave it; walking, it goes on at its speed.
+  const double time = first_guess_time(dist, start_v.norm(), std::min(target_v.norm(), start_v.norm()),
+                                       pp.max_vel, pp.max_acc);
   const Eigen::Vector2d zero = Eigen::Vector2d::Zero();
   std::vector<Quintic> pieces;
   if (!random_init) {

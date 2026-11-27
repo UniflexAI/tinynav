@@ -143,6 +143,31 @@ class PlanTest(unittest.TestCase):
         _, v, _ = sb.evaluate(out['ctrl'], out['ts'], np.array([0.0]))
         np.testing.assert_allclose(v[0], [0.3, 0.1], atol=0.05)
 
+    def _open_plan(self, v0, target_v, dist=3.5):
+        """A plan along the open x axis at the G1's limits (max_vel 0.8, max_acc 0.3): speeds
+        every 0.1 s over its duration."""
+        params = dict(pn.SCAN_PARAMS, max_vel=0.8, max_acc=0.3)
+        out = sb.plan(_sdf(np.zeros(SHAPE, bool)), OX, OY, RES, np.zeros(2), np.array([v0, 0.0]), np.zeros(2),
+                      np.array([dist, 0.0]), np.array([target_v, 0.0]), CIRC, CIRC_R, pn.SCAN_MARGIN_M, params,
+                      False, 0, 0)
+        self.assertTrue(out['ok'], out.get('reason'))
+        _, v, _ = sb.evaluate(out['ctrl'], out['ts'], np.arange(0.0, out['duration'], 0.1))
+        return np.hypot(*v.T)
+
+    def test_a_walking_robot_is_not_slowed_on_the_way_to_a_local_target(self):
+        """The first guess's duration is the start speed's, not a stop's: walking at 0.7 toward a
+        local target it passes at max_vel, a plan does not sag on the way (yishang-G1,
+        2026-11-27: to 0.19 m/s offline at 3.5 m, the robot then overran a replan and stopped)."""
+        for dist in (1.7, 3.5):
+            with self.subTest(dist=dist):
+                speed = self._open_plan(0.7, 0.8, dist)
+                self.assertGreater(speed.min(), 0.65, speed.round(2))
+                self.assertGreater(speed.mean(), 0.72, speed.round(2))
+
+    def test_a_plan_to_the_routes_end_still_comes_to_rest(self):
+        speed = self._open_plan(0.7, 0.0)
+        self.assertLess(speed[-1], 0.15, speed.round(2))
+
     def test_a_random_first_guess_also_goes_round(self):
         mask = _corridor()
         out = _plan(mask, [0.0, 0.0], [4.5, 0.0], random_init=True, seed=3)
