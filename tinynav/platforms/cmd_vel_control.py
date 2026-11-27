@@ -185,6 +185,8 @@ class CmdVelControlNode(Node):
         self._denses = []
         self.exec_time = 0.0         # s along it
         self._frozen = False         # the last tick turned in place with the clock stood
+        #: What the last _track_dense tracked from, for the `[track]` line (_say_track).
+        self._tracked = None
         #: closed_loop_controller's gains and limits (SCAN advanced_param.xml): the position gain,
         #: the yaw ones above, the forward and lateral speed limits (m/s; the robot's), and how
         #: near the end (m) it stops.
@@ -344,18 +346,21 @@ class CmdVelControlNode(Node):
         cmd = Twist()
         frozen = self._frozen = abs(yaw_err) > self.scan_heading_threshold
         self.frozen_pub.publish(Bool(data=frozen))
+        self._tracked = (centre, yaw, yaw_des, yaw_err, vyaw, np.full(2, np.nan), frozen)
         if frozen:
             cmd.angular.z = vyaw
             return cmd
         self.exec_time = min(span, self.exec_time + dt)
         pos_des, vel_des, _ = at(self.exec_time)
         err = pos_des - centre
+        c, sn = np.cos(yaw), np.sin(yaw)
+        self._tracked = self._tracked[:5] + (np.array([c * err[0] + sn * err[1], -sn * err[0] + c * err[1]]),
+                                             frozen)
         v = vel_des + self.scan_kp_pos * err
         n = float(np.hypot(*v))
         cap = max(self.scan_max_vx, self.scan_max_vy)
         if n > cap:
             v = v * cap / n
-        c, sn = np.cos(yaw), np.sin(yaw)
         cmd.linear.x = float(np.clip(c * v[0] + sn * v[1], -self.scan_max_vx, self.scan_max_vx))
         cmd.linear.y = float(np.clip(-sn * v[0] + c * v[1], -self.scan_max_vy, self.scan_max_vy))
         cmd.angular.z = vyaw
@@ -449,6 +454,21 @@ class CmdVelControlNode(Node):
         cmd.linear.x = cmd.linear.y = 0.0
         return cmd
 
+    def _say_track(self, out, on):
+        """One `[track]` line per tick the dense trajectory is tracked, for reading a sway off
+        the log: the control centre and the heading it was tracked from (`on`: vio, or legs
+        while dead-reckoning), the heading wanted and the error, the P yaw command before
+        _gentle, the position error (forward, left; m; nan while turning in place), the clock
+        along the trajectory, and the command as sent."""
+        if self._tracked is None:
+            return
+        centre, yaw, yaw_des, yaw_err, vyaw, err, frozen = self._tracked
+        self.logger.info(
+            f'[track] {on} x={centre[0]:.3f} y={centre[1]:.3f} yaw={yaw:.4f} des={yaw_des:.4f} '
+            f'err={yaw_err:+.4f} p_wz={vyaw:+.3f} e_fwd={err[0]:+.3f} e_left={err[1]:+.3f} '
+            f't={self.exec_time:.2f} frozen={int(frozen)} '
+            f'out vx={out.linear.x:.3f} vy={out.linear.y:+.3f} wz={out.angular.z:+.3f}')
+
     def _gentle(self, cmd, dt):
         """The SCAN controller's `cmd`, as the chassis gets it, from `prev_cmd` (what was sent
         last). Turn, forward and sideways speed each grow at most SCAN_SPIN_ACC /
@@ -487,9 +507,11 @@ class CmdVelControlNode(Node):
             return
 
         if not trusted:
+            self._tracked = None
             out = self._gentle(self._dead_reckon(now, dt), dt)
             self.cmd_pub.publish(out)
             self.prev_cmd = out
+            self._say_track(out, 'legs')
             return
 
         # Stale-path protection: slow down, then stop if planner has not refreshed.
@@ -500,6 +522,7 @@ class CmdVelControlNode(Node):
             out = self._gentle(self._track_dense(dt), dt)
             self.cmd_pub.publish(out)
             self.prev_cmd = out
+            self._say_track(out, 'vio')
             return
         target_cmd = Twist()
         target_cmd.linear.x = self.latest_cmd.linear.x

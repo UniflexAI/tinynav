@@ -2093,6 +2093,23 @@ class TrackTest(unittest.TestCase):
         cmd = self.c._track_dense(0.1)
         self.assertAlmostEqual(cmd.linear.y, self.c.scan_kp_pos * 0.1, delta=0.01)
 
+    def test_a_tracked_tick_logs_what_it_tracked_and_sent(self):
+        """The `[track]` line a sway is read off: the heading and the position error the tick
+        tracked from, and the command as published."""
+        said, sent = [], []
+        self.c.logger = type('L', (), {'info': lambda _s, m: said.append(m),
+                                       'warning': lambda _s, m: None, 'error': lambda _s, m: None})()
+        self.c.cmd_pub = type('P', (), {'publish': lambda _s, m: sent.append(m)})()
+        self.c._nav_active = True
+        self._robot(0.0, -0.1, 0.0)                                              # 0.1 m right of it
+        self._dense([[0.03 * k, 0.0] for k in range(31)], [0.0] * 31)
+        self.c.cmd_timer_callback()
+        lines = [m for m in said if m.startswith('[track]')]
+        self.assertEqual(len(lines), 1, said)
+        self.assertIn(' vio ', lines[0])
+        self.assertIn('e_left=+0.100', lines[0])
+        self.assertIn(f'vy={sent[-1].linear.y:+.3f}', lines[0])
+
     def test_far_off_its_heading_it_turns_in_place_and_says_so(self):
         self._robot(0.0, 0.0, 0.0)
         self._dense([[0.0, 0.03 * k] for k in range(31)], [np.pi / 2] * 31)      # off to the left
