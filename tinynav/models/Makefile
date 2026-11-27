@@ -41,7 +41,8 @@ FLEX_MATCH := flexglue_matcher_prescale_cuda_$(ARCH).plan
 ENGINES := $(DINO_ENGINE) $(LIGHTGLUE_ENGINE) $(SUPERPOINT_ENGINE) $(RETINIFY_ENGINE) $(SIGLIP_IMAGE_ENGINE) $(SIGLIP_TEXT_ENGINE)
 
 JETPACK51_DIR := build/jetpack51
-JETPACK51_DINO := $(JETPACK51_DIR)/$(DINO_ENGINE)
+JETPACK51_DINO_ONNX := $(JETPACK51_DIR)/dinov2_trt85_fp32.onnx
+JETPACK51_DINO := $(JETPACK51_DIR)/dinov2_trt85_fp32_$(ARCH).plan
 JETPACK51_SUPERPOINT := $(JETPACK51_DIR)/$(SUPERPOINT_ENGINE)
 JETPACK51_LIGHTGLUE_ONNX := $(JETPACK51_DIR)/lightglue_trt85.onnx
 JETPACK51_LIGHTGLUE := $(JETPACK51_DIR)/lightglue_trt85_fp32_$(ARCH).plan
@@ -75,7 +76,13 @@ jetpack51-retinify-r1: $(JETPACK51_RETINIFY) ## Build Retinify for native R1 ste
 $(JETPACK51_DIR):
 	mkdir -p $@
 
-$(JETPACK51_DINO) $(JETPACK51_SUPERPOINT) $(JETPACK51_RETINIFY): | $(JETPACK51_DIR)
+$(JETPACK51_SUPERPOINT) $(JETPACK51_RETINIFY): | $(JETPACK51_DIR)
+
+$(JETPACK51_DINO_ONNX): $(DINO_ONNX) promote_dinov2_fp32.py | $(JETPACK51_DIR)
+	$(PYTHON) promote_dinov2_fp32.py $< $@
+
+$(JETPACK51_DINO): $(JETPACK51_DINO_ONNX)
+	$(TRTEXEC) --onnx=$< --saveEngine=$@ --shapes='pixel_values':1x3x224x224 --noTF32 --avgTiming=1 --buildOnly
 
 $(JETPACK51_LIGHTGLUE_ONNX): $(LIGHTGLUE_ONNX) patch_lightglue_trt85.py | $(JETPACK51_DIR)
 	$(PYTHON) patch_lightglue_trt85.py $< $@
@@ -100,7 +107,7 @@ $(FLEX_MATCH): $(FLEX_MATCH_PATCHED_ONNX)
 	    --minShapes=kpts0:1x1x2,kpts1:1x1x2 --optShapes=kpts0:1x512x2,kpts1:1x512x2 \
 	    --maxShapes=kpts0:1x2048x2,kpts1:1x2048x2
 
-$(DINO_ENGINE) $(JETPACK51_DINO): $(DINO_ONNX)
+$(DINO_ENGINE): $(DINO_ONNX)
 	$(TRTEXEC) --onnx=$< --saveEngine=$@ \
         --shapes='pixel_values':1x3x224x224 --fp16
 

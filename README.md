@@ -204,13 +204,14 @@ Before you begin, make sure you have the following installed:
 
 ### JetPack 5.1.1 geometry engines
 
-On an Orin with CUDA 11.4 and TensorRT 8.5.2, build SuperPoint, DINOv2, and the
-FP32 LightGlue compatibility export on the target board. Fetch the model
+On an Orin with CUDA 11.4 and TensorRT 8.5.2, build SuperPoint and the FP32
+DINOv2 and LightGlue compatibility exports on the target board. Fetch the model
 weights with Git LFS and use a Python environment with ONNX installed.
 
 ```bash
 make -C tinynav/models jetpack51 TRTEXEC=/usr/src/tensorrt/bin/trtexec
 export TINYNAV_MODEL_DIR="$PWD/tinynav/models/build/jetpack51"
+export TINYNAV_DINOV2_ENGINE="$TINYNAV_MODEL_DIR/dinov2_trt85_fp32_aarch64.plan"
 export TINYNAV_LIGHTGLUE_ENGINE="$TINYNAV_MODEL_DIR/lightglue_trt85_fp32_aarch64.plan"
 ```
 

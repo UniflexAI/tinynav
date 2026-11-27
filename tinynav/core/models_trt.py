@@ -244,7 +244,9 @@ def tag_output_path(output_path: str, tag: str) -> str:
 class Dinov2TRT(TRTBase):
     def __init__(self, engine_path=None):
         if engine_path is None:
-            engine_path = _model_path(f"dinov2_base_224x224_fp16_{platform.machine()}.plan")
+            engine_path = os.environ.get("TINYNAV_DINOV2_ENGINE") or _model_path(
+                f"dinov2_base_224x224_fp16_{platform.machine()}.plan"
+            )
         super().__init__(engine_path)
 
     def preprocess_image(self, image, target_size=224):
