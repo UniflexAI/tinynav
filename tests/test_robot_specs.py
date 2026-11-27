@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 
 from tinynav.core import robot_specs
-from tinynav.core.robot_specs import B2_CONFIG, GO2_CONFIG, with_measured_camera
+from tinynav.core.robot_specs import AS2W_CONFIG, B2_CONFIG, GO2_CONFIG, with_measured_camera
 
 
 def test_no_file_is_the_type_default(tmp_path):
@@ -71,6 +71,14 @@ def test_the_rig_file_sets_the_footprint_by_hand_and_each_part_alone(tmp_path):
     assert (got.camera_fwd, got.front_len) == (0.3, 0.5)
     path.write_text('{"front_len": 0.44}')
     assert with_measured_camera(B2_CONFIG, path) is B2_CONFIG
+
+
+def test_the_rig_file_sets_the_obstacle_dilation_alone(tmp_path):
+    path = tmp_path / 'camera_offset.json'
+    path.write_text(json.dumps({'dilation_cells': 2}))
+    got = with_measured_camera(AS2W_CONFIG, path)
+    assert got.obstacle == replace(AS2W_CONFIG.obstacle, dilation_cells=2)
+    assert replace(got, obstacle=AS2W_CONFIG.obstacle) == AS2W_CONFIG
 
 
 TYPES = {n: c for n, c in vars(robot_specs).items()
