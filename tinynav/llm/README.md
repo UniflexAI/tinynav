@@ -148,3 +148,15 @@ odometry samples plus fresh grid/planner data allow a new visual decision for th
 original objective. There are at most three recoveries per task. This never
 resumes after operator takeover, ownership changes or an odometry frame reset;
 other planner failures retain their specific reason in the transcript.
+
+Dead-end recovery uses only short backtracks to this task's measured, completed
+positions, staying close to its sampled odometry trail and rechecking the current
+grid again at dispatch. The two-backtrack limit does not enable generic blind
+reversing. Only these verified recovery candidates may exit a pre-existing
+inflated clearance overlap, with monotonically increasing nearest-obstacle
+clearance and a fully clear endpoint; unknown cells remain closed and the SDK's
+trajectory collision checks are unchanged. Ordinary candidates retain the
+original filter. Known dead-end endpoints are excluded from subsequent proposals.
+If no checked ordinary/retreat path exists, the task enters `waiting_path`, shows
+**Task paused**, retains its objective, and asks for repositioning followed by a
+new request. It does not infer repeatedly from the same fresh wall view.

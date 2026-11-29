@@ -47,7 +47,7 @@ class Missions:
     def cancel(self, reason="Task cancelled"):
         with self.lock:
             task = self.current
-            if task and task["status"] in ("running", "waiting_motion"):
+            if task and task["status"] in ("running", "waiting_motion", "waiting_path"):
                 task["_cancel"].set()
                 task.update(
                     status="cancelled",
@@ -262,6 +262,18 @@ class Missions:
                 mission = decision.get("mission") or {}
                 complete = mission.get("complete") is True
                 evidence = str(mission.get("evidence", "")).strip()
+                if (
+                    decision["action"] == "wait"
+                    and not complete
+                    and obs.get("candidates") == []
+                ):
+                    self.robot.hold(task["_cancel"])
+                    message = "No verified movement or retreat path is available. Task paused; reposition, then send the task again."
+                    self.update(
+                        task, status="waiting_path", phase="blocked", message=message
+                    )
+                    self.finished(task, "Task paused: " + message)
+                    return
                 if complete:
                     if not evidence:
                         raise ValueError(

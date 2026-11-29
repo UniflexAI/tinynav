@@ -30,6 +30,8 @@ class ExplorationMemory:
         self.guard = ""
         self.recoveries = 0
         self.pending = None
+        self.dead_ends = []
+        self.retreats = 0
         self.prepare(obs)
 
     def sample(self, obs):
@@ -98,7 +100,27 @@ class ExplorationMemory:
                     self.guard = "Recent actions returned to the same area. Choose new space; do not repeat the circuit."
                     break
 
+    def mark_dead_end(self, obs):
+        pose = obs.get("pose")
+        if pose and not any(distance(pose, p) < 0.35 for p in self.dead_ends):
+            self.dead_ends = (self.dead_ends + [copy.deepcopy(pose)])[-4:]
+
+    def filter_dead_ends(self, obs):
+        if self.dead_ends:
+            obs["candidates"] = [
+                c
+                for c in obs.get("candidates", [])
+                if c.get("recovery") == "verified_backtrack"
+                or all(distance(c, p) >= 0.35 for p in self.dead_ends)
+            ]
+
     def begin(self, action, obs):
+        if str(action.get("candidate_id", "")).startswith("retreat_"):
+            self.retreats += 1
+            if self.retreats > 2:
+                raise ValueError(
+                    "Backtracking did not find a new route; reposition before retrying"
+                )
         self.pending = {
             "candidate_id": action.get("candidate_id"),
             "start": copy.deepcopy(obs.get("pose")),
@@ -135,6 +157,7 @@ class ExplorationMemory:
                 {
                     "id": candidate["id"],
                     "visited": visited,
+                    "backtrack": candidate.get("recovery") == "verified_backtrack",
                     "task_left_m": round(lateral, 2),
                     "task_forward_m": round(forward, 2),
                     "heading_from_task_start_deg": round(
@@ -145,7 +168,10 @@ class ExplorationMemory:
         self.allowed = {
             c["id"]
             for c in annotations
-            if not c["visited"] and c["id"] in ("forward", "front_left", "front_right")
+            if c["backtrack"]
+            or (
+                not c["visited"] and c["id"] in ("forward", "front_left", "front_right")
+            )
         }
         available_frames = [
             f for f in self.frames if f["stamp"] != obs.get("image_stamp_ns")
@@ -183,6 +209,8 @@ class ExplorationMemory:
                 self.frames.pop(1)
         return {
             "task_start": self.anchor,
+            "dead_ends": copy.deepcopy(self.dead_ends),
+            "backtracks_used": self.retreats,
             "direction_reference": "Left/right in the objective refer to task-start heading, not repeated body-relative turns.",
             "requested_side": self.side,
             "actions": copy.deepcopy(self.history),

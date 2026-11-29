@@ -271,6 +271,20 @@ void main() {
     await close(t);
   });
 
+  testWidgets('a blocked search is visibly paused instead of failed', (t) async {
+    final f = Fixture()..mission = {
+      'id': 'task', 'active': false, 'status': 'waiting_path', 'phase': 'blocked',
+      'objective': 'Find printer and go beside',
+      'message': 'No verified movement or retreat path is available. Reposition before retrying.'};
+    await pump(t, f);
+    expect(find.text('Task paused').hitTestable(), findsOneWidget);
+    expect(find.text('Task failed'), findsNothing);
+    expect(find.textContaining('No verified movement'), findsOneWidget);
+    expect(find.byKey(const ValueKey('assistant-cancel-mission')).hitTestable(), findsOneWidget);
+    expect(f.jobs, isEmpty);
+    await close(t);
+  });
+
   testWidgets('sensor recovery visibly holds the task and remains cancellable', (t) async {
     final f = Fixture()..mission = {
       'id': 'task', 'active': true, 'status': 'running', 'phase': 'recovering',

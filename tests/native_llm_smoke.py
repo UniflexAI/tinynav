@@ -37,6 +37,7 @@ def until(check, seconds=45):
 class Model(BaseHTTPRequestHandler):
     calls = 0
     task_calls = 0
+    task_choices = []
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -48,6 +49,7 @@ class Model(BaseHTTPRequestHandler):
         question = "What can you see?" in text
         if task:
             type(self).task_calls += 1
+            type(self).task_choices.append((obs.get("candidates") or [{}])[0].get("id"))
         complete = task and type(self).task_calls >= 3
         decision = json.dumps(
             {
@@ -113,6 +115,24 @@ def main():
         launches.append(name) or type("TestProcess", (), {"poll": lambda _: None})()
     )
     backend._kill_proc = lambda _: None
+    backtrack_test = os.environ.get("TINYNAV_TEST_BACKTRACK") == "1"
+    original_snapshot = robot.snapshot
+    blocked_once = [False]
+
+    def task_snapshot(include_image=False):
+        obs = original_snapshot(include_image)
+        if (
+            backtrack_test
+            and include_image
+            and Model.task_calls == 1
+            and not blocked_once[0]
+            and robot.goal().get("status") == "arrived"
+        ):
+            obs["candidates"] = []
+            blocked_once[0] = True
+        return obs
+
+    robot.snapshot = task_snapshot
     engine = Engine(store, robot)
     backend.llm_engine = engine
     pubs = [
@@ -260,7 +280,13 @@ def main():
                 and goal["id"] not in seen
             ):
                 seen.add(goal["id"])
-                position[:] = [goal["target"][k] for k in ("x", "y", "z")]
+                if not backtrack_test:
+                    position[:] = [goal["target"][k] for k in ("x", "y", "z")]
+            if backtrack_test and goal.get("active") and goal.get("status") == "planned":
+                delta = np.array([goal["target"][k] for k in ("x", "y", "z")]) - np.array(position)
+                length = np.linalg.norm(delta)
+                if length > 0:
+                    position[:] = np.array(position) + delta * min(0.04 / length, 1.0)
             if task.get("status") in ("failed", "cancelled"):
                 raise AssertionError(task)
             return task if task.get("status") == "completed" else None
@@ -270,10 +296,17 @@ def main():
         assert len(seen) == 2, seen
         rounds = [m for m in store.history("loop") if m["content"].startswith("Round ")]
         assert len(rounds) == 4, rounds
+        if backtrack_test:
+            assert blocked_once[0] and Model.task_choices[1].startswith("retreat_"), (
+                Model.task_choices
+            )
+            assert engine.missions.current["_memory"].retreats == 1
         if inject_sensor_loss:
             assert task_state["sensor_recoveries"] == 1, task_state
             assert "Sensors recovered" in rounds[1]["content"], rounds
-        assert ("Sensors recovered" if inject_sensor_loss else "Target reached") in rounds[1]["content"]
+        assert (
+            "Sensors recovered" if inject_sensor_loss else "Target reached"
+        ) in rounds[1]["content"]
         assert "Completion check" in rounds[3]["content"]
         assert not backend._nav_active and not robot.goal().get("active")
         time.sleep(0.5)
@@ -295,6 +328,7 @@ def main():
                     "persisted_round_messages": len(rounds),
                     "two_frame_completion": True,
                     "sensor_recovery": inject_sensor_loss,
+                    "backtrack_recovery": backtrack_test,
                     "channels": counts,
                 }
             ),

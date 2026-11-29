@@ -409,3 +409,13 @@ fresh planning data are required before a new model decision continues the same
 objective. The failed target is never replayed. Recovery is bounded to three
 interruptions; operator takeover, ownership/frame changes and persistent sensor
 loss still stop the task. Operate shows **Waiting for sensors** during the hold.
+
+When a visual task runs out of ordinary local candidates, it may propose up to
+two backtracks (0.35–1.2 m) to measured positions from its own completed actions.
+The entire chord must stay within 0.2 m of task odometry breadcrumbs, use fresh
+same-frame grid/pose data, and avoid unknown cells. Recovery alone may leave an
+existing inflated margin while nearest-obstacle clearance never decreases; its
+endpoint must regain the full margin. The SDK planner still validates physical
+trajectories and control ownership. The task remembers the dead end and avoids
+immediately targeting it again. Without a verified exit, it shows **Task paused**
+and requests repositioning instead of repeatedly waiting on a fresh wall image.

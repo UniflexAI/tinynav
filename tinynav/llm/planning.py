@@ -168,7 +168,9 @@ class PlanningBridge:
                 status="blocked", trajectory=[], trajectory_points=0
             )
         else:
-            self.goals.trajectory(points, path.header.frame_id)
+            self.goals.trajectory(
+                points, path.header.frame_id, {"sel_omega": float(self.node.last_param[1])}
+            )
         if not self.goals.active:
             self.node.target_pose = None
             self.node.last_param = (0.0, 0.0)

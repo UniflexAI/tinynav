@@ -42,7 +42,14 @@ def target_for(action, original, current, grid):
     if (
         grid is None
         or grid.header.frame_id != pose["frame"]
-        or not clear_corridor(pose["x"], pose["y"], point["x"], point["y"], grid)
+        or not clear_corridor(
+            pose["x"],
+            pose["y"],
+            point["x"],
+            point["y"],
+            grid,
+            egress=point.get("recovery") == "verified_backtrack",
+        )
     ):
         raise ValueError(
             "The target corridor is blocked or unknown; target was not sent"

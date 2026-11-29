@@ -123,6 +123,19 @@ class PlanningTests(unittest.TestCase):
         self.assertFalse(self.b.goals.active)
         self.assertEqual(self.b.goals.status["status"], "failed")
 
+    def test_rotation_is_progress_even_when_path_positions_are_stationary(self):
+        self.submit(navigation=True)
+        path = self.path()
+        for pose in path.poses:
+            pose.pose.position.x = 0.0
+        self.node.last_param = (0.0, 0.4)
+        self.b.route_path(path)
+        self.assertEqual(self.b.goals.status["status"], "planned")
+        self.assertEqual(self.b.goals.status["gate"]["sel_omega"], 0.4)
+        self.node.last_param = (0.0, 0.0)
+        self.b.route_path(path)
+        self.assertEqual(self.b.goals.status["status"], "blocked")
+
     def test_empty_native_path_is_explicitly_blocked_without_dropping_goal(self):
         self.submit()
         path = Path()

@@ -6,6 +6,7 @@ import math
 import threading
 import time
 import uuid
+from .corridors import candidates, clear_corridor as clear_corridor, retreat_candidates
 
 
 class LiveRobot:
@@ -185,6 +186,11 @@ class LiveRobot:
             result["image_base64"] = base64.b64encode(jpeg).decode() if jpeg else None
         return result
 
+    def recovery_candidates(self, observation, history, trail):
+        with self.lock:
+            grid = self.grid
+        return retreat_candidates(observation, history, grid, trail)
+
     def goal(self):
         return (
             self.planner.goal()
@@ -269,67 +275,3 @@ class LiveRobot:
             return result
         finally:
             self._target_lock.release()
-
-
-def candidates(pose, grid=None):
-    """Short local points, filtered by a conservative 0.5 m footprint corridor."""
-    yaw = math.radians(pose["yaw_deg"])
-    f, left = (math.cos(yaw), math.sin(yaw)), (-math.sin(yaw), math.cos(yaw))
-    out = []
-    for name, forward, lateral in [
-        ("forward", 0.6, 0),
-        ("front_left", 0.45, 0.3),
-        ("front_right", 0.45, -0.3),
-        ("left", 0, 0.4),
-        ("right", 0, -0.4),
-    ]:
-        dx, dy = f[0] * forward + left[0] * lateral, f[1] * forward + left[1] * lateral
-        x, y = pose["x"] + dx, pose["y"] + dy
-        if grid is not None and not clear_corridor(pose["x"], pose["y"], x, y, grid):
-            continue
-        out.append(
-            {
-                "id": name,
-                "forward_m": forward,
-                "left_m": lateral,
-                "x": round(x, 3),
-                "y": round(y, 3),
-                "frame": pose.get("frame", "odom"),
-            }
-        )
-    return out
-
-
-def clear_corridor(x0, y0, x1, y1, grid):
-    import numpy as np
-
-    info = grid.info
-    res = float(info.resolution)
-    if (
-        not math.isfinite(res)
-        or res <= 0
-        or info.width < 1
-        or info.height < 1
-        or len(grid.data) != info.width * info.height
-    ):
-        return False
-    mask = np.asarray(grid.data, dtype=np.int8).reshape(
-        info.height, info.width, order="F"
-    )
-    ox, oy = info.origin.position.x, info.origin.position.y
-    radius = int(math.ceil(0.5 / res))
-    for t in np.linspace(0, 1, max(2, int(math.hypot(x1 - x0, y1 - y0) / res) + 1)):
-        i, j = (
-            round((x0 + t * (x1 - x0) - ox) / res),
-            round((y0 + t * (y1 - y0) - oy) / res),
-        )
-        if (
-            i - radius < 0
-            or j - radius < 0
-            or i + radius >= info.height
-            or j + radius >= info.width
-        ):
-            return False
-        if np.any(mask[i - radius : i + radius + 1, j - radius : j + radius + 1] != 0):
-            return False
-    return True

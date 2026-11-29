@@ -369,3 +369,31 @@ class SensorRecoveryTests(unittest.TestCase):
         self.start()
         self.assertEqual(self.done()["status"], "completed")
         self.assertEqual(self.calls[0][1], "sensor_recovered")
+
+
+class BlockedTaskTests(unittest.TestCase):
+    manager = MissionTests.manager
+    done = MissionTests.done
+    tearDown = MissionTests.tearDown
+
+    def test_no_path_pauses_and_preserves_objective_without_repeated_inference(self):
+        self.manager()
+        self.m.start(
+            "Find the printer and go beside it",
+            "find",
+            {},
+            "session",
+            decision(),
+            {"execution_available": True, "candidates": [], "image_stamp_ns": 1},
+            None,
+            threading.Event(),
+        )
+        state = self.done()
+        self.assertEqual(state["status"], "waiting_path")
+        self.assertFalse(state["active"])
+        self.assertIn("reposition", state["message"])
+        self.assertEqual(state["objective"], "Find the printer and go beside it")
+        self.assertFalse(self.calls)
+        self.assertFalse(self.robot.sent)
+        self.assertIn("Task paused", self.finished[-1][1])
+        self.assertEqual(self.m.cancel()["status"], "cancelled")

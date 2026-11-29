@@ -119,3 +119,20 @@ class MemoryTests(unittest.TestCase):
             self.assertNotIn("_memory_images", encoded)
             if kind == "custom":
                 self.assertEqual(body["state"], {})
+
+
+class DeadEndMemoryTests(unittest.TestCase):
+    def test_dead_end_targets_are_filtered_but_verified_backtrack_is_allowed(self):
+        m = ExplorationMemory("Find printer", obs())
+        m.mark_dead_end(obs(0.6, 0))
+        o = obs()
+        m.filter_dead_ends(o)
+        self.assertNotIn("forward", [c["id"] for c in o["candidates"]])
+        m.guard = "Repeated turns"
+        o["candidates"] = [
+            {"id": "retreat_1", "x": -0.6, "y": 0, "recovery": "verified_backtrack"}
+        ]
+        context, _ = m.prepare(o)
+        self.assertIn("retreat_1", context["recovery_candidates"])
+        self.assertEqual(context["dead_ends"][0]["x"], 0.6)
+        m.validate({"action": "move", "candidate_id": "retreat_1"})
