@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'assistant.dart';
 import 'assistant_connections.dart';
+import 'task_status.dart';
 
 const _mint = Color(0xFF87E4C9),
     _violet = Color(0xFFB4A7FF),
@@ -252,16 +253,12 @@ class _AssistantBodyState extends State<_AssistantBody> {
                                             fontSize: 10,
                                             letterSpacing: .4))
                                 ])),
-                            if (veryShort && c.missionActive)
-                              IconButton(
-                                  key: const ValueKey(
-                                      'assistant-cancel-mission'),
-                                  tooltip: 'Cancel task',
-                                  onPressed: c.cancelMission,
-                                  visualDensity: VisualDensity.compact,
-                                  icon: const Icon(Icons.stop_circle_outlined,
-                                      size: 18, color: Color(0xFFFFA39F))),
-                            if (veryShort && c.goalActive)
+                            if (veryShort && busy && c.mission['id'] != null)
+                              IconButton(key: const ValueKey('assistant-cancel'),
+                                tooltip: 'Cancel request', onPressed: () => c.control('cancel'),
+                                visualDensity: VisualDensity.compact,
+                                icon: const Icon(Icons.close, size: 17, color: _muted)),
+                            if (veryShort && c.goalActive && c.mission['id'] == null)
                               IconButton(
                                   key: const ValueKey('assistant-cancel-goal'),
                                   tooltip: 'Cancel target',
@@ -402,6 +399,9 @@ class _AssistantBodyState extends State<_AssistantBody> {
                                       onPressed: c.clearError,
                                       icon: const Icon(Icons.close, size: 15))
                                 ]))),
+                      if (c.mission['id'] != null)
+                        AssistantTaskStatus(task: c.mission, localGoal: c.goal, compact: short,
+                          connected: c.connected, onCancel: c.cancelMission),
                       Expanded(
                           child: SingleChildScrollView(
                               key: const ValueKey('assistant-scroll'),
@@ -409,60 +409,7 @@ class _AssistantBodyState extends State<_AssistantBody> {
                               padding:
                                   const EdgeInsets.fromLTRB(16, 16, 16, 10),
                               child: _chat())),
-                      if (c.mission['id'] != null && !veryShort)
-                        Padding(
-                            padding: const EdgeInsets.fromLTRB(16, 4, 12, 4),
-                            child: Container(
-                                key: const ValueKey('assistant-mission'),
-                                padding: const EdgeInsets.all(9),
-                                decoration: BoxDecoration(
-                                    color: _violet.withValues(alpha: .09),
-                                    borderRadius: BorderRadius.circular(12),
-                                    border: Border.all(
-                                        color: _violet.withValues(alpha: .25))),
-                                child: Row(children: [
-                                  const Icon(Icons.route_rounded,
-                                      size: 17, color: _violet),
-                                  const SizedBox(width: 8),
-                                  Expanded(
-                                      child: Column(
-                                          crossAxisAlignment:
-                                              CrossAxisAlignment.start,
-                                          children: [
-                                        Text(
-                                            '${c.mission['kind'] == 'find' ? 'Find object' : 'Navigation task'} · ${c.mission['active'] == true ? c.mission['phase'] : c.mission['status']}',
-                                            maxLines: 1,
-                                            overflow: TextOverflow.ellipsis,
-                                            style: const TextStyle(
-                                                color: _violet,
-                                                fontSize: 10,
-                                                fontWeight: FontWeight.w700)),
-                                        if (!veryShort) ...[
-                                          const SizedBox(height: 3),
-                                          Text(
-                                              '${c.mission['objective']} · ${c.mission['message'] ?? ''}',
-                                              maxLines: short ? 1 : 2,
-                                              overflow: TextOverflow.ellipsis,
-                                              style: const TextStyle(
-                                                  color: _muted, fontSize: 10)),
-                                        ],
-                                        Text(
-                                            '${c.mission['steps'] ?? 0} steps · ${c.mission['calls'] ?? 0}/${c.mission['max_calls'] ?? 20} decisions',
-                                            style: const TextStyle(
-                                                color: _muted, fontSize: 9)),
-                                      ])),
-                                  if (c.missionActive)
-                                    IconButton(
-                                        key: const ValueKey(
-                                            'assistant-cancel-mission'),
-                                        tooltip: 'Cancel task',
-                                        onPressed: c.cancelMission,
-                                        icon: const Icon(
-                                            Icons.stop_circle_outlined,
-                                            size: 19,
-                                            color: Color(0xFFFFA39F))),
-                                ]))),
-                      if (job != null && busy)
+                      if (job != null && busy && !(veryShort && c.mission['id'] != null))
                         Padding(
                             padding: const EdgeInsets.fromLTRB(16, 2, 16, 8),
                             child: Row(children: [
@@ -486,7 +433,7 @@ class _AssistantBodyState extends State<_AssistantBody> {
                                   icon: const Icon(Icons.stop_circle_outlined,
                                       size: 19, color: Color(0xFFFFA39F)))
                             ])),
-                      if (c.goal.isNotEmpty && !veryShort)
+                      if (c.goal.isNotEmpty && !veryShort && c.mission['id'] == null)
                         Padding(
                             padding: const EdgeInsets.fromLTRB(16, 6, 10, 6),
                             child: Row(children: [

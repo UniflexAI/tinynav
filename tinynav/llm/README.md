@@ -32,7 +32,13 @@ clients, including clients that can edit connections or issue navigation command
 Ordinary questions make one model request and preserve the current goal.
 Explicit requests such as "Navigate out of the room" or "Find the red cup" may
 start an ongoing visual task. A compact task card reports progress and allows
-cancellation; there is still one composer, with no separate task tab.
+cancellation; there is still one composer, with no separate task tab. A pinned
+status banner above the conversation distinguishes Continuing task, Task completed,
+Task failed, Task cancelled and Task paused with text, icons and color. It remains
+visible with the phone keyboard open. Local arrival is labelled as continuing
+while the overall task is active. Task details show the objective, full failure
+reason and latest AI reply; a lost connection is shown as unknown status rather
+than implying completion.
 
 Tasks re-observe after each measured local arrival, after 5 seconds of blockage,
 or after a 25-second local-target timeout. Calls are at least 3 seconds apart,

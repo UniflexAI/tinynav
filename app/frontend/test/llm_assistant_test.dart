@@ -240,6 +240,48 @@ void main() {
     await t.pump();
   }
 
+  testWidgets('overall task remains prominent across running, failed and completed', (t) async {
+    final f = Fixture()..mission = {
+      'id': 'task', 'active': true, 'status': 'running', 'phase': 'moving',
+      'steps': 2, 'calls': 3, 'objective': 'Find the office',
+      'message': 'Local target reached. Continuing the task.'};
+    f.goal = {'active': false, 'status': 'arrived'};
+    await pump(t, f);
+    expect(find.text('Continuing task').hitTestable(), findsOneWidget);
+    expect(find.text('Local target reached · continuing'), findsOneWidget);
+    expect(find.byKey(const ValueKey('assistant-cancel-goal')), findsNothing);
+    final c = ProviderScope.containerOf(t.element(find.byType(OperateAssistantWorkspace)))
+        .read(assistantProvider);
+    f.mission = {...f.mission, 'active': false, 'status': 'failed', 'phase': 'stopped',
+      'message': 'No progress after three attempts; task stopped'};
+    await t.runAsync(c.refreshJobs); await t.pump();
+    expect(find.text('Task failed').hitTestable(), findsOneWidget);
+    expect(find.text('Continuing task'), findsNothing);
+    await t.tap(find.byTooltip('Task details')); await t.pumpAndSettle();
+    expect(find.textContaining('No progress after three attempts'), findsWidgets);
+    await t.tap(find.text('Close')); await t.pumpAndSettle();
+    f.mission = {...f.mission, 'status': 'completed', 'message': 'Office confirmed in two fresh frames'};
+    await t.runAsync(c.refreshJobs); await t.pump();
+    expect(find.text('Task completed').hitTestable(), findsOneWidget);
+    expect(find.byKey(const ValueKey('assistant-cancel-mission')), findsNothing);
+    expect(f.requests.where((r) => r.method == 'POST'), isEmpty);
+    await close(t);
+  });
+
+  testWidgets('lost connection never looks like a continuing or finished task', (t) async {
+    final f = Fixture()..mission = {'id': 'task', 'active': true,
+      'status': 'running', 'phase': 'moving'};
+    await pump(t, f);
+    final c = ProviderScope.containerOf(t.element(find.byType(OperateAssistantWorkspace)))
+        .read(assistantProvider);
+    f.offline = true;
+    await t.runAsync(c.refreshJobs); await t.pump();
+    expect(find.text('Connection lost').hitTestable(), findsOneWidget);
+    expect(find.text('Continuing task'), findsNothing);
+    expect(find.text('Task completed'), findsNothing);
+    await close(t);
+  });
+
   testWidgets(
       'native dock has one composer, keeps map, and no plugin or task tabs',
       (t) async {
@@ -307,11 +349,11 @@ void main() {
       for (var i = 0; i < 5; i++) {
         await t.pump(const Duration(milliseconds: 100));
       }
-      expect(find.byKey(const ValueKey('assistant-cancel-goal')).hitTestable(),
-          findsOneWidget);
+      expect(find.byKey(const ValueKey('assistant-cancel-goal')), findsNothing);
       expect(
           find.byKey(const ValueKey('assistant-cancel-mission')).hitTestable(),
           findsOneWidget);
+      expect(find.text('Continuing task').hitTestable(), findsOneWidget);
       expect(t.takeException(), isNull);
       await close(t);
     });
