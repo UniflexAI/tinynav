@@ -1,0 +1,189 @@
+import json
+import tempfile
+import threading
+import time
+import unittest
+from tinynav.llm.engine import Engine
+from tinynav.llm.store import Store
+
+
+class Robot:
+    def __init__(self):
+        self.state = {"active": False}
+        self.sent = []
+
+    def snapshot(self, image=False):
+        return {
+            "id": "fresh",
+            "observed_ns": 1,
+            "pose": {"x": 0, "y": 0, "z": 0, "yaw_deg": 0, "frame": "world"},
+            "candidates": [
+                {"id": "forward", "x": 0.6, "y": 0, "z": 0, "frame": "world"}
+            ],
+            "image_base64": "fixture-image" if image else None,
+        }
+
+    def goal(self):
+        return dict(self.state)
+
+    def plan(self, action, obs, cancel, resume):
+        self.sent.append(action)
+        self.state = {"active": True, "status": "planned", "goal_id": "native-goal"}
+        return {**self.state, "planning": True, "goal_active": True}
+
+    def cancel_goal(self, identity=None, expected=None):
+        self.state.update(active=False, status="cancelled")
+        return dict(self.state)
+
+
+def wait(engine, job):
+    until = time.monotonic() + 3
+    while time.monotonic() < until:
+        result = engine.get(job["id"])
+        if result["status"] not in ("queued", "running"):
+            return result
+        time.sleep(0.01)
+    raise AssertionError("job did not finish")
+
+
+class EngineTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.store = Store(self.tmp.name)
+        self.store.save_profile(
+            {
+                "id": "test",
+                "kind": "openai",
+                "model": "example-model",
+                "base_url": "https://example.test/v1",
+                "api_key": "fixture-secret-key",
+            }
+        )
+        self.robot = Robot()
+        self.calls = []
+        self.action = "wait"
+
+        def call(p, m, s, i, c):
+            self.calls.append(m)
+            return json.dumps(
+                {
+                    "observation_id": c["id"],
+                    "action": self.action,
+                    "candidate_id": "forward",
+                    "reply": "A room",
+                }
+            )
+
+        self.engine = Engine(self.store, self.robot, call)
+
+    def tearDown(self):
+        self.engine.close()
+        self.tmp.cleanup()
+
+    def test_ordinary_question_keeps_target_and_only_submissions_call_model(self):
+        self.robot.state = {"active": True, "goal_id": "old"}
+        result = wait(
+            self.engine,
+            self.engine.submit(
+                "assistant", {"text": "What is ahead?", "session_id": "s"}
+            ),
+        )
+        self.assertEqual(result["result"], "A room")
+        self.assertEqual(self.robot.goal()["goal_id"], "old")
+        for _ in range(10):
+            self.engine.get(result["id"])
+        self.assertEqual(len(self.calls), 1)
+        self.assertFalse(self.robot.sent)
+
+    def test_target_outlives_completed_model_request(self):
+        self.action = "move"
+        result = wait(
+            self.engine,
+            self.engine.submit("assistant", {"text": "Go forward", "session_id": "s"}),
+        )
+        self.assertEqual(result["status"], "completed")
+        self.assertTrue(self.robot.goal()["active"])
+        self.robot.state.update(active=False, status="arrived")
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(len(self.store.history("s")), 2)
+
+    def test_explicit_stop_does_not_submit_another_target(self):
+        self.action = "stop"
+        self.robot.state = {"active": True}
+        wait(self.engine, self.engine.submit("assistant", {"text": "Stop"}))
+        self.assertFalse(self.robot.goal()["active"])
+        self.assertFalse(self.robot.sent)
+
+    def test_cancelled_late_reply_cannot_move_or_write_history(self):
+        entered, release = threading.Event(), threading.Event()
+
+        def call(*_):
+            entered.set()
+            release.wait(2)
+            return json.dumps(
+                {
+                    "observation_id": "fresh",
+                    "action": "move",
+                    "candidate_id": "forward",
+                    "reply": "go",
+                }
+            )
+
+        self.engine.call = call
+        job = self.engine.submit("assistant", {"text": "Go", "session_id": "s"})
+        self.assertTrue(entered.wait(1))
+        self.engine.control(job["id"], "cancel")
+        release.set()
+        time.sleep(0.05)
+        self.assertFalse(self.robot.sent)
+        self.assertFalse(self.store.history("s"))
+
+    def test_operator_change_invalidates_late_movement_but_allows_chat(self):
+        for action in ("move", "stop", "wait"):
+            entered, release = threading.Event(), threading.Event()
+
+            def call(*_):
+                entered.set()
+                release.wait(2)
+                return json.dumps(
+                    {
+                        "observation_id": "fresh",
+                        "action": action,
+                        "candidate_id": "forward",
+                        "reply": "A room",
+                    }
+                )
+
+            self.engine.call = call
+            job = self.engine.submit(
+                "assistant", {"text": "Request", "session_id": action}
+            )
+            self.assertTrue(entered.wait(1))
+            self.engine.invalidate_navigation()
+            release.set()
+            result = wait(self.engine, job)
+            self.assertEqual(
+                result["status"], "completed" if action == "wait" else "failed"
+            )
+            self.assertFalse(self.robot.sent)
+
+    def test_invalid_or_stale_decisions_fail_before_planning(self):
+        self.engine.call = lambda *_: json.dumps(
+            {"observation_id": "old", "action": "move", "candidate_id": "forward"}
+        )
+        result = wait(self.engine, self.engine.submit("assistant", {"text": "Go"}))
+        self.assertEqual(result["status"], "failed")
+        self.assertFalse(self.robot.sent)
+
+    def test_configuration_never_returns_saved_keys(self):
+        public = self.store.public()
+        self.assertNotIn("fixture-secret-key", json.dumps(public))
+        self.assertTrue(public["profiles"][-1]["has_api_key"])
+
+    def test_connection_test_never_issues_movement(self):
+        self.engine.call = lambda *_: "OK"
+        result = wait(
+            self.engine, self.engine.submit("connection", {"text": "Reply OK"})
+        )
+        self.assertEqual(result["result"], "OK")
+        self.assertFalse(self.robot.sent)

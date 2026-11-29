@@ -1,0 +1,61 @@
+import tempfile
+import unittest
+from types import SimpleNamespace
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from tinynav.llm.api import router
+from tinynav.llm.engine import Engine
+from tinynav.llm.store import Store
+from test_llm_engine import Robot
+
+
+class ApiTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.store = Store(self.tmp.name)
+        self.robot = Robot()
+        self.engine = Engine(self.store, self.robot)
+        app = FastAPI()
+        app.include_router(router)
+        app.state.llm = SimpleNamespace(
+            store=self.store, robot=self.robot, engine=self.engine
+        )
+        self.client = TestClient(app)
+
+    def tearDown(self):
+        self.client.close()
+        self.engine.close()
+        self.tmp.cleanup()
+
+    def test_native_endpoint_works_without_plugin_host(self):
+        self.assertEqual(self.client.get("/llm/config").status_code, 200)
+        result = self.client.post(
+            "/llm/messages", json={"text": "hello", "include_image": False}
+        )
+        self.assertEqual(result.status_code, 200)
+        self.assertEqual(result.json()["kind"], "assistant")
+        self.assertEqual(
+            self.client.get("/plugins/llm_nav/api/config").status_code, 404
+        )
+
+    def test_direct_cancel_does_not_create_a_model_job(self):
+        self.robot.state = {"active": True}
+        result = self.client.post("/llm/goal/cancel", json={})
+        self.assertFalse(result.json()["active"])
+        self.assertFalse(self.engine.jobs)
+
+    def test_saved_secret_is_device_local(self):
+        result = self.client.post(
+            "/llm/profiles/save",
+            json={
+                "id": "generic",
+                "name": "Example",
+                "kind": "openai",
+                "model": "example-model",
+                "base_url": "https://example.test/v1",
+                "api_key": "fixture-secret",
+            },
+        )
+        self.assertEqual(result.status_code, 200)
+        self.assertNotIn("fixture-secret", result.text)
+        self.assertNotIn("fixture-secret", self.client.get("/llm/config").text)

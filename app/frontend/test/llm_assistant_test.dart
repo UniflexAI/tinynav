@@ -1,0 +1,286 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:typed_data';
+import 'package:dio/dio.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:tinynav_app/core/providers.dart';
+import 'package:tinynav_app/llm/assistant.dart';
+import 'package:tinynav_app/llm/operate_assistant.dart';
+import 'package:tinynav_app/llm/assistant_connections.dart';
+
+class Fixture implements HttpClientAdapter {
+  final requests = <RequestOptions>[];
+  final jobs = <String, Map<String, dynamic>>{};
+  final histories = <String, List<Map<String, dynamic>>>{};
+  bool finish = true, offline = false, missingJob = false;
+  String selected = 'cloud';
+  Map<String, dynamic> goal = {};
+
+  Completer<void>? postGate;
+  Map<String, dynamic> get config => {
+        'selected': selected,
+        'profiles': [
+          {
+            'id': 'demo',
+            'kind': 'demo',
+            'name': 'Demo',
+            'vision': true,
+            'has_api_key': false
+          },
+          {
+            'id': 'cloud',
+            'kind': 'openai',
+            'name': 'My vision model',
+            'model': 'example-vision-model',
+            'base_url': 'https://example.test/v1',
+            'vision': true,
+            'has_api_key': true,
+            'headers': {},
+            'extra_body': {},
+            'timeout_s': 45,
+            'max_tokens': 2048
+          }
+        ]
+      };
+  @override
+  Future<ResponseBody> fetch(
+      RequestOptions o, Stream<Uint8List>? stream, Future<void>? cancel) async {
+    requests.add(o);
+    if (offline)
+      throw DioException.connectionError(requestOptions: o, reason: 'offline');
+    final path = o.uri.path.split('/llm/').last,
+        body = o.data is Map ? o.data as Map : {};
+    dynamic value = <String, dynamic>{};
+    int code = 200;
+    if (path == 'goal')
+      value = goal;
+    else if (path == 'goal/cancel')
+      value = goal = {...goal, 'active': false, 'status': 'cancelled'};
+    else if (path == 'config')
+      value = config;
+    else if (path == 'history')
+      value = {'messages': histories['${o.queryParameters['session']}'] ?? []};
+    else if (path == 'jobs')
+      value = {'jobs': jobs.values.toList().reversed.toList()};
+    else if (path == 'observation')
+      value = {
+        'planner_available': true,
+        'frame_age_s': .1,
+        'pose_age_s': .1,
+        'grid_age_s': .1,
+        'candidates': []
+      };
+    else if (path == 'profiles/select') {
+      selected = '${body['id']}';
+      value = config;
+    } else if (path == 'profiles/save') {
+      value = config;
+    } else if (path == 'messages' ||
+        path == 'chat' ||
+        path == 'tasks' ||
+        path == 'connection/test') {
+      if (postGate != null) await postGate!.future;
+      final id = 'job${jobs.length}';
+      value = {
+        'id': id,
+        'session_id': body['session_id'] ?? 'test',
+        'kind': path == 'tasks' ? 'task' : 'chat',
+        'text': body['text'] ?? 'test',
+        'mode': body['mode'] ?? 'preview',
+        'profile_name': 'My vision model',
+        'status': 'running',
+        'steps': [],
+        'result': null,
+        'image_attached': body['include_image'] == true
+      };
+      jobs[id] = (value as Map).cast<String, dynamic>();
+      code = 202;
+    } else if (path.startsWith('jobs/')) {
+      if (missingJob)
+        return ResponseBody.fromString(
+            jsonEncode({'text': 'request not found'}), 400,
+            headers: {
+              Headers.contentTypeHeader: ['application/json']
+            });
+      final parts = path.split('/');
+      final j = jobs[parts[1]]!;
+      if (parts.length == 3) {
+        j['status'] = {
+          'cancel': 'cancelled',
+          'pause': 'paused',
+          'resume': 'running'
+        }[parts[2]];
+      } else if (finish && j['status'] == 'running') {
+        j['status'] = 'completed';
+        j['result'] = j['kind'] == 'task'
+            ? 'Target planned, no motion.'
+            : 'I can see the room.';
+        if (j['kind'] == 'task')
+          j['steps'] = [
+            {
+              'step': 1,
+              'decision': {
+                'action': 'move',
+                'candidate_id': 'front_left',
+                'reason': 'Observe the open side.'
+              },
+              'execution': {
+                'planning': true,
+                'status': 'planned',
+                'goal_id': 'linked',
+                'executed': false,
+                'frame': 'world',
+                'target': {'x': .45, 'y': .3, 'z': 0},
+                'trajectory': [
+                  [0, 0, 0],
+                  [.2, .1, 0],
+                  [.45, .3, 0]
+                ],
+                'trajectory_points': 3
+              }
+            }
+          ];
+        else
+          histories['${j['session_id']}'] = [
+            {'role': 'user', 'content': j['text']},
+            {'role': 'assistant', 'content': j['result']}
+          ];
+      }
+      value = j;
+    }
+    return ResponseBody.fromString(jsonEncode(value), code, headers: {
+      Headers.contentTypeHeader: ['application/json']
+    });
+  }
+
+  @override
+  void close({bool force = false}) {}
+  Dio dio() =>
+      Dio(BaseOptions(baseUrl: 'http://device:8000'))..httpClientAdapter = this;
+}
+
+void main() {
+  test('native API stores no key and goal polling does not invoke inference',
+      () async {
+    final f = Fixture()..goal = {'active': true, 'status': 'planned'};
+    final c = AssistantClient(f.dio());
+    addTearDown(c.dispose);
+    await c.load();
+    expect(c.profile.containsKey('api_key'), false);
+    expect(await c.send('What is ahead?'), true);
+    await c.refreshJobs();
+    expect(c.busyChat, false);
+    expect(c.goalActive, true);
+    for (var i = 0; i < 4; i++) {
+      await c.refreshJobs();
+    }
+    expect(
+        f.requests
+            .where((r) => r.method == 'POST' && r.path == '/llm/messages')
+            .length,
+        1);
+    expect(await c.send('Go there'), true);
+    await c.refreshJobs();
+    await c.cancelGoal();
+    expect(c.goalActive, false);
+  });
+  Future<void> pump(WidgetTester t, Fixture f,
+      {Size size = const Size(1440, 900), double keyboard = 0}) async {
+    await t.binding.setSurfaceSize(size);
+    addTearDown(() => t.binding.setSurfaceSize(null));
+    SharedPreferences.setMockInitialValues({});
+    final prefs = await SharedPreferences.getInstance();
+    await t.pumpWidget(ProviderScope(
+        overrides: [
+          sharedPreferencesProvider.overrideWithValue(prefs),
+          deviceIpProvider.overrideWith((_) => 'device'),
+          dioProvider.overrideWith((_) => f.dio())
+        ],
+        child: MaterialApp(
+            theme: ThemeData.dark(useMaterial3: true),
+            home: Builder(
+                builder: (context) => MediaQuery(
+                    data: MediaQuery.of(context).copyWith(
+                        viewInsets: EdgeInsets.only(bottom: keyboard)),
+                    child: Scaffold(
+                        body: OperateAssistantWorkspace(
+                            child: const Column(children: [
+                      OperateAssistantToggle(large: true),
+                      Expanded(child: SizedBox(key: ValueKey('native-map')))
+                    ]))))))));
+    await t.pump();
+    await t.pump();
+    await t.tap(find.byKey(const ValueKey('operate-assistant-toggle')));
+    for (var i = 0; i < 4; i++) {
+      await t.pump(const Duration(milliseconds: 100));
+    }
+  }
+
+  Future<void> close(WidgetTester t) async {
+    await t.pumpWidget(const SizedBox());
+    await t.pump();
+  }
+
+  testWidgets(
+      'native dock has one composer, keeps map, and no plugin or task tabs',
+      (t) async {
+    await pump(t, Fixture());
+    expect(find.byKey(const ValueKey('native-map')), findsOneWidget);
+    expect(find.text('Task'), findsNothing);
+    expect(find.byKey(const ValueKey('assistant-trajectory')), findsNothing);
+    await t.tap(find.byTooltip('模型连接'));
+    await t.pumpAndSettle();
+    expect(find.byType(AssistantConnections), findsOneWidget);
+    await close(t);
+  });
+  testWidgets('Enter sends once; Shift Enter and IME do not send', (t) async {
+    final f = Fixture();
+    await pump(t, f);
+    final input = find.byKey(const ValueKey('assistant-input'));
+    await t.enterText(input, 'hello');
+    await t.sendKeyEvent(LogicalKeyboardKey.enter);
+    for (var i = 0; i < 12; i++) {
+      await t.pump(const Duration(milliseconds: 100));
+    }
+    expect(f.jobs.length, 1);
+    await t.enterText(input, 'draft');
+    await t.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+    await t.sendKeyEvent(LogicalKeyboardKey.enter);
+    await t.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+    await t.pump();
+    expect(f.jobs.length, 1);
+    t.widget<TextField>(input).controller!.value = const TextEditingValue(
+        text: 'zhong', composing: TextRange(start: 0, end: 5));
+    await t.sendKeyEvent(LogicalKeyboardKey.enter);
+    await t.pump();
+    expect(f.jobs.length, 1);
+    await close(t);
+  });
+  for (final example in [
+    (const Size(390, 844), 0.0),
+    (const Size(390, 844), 300.0),
+    (const Size(740, 360), 140.0)
+  ]) {
+    testWidgets('native compact active target fits $example', (t) async {
+      final f = Fixture()
+        ..finish = false
+        ..goal = {'active': true, 'status': 'planned'};
+      await pump(t, f, size: example.$1, keyboard: example.$2);
+      await t.enterText(
+          find.byKey(const ValueKey('assistant-input')), 'a question');
+      await t.pump();
+      await t.tap(find.byKey(const ValueKey('assistant-send')));
+      for (var i = 0; i < 5; i++) {
+        await t.pump(const Duration(milliseconds: 100));
+      }
+      expect(find.byKey(const ValueKey('assistant-cancel-goal')).hitTestable(),
+          findsOneWidget);
+      expect(t.takeException(), isNull);
+      await close(t);
+    });
+  }
+}

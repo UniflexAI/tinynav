@@ -15,13 +15,29 @@ from .routers import action, bag, bag_check, device, files, nav, sensor
 from .routers import map as map_router
 from .routers import poi
 from . import ws
+from tinynav.llm.api import router as llm_router
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     runner.start()
-    yield
-    runner.stop()
+    import os
+    from pathlib import Path
+    from types import SimpleNamespace
+    from tinynav.llm.store import Store
+    from tinynav.llm.robot import LiveRobot
+    from tinynav.llm.engine import Engine
+    root = Path(os.environ.get('TINYNAV_LLM_DATA_DIR', str(Path.home()/'.local/share/tinynav/llm')))
+    robot = LiveRobot(runner.node)
+    runner.node.llm_robot = robot
+    app.state.llm = SimpleNamespace(store=Store(root), robot=robot)
+    app.state.llm.engine = Engine(app.state.llm.store, robot)
+    runner.node.llm_engine = app.state.llm.engine
+    try:
+        yield
+    finally:
+        app.state.llm.engine.close()
+        runner.stop()
 
 
 app = FastAPI(title='TinyNav API', version='0.1.0', lifespan=lifespan)
@@ -43,3 +59,5 @@ app.include_router(files.router)
 app.include_router(bag_check.router)
 app.include_router(action.router)
 app.include_router(ws.router)
+
+app.include_router(llm_router)

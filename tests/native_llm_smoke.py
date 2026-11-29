@@ -1,0 +1,221 @@
+"""Synthetic sensors -> HTTP model -> native planner, on an isolated ROS domain."""
+
+import json
+import os
+import tempfile
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest.mock import patch
+
+import cv2
+import numpy as np
+import rclpy
+from rclpy.executors import MultiThreadedExecutor
+from scipy.spatial.transform import Rotation
+from sensor_msgs.msg import CameraInfo, CompressedImage, Image
+from nav_msgs.msg import Odometry, Path
+from std_msgs.msg import String
+
+from app.backend.node_manager import BackendNode
+from tinynav.core.planning_node import PlanningNode
+from tinynav.llm.robot import LiveRobot
+from tinynav.llm.engine import Engine
+from tinynav.llm.store import Store
+
+
+def until(check, seconds=45):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        value = check()
+        if value:
+            return value
+        time.sleep(0.05)
+    raise AssertionError("condition timed out")
+
+
+class Model(BaseHTTPRequestHandler):
+    calls = 0
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        content = body["messages"][-1]["content"]
+        text = content if isinstance(content, str) else content[0]["text"]
+        obs = json.loads(text.split("\nObservation: ", 1)[1])
+        type(self).calls += 1
+        decision = json.dumps(
+            {
+                "observation_id": obs["id"],
+                "action": "move",
+                "candidate_id": obs["candidates"][0]["id"],
+                "reply": "Go to the local point.",
+            }
+        )
+        data = json.dumps({"choices": [{"message": {"content": decision}}]}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def log_message(self, *_):
+        pass
+
+
+def main():
+    if int(os.environ.get("ROS_DOMAIN_ID", "0")) == 0:
+        raise SystemExit(
+            "Set a nonzero isolated ROS_DOMAIN_ID; no test on the live domain"
+        )
+    rclpy.init()
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Model)
+    http_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    http_thread.start()
+    temp = tempfile.TemporaryDirectory()
+    with (
+        patch.object(BackendNode, "_detect_and_init_sensor"),
+        patch.object(BackendNode, "_start_unitree_if_configured"),
+    ):
+        backend = BackendNode(tinynav_db_path=temp.name)
+    planner = PlanningNode()
+    source = rclpy.create_node("native_llm_synthetic_sensors")
+    robot = LiveRobot(backend)
+    backend.llm_robot = robot
+    store = Store(temp.name + "/llm")
+    store.save_profile(
+        {
+            "id": "loopback",
+            "kind": "openai",
+            "model": "example-model",
+            "base_url": f"http://127.0.0.1:{server.server_port}/v1",
+            "api_key": "fixture-only",
+        }
+    )
+    engine = Engine(store, robot)
+    backend.llm_engine = engine
+    pubs = [
+        source.create_publisher(cls, topic, 10)
+        for cls, topic in (
+            (CameraInfo, "/camera/camera/infra2/camera_info"),
+            (Image, "/slam/depth"),
+            (Odometry, "/slam/odometry_visual"),
+            (CompressedImage, "/camera/camera/color/image_rect_raw/compressed"),
+        )
+    ]
+    position = [0.0, 0.0, 0.0]
+    q = Rotation.from_matrix([[0, 0, 1], [-1, 0, 0], [0, -1, 0]]).as_quat()
+    _, jpg = cv2.imencode(".jpg", np.zeros((48, 64, 3), dtype=np.uint8))
+
+    def sensors():
+        stamp = source.get_clock().now().to_msg()
+        info = CameraInfo()
+        info.header.stamp = stamp
+        info.k = [40.0, 0.0, 4.0, 0.0, 40.0, 4.0, 0.0, 0.0, 1.0]
+        info.p = [40.0, 0.0, 4.0, -4.0, 0.0, 40.0, 4.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+        depth = Image()
+        depth.header.stamp, depth.header.frame_id = stamp, "world"
+        depth.height, depth.width, depth.encoding, depth.step = 8, 8, "32FC1", 32
+        depth.data = np.full((8, 8), 6.0, dtype=np.float32).tobytes()
+        odom = Odometry()
+        odom.header.stamp, odom.header.frame_id = stamp, "world"
+        p, orient = odom.pose.pose.position, odom.pose.pose.orientation
+        p.x, p.y, p.z = position
+        orient.x, orient.y, orient.z, orient.w = q.tolist()
+        image = CompressedImage()
+        image.header.stamp, image.format, image.data = stamp, "jpeg", jpg.tobytes()
+        for pub, message in zip(pubs, (info, depth, odom, image)):
+            pub.publish(message)
+
+    source.create_timer(0.1, sensors)
+    counts = {"local": 0, "controller": 0, "queue_clears": 0}
+
+    def count(key):
+        def cb(msg):
+            if msg.poses:
+                counts[key] += 1
+
+        return cb
+
+    source.create_subscription(Path, "/llm/trajectory", count("local"), 10)
+    source.create_subscription(
+        Path, "/planning/trajectory_path", count("controller"), 10
+    )
+
+    def queue(msg):
+        if msg.data == "{}":
+            counts["queue_clears"] += 1
+
+    source.create_subscription(String, "/mapping/cmd_pois", queue, 10)
+    executor = MultiThreadedExecutor(num_threads=3)
+    for node in (backend, planner, source):
+        executor.add_node(node)
+    spin = threading.Thread(target=executor.spin, daemon=True)
+    spin.start()
+    try:
+        until(lambda: robot.snapshot().get("candidates") and robot.planner.available())
+
+        def request(session):
+            job = engine.submit(
+                "assistant",
+                {"session_id": session, "text": "Go forward", "include_image": True},
+            )
+            result = until(
+                lambda: (
+                    j
+                    if (j := engine.get(job["id"]))["status"]
+                    not in ("queued", "running")
+                    else None
+                )
+            )
+            assert result["status"] == "completed", result
+            assert result["goal"]["goal_active"], result
+            return result
+
+        request("plan-only")
+        until(lambda: counts["local"] > 0)
+        assert counts["controller"] == 0, counts
+        assert not backend._nav_active
+        robot.cancel_goal()
+        backend._nav_nodes_running = True
+        backend._set_nav_active(True)
+        backend._global_path = [{"x": 9, "y": 9}]
+        request("replace-navigation")
+        until(lambda: backend._nav_active and counts["controller"] > 0)
+        assert backend._global_path == []
+        assert counts["queue_clears"] >= 2
+        target = robot.goal()["target"]
+        assert np.allclose(planner.target_pose, [target[k] for k in ("x", "y", "z")])
+        position[:] = [target[k] for k in ("x", "y", "z")]
+        until(lambda: robot.goal().get("status") == "arrived")
+        until(lambda: not backend._nav_active)
+        assert planner.target_pose is None
+        time.sleep(0.5)
+        assert Model.calls == 2, Model.calls
+        print(
+            "NATIVE_SMOKE_PASS="
+            + json.dumps(
+                {
+                    "model_calls": Model.calls,
+                    "plan_only_isolated": True,
+                    "navigation_replaced": True,
+                    "measured_arrival": True,
+                    "channels": counts,
+                }
+            ),
+            flush=True,
+        )
+    finally:
+        engine.close()
+        executor.shutdown(timeout_sec=5)
+        spin.join(5)
+        for node in (source, planner, backend):
+            node.destroy_node()
+        rclpy.shutdown()
+        server.shutdown()
+        server.server_close()
+        http_thread.join(2)
+        temp.cleanup()
+
+
+if __name__ == "__main__":
+    main()

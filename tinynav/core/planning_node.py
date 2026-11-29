@@ -365,11 +365,17 @@ class PlanningNode(Node):
         self.target_pose = None
 
         self.poi_change_sub = self.create_subscription(Odometry, "/mapping/poi_change", self.poi_change_callback, 10)
+        from tinynav.llm.planning import PlanningBridge
+        self.llm = PlanningBridge(self)
 
     def poi_change_callback(self, msg):
+        if not self.llm.accepts_normal(msg):
+            return
         self.target_pose = None
 
     def target_pose_callback(self, msg):
+        if not self.llm.accepts_normal(msg):
+            return
         self.target_pose = np.array([msg.pose.pose.position.x, msg.pose.pose.position.y, msg.pose.pose.position.z])
 
     def info_callback(self, msg):
@@ -582,16 +588,25 @@ class PlanningNode(Node):
                 pose.pose.orientation.z = qz
                 pose.pose.orientation.w = qw
                 path.poses.append(pose)
-        self.path_pub.publish(path)
+        if not self.llm.route_path(path):
+            self.path_pub.publish(path)
 
     @Timer(name="Planning Loop", text="\n\n[{name}] Elapsed time: {milliseconds:.0f} ms")
     def sync_callback(self, depth_msg, odom_msg):
+        self.llm.begin_sync()
+        try:
+            self._sync_callback(depth_msg, odom_msg)
+        finally:
+            self.llm.end_sync()
+
+    def _sync_callback(self, depth_msg, odom_msg):
         if self.K is None:
             return
         with Timer(name='preprocess', text="[{name}] Elapsed time: {milliseconds:.0f} ms"):
             depth = self.bridge.imgmsg_to_cv2(depth_msg, desired_encoding='32FC1')
             stamp = Time.from_msg(odom_msg.header.stamp).nanoseconds / 1e9
             T,_ = msg2np(odom_msg)
+            self.llm.observe(T, odom_msg.header.frame_id)
             self.update_velocity_estimate(T, stamp)
             fx, fy = self.K[0, 0], self.K[1, 1]
             cx, cy = self.K[0, 2], self.K[1, 2]
@@ -641,6 +656,11 @@ class PlanningNode(Node):
 
             if all(s == float('inf') for s in scores):
                 self.get_logger().info('All trajectories in collision, stopping path.')
+                path = Path()
+                path.header = depth_msg.header
+                path.header.frame_id = 'world'
+                if not self.llm.route_path(path):
+                    self.path_pub.publish(path)
                 return
 
             self.publish_selected_path(trajectories, top_indices, depth_msg.header)

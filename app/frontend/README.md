@@ -134,3 +134,8 @@ lib/
 2. **Build** the map → Device tab → Build Map (watch the progress bar)
 3. **View** the map and create POIs at target positions → Map tab
 4. **Navigate** the robot to a POI → Navigate tab → Go
+
+## Native visual assistant
+
+The Operate assistant is built into this app and uses the native `/llm` API.
+See [the LLM guide](../../tinynav/llm/README.md) for setup, behavior and verification.

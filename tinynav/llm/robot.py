@@ -1,0 +1,299 @@
+"""Native live observations and explicit planner target handoff."""
+
+from __future__ import annotations
+import base64
+import math
+import threading
+import time
+import uuid
+
+
+class LiveRobot:
+    def __init__(self, node):
+        from nav_msgs.msg import Odometry, OccupancyGrid
+        from sensor_msgs.msg import CompressedImage, Image
+        from tinynav.llm.client import PlannerClient
+        from cv_bridge import CvBridge
+
+        self.bridge = CvBridge()
+        self.node = node
+        self.lock = threading.RLock()
+        self._target_lock = threading.Lock()
+        self.frame = self.pose = self.grid = None
+        self.frame_at = self.pose_at = self.grid_at = 0.0
+        self.stamps = {}
+        self._tracked_id = None
+        self.planner = PlannerClient(node)
+        self.planner.on_status = self.on_status
+        from nav_msgs.msg import Path
+        from tinynav.llm.topics import PATH
+
+        node.create_subscription(Path, PATH, self.on_path, 1)
+        node.create_subscription(
+            CompressedImage,
+            "/camera/camera/color/image_rect_raw/compressed",
+            lambda m: self.note("frame", m),
+            1,
+        )
+        node.create_subscription(
+            Image, "/camera/camera/color/image_raw", lambda m: self.note("frame", m), 1
+        )
+        node.create_subscription(
+            Odometry, "/slam/odometry_visual", lambda m: self.note("pose", m), 1
+        )
+        node.create_subscription(
+            OccupancyGrid, "/planning/obstacle_mask", lambda m: self.note("grid", m), 1
+        )
+
+    def on_status(self, state):
+        if state.get("owner") != "native_llm":
+            return
+        active = state.get("status") in ("accepted", "planned", "blocked")
+        if active:
+            self._tracked_id = state["id"]
+            with self.node._lock:
+                self.node._nav_target_pose = {k: state["target"][k] for k in ("x", "y")}
+        elif state.get("id") == self._tracked_id:
+            self._tracked_id = None
+            with self.node._lock:
+                self.node._nav_target_pose = None
+                self.node._trajectory = []
+            if state.get("navigation"):
+                self.node._set_nav_active(False)
+                self.node.publish_cmd_vel(0.0, 0.0, 0.0)
+                self.node.state = "idle"
+                self.node._pub_state()
+
+    def on_path(self, msg):
+        if self.planner.goal().get("active"):
+            self.node._on_trajectory_path(msg)
+
+    def note(self, name, msg):
+        stamp = (msg.header.stamp.sec, msg.header.stamp.nanosec)
+        with self.lock:
+            if self.stamps.get(name) == stamp:
+                return
+            self.stamps[name] = stamp
+            setattr(self, name, msg)
+            setattr(self, name + "_at", time.monotonic())
+
+    def jpeg(self):
+        import cv2
+        import numpy as np
+
+        with self.lock:
+            frame, at = self.frame, self.frame_at
+        if frame is None or time.monotonic() - at > 3:
+            return None
+        image = (
+            cv2.imdecode(np.frombuffer(frame.data, dtype=np.uint8), cv2.IMREAD_COLOR)
+            if hasattr(frame, "format")
+            else self.bridge.imgmsg_to_cv2(frame, desired_encoding="bgr8")
+        )
+        if image is None:
+            return None
+        h, w = image.shape[:2]
+        if max(w, h) > 768:
+            image = cv2.resize(
+                image,
+                (
+                    max(1, round(w * 768 / max(w, h))),
+                    max(1, round(h * 768 / max(w, h))),
+                ),
+            )
+        ok, data = cv2.imencode(".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, 75])
+        return data.tobytes() if ok else None
+
+    def snapshot(self, include_image=False):
+        now = time.monotonic()
+        capture_ns = self.node.get_clock().now().nanoseconds if self.node else None
+        with self.lock:
+            pose, grid = self.pose, self.grid
+            ages = {
+                k + "_age_s": round(now - getattr(self, k + "_at"), 2)
+                if getattr(self, k) is not None
+                else None
+                for k in ("frame", "pose", "grid")
+            }
+        status = self.node.get_status()
+        observed_ns = (
+            (
+                capture_ns
+                - int(max(ages[k] or 0 for k in ("pose_age_s", "grid_age_s")) * 1e9)
+            )
+            if self.node
+            else None
+        )
+        result = {
+            "id": uuid.uuid4().hex,
+            "observed_ns": observed_ns,
+            "simulation": False,
+            "device": status,
+            **ages,
+            "pose": None,
+            "candidates": [],
+            "execution_available": bool(status.get("navNodesRunning")),
+            "planner_available": bool(self.planner and self.planner.available()),
+        }
+        if pose is not None:
+            stamp = getattr(pose.header, "stamp", None)
+            result["odom_stamp_ns"] = (
+                stamp.sec * 10**9 + stamp.nanosec if stamp is not None else None
+            )
+            p, q = pose.pose.pose.position, pose.pose.pose.orientation
+            fx, fy = 2 * (q.x * q.z + q.w * q.y), 2 * (q.y * q.z - q.w * q.x)
+            yaw = math.atan2(fy, fx)
+            result["pose"] = {
+                "x": p.x,
+                "y": p.y,
+                "z": p.z,
+                "yaw_deg": math.degrees(yaw),
+                "frame": pose.header.frame_id or "odom",
+            }
+            if (
+                grid is not None
+                and ages["pose_age_s"] < 2
+                and ages["grid_age_s"] < 2
+                and grid.header.frame_id == pose.header.frame_id
+            ):
+                result["candidates"] = candidates(result["pose"], grid)
+        if include_image:
+            jpeg = self.jpeg()
+            result["image_base64"] = base64.b64encode(jpeg).decode() if jpeg else None
+        return result
+
+    def goal(self):
+        return (
+            self.planner.goal()
+            if self.planner
+            else {"active": False, "connected": False}
+        )
+
+    def cancel_goal(self, identity=None, expected=None, operator=False):
+        with self.node._llm_dispatch_lock:
+            if expected is not None and expected.is_set():
+                raise ValueError("Navigation changed; stale stop ignored")
+            if identity is None:
+                engine = getattr(self.node, "llm_engine", None)
+                if engine:
+                    engine.invalidate_navigation()
+                if not operator:
+                    self.node.prepare_llm_target()
+            return (
+                self.planner.cancel_active(identity)
+                if self.planner
+                else {"active": False}
+            )
+
+    def plan(self, action, observation, cancel, resume, on_update=None):
+        from tinynav.llm.client import target_for
+
+        if not self._target_lock.acquire(blocking=False):
+            raise ValueError("Another navigation request is being handed to planning")
+        try:
+            current = self.snapshot(False)
+            with self.lock:
+                grid = self.grid
+            target = target_for(action, observation, current, grid)
+            with self.node._llm_dispatch_lock:
+                if cancel.is_set():
+                    raise ValueError("Navigation changed; stale target ignored")
+                if self.node.state not in ("idle", "navigation"):
+                    raise ValueError(
+                        "Cannot change target during recording or map building"
+                    )
+                if self.planner.goal().get("active"):
+                    self.planner.cancel_active()
+                boundary = self.planner.goal().get("boundary_ns", 0)
+                deadline = time.monotonic() + 2.0
+                while True:
+                    current = self.snapshot(False)
+                    if current.get("observed_ns", 0) >= boundary:
+                        break
+                    if cancel.is_set() or time.monotonic() >= deadline:
+                        raise ValueError(
+                            "Fresh sensors required after replacing the previous target"
+                        )
+                    time.sleep(0.05)
+                with self.lock:
+                    grid = self.grid
+                target = target_for(action, observation, current, grid)
+                target["observed_ns"] = current.get("observed_ns")
+                self.node.prepare_llm_target()
+                target["navigation"] = bool(self.node._nav_nodes_running)
+            result = self.planner.plan(target, cancel, resume, on_update=on_update)
+            with self.node._llm_dispatch_lock:
+                if cancel.is_set():
+                    self.planner.cancel_active(result.get("goal_id"))
+                    raise ValueError("Navigation changed; stale target ignored")
+                if result.get("goal_active") and target["navigation"]:
+                    self.node._set_nav_active(True)
+                    self.node.state = "navigation"
+                    self.node._pub_state()
+            return result
+        finally:
+            self._target_lock.release()
+
+
+def candidates(pose, grid=None):
+    """Short local points, filtered by a conservative 0.5 m footprint corridor."""
+    yaw = math.radians(pose["yaw_deg"])
+    f, left = (math.cos(yaw), math.sin(yaw)), (-math.sin(yaw), math.cos(yaw))
+    out = []
+    for name, forward, lateral in [
+        ("forward", 0.6, 0),
+        ("front_left", 0.45, 0.3),
+        ("front_right", 0.45, -0.3),
+        ("left", 0, 0.4),
+        ("right", 0, -0.4),
+    ]:
+        dx, dy = f[0] * forward + left[0] * lateral, f[1] * forward + left[1] * lateral
+        x, y = pose["x"] + dx, pose["y"] + dy
+        if grid is not None and not clear_corridor(pose["x"], pose["y"], x, y, grid):
+            continue
+        out.append(
+            {
+                "id": name,
+                "forward_m": forward,
+                "left_m": lateral,
+                "x": round(x, 3),
+                "y": round(y, 3),
+                "frame": pose.get("frame", "odom"),
+            }
+        )
+    return out
+
+
+def clear_corridor(x0, y0, x1, y1, grid):
+    import numpy as np
+
+    info = grid.info
+    res = float(info.resolution)
+    if (
+        not math.isfinite(res)
+        or res <= 0
+        or info.width < 1
+        or info.height < 1
+        or len(grid.data) != info.width * info.height
+    ):
+        return False
+    mask = np.asarray(grid.data, dtype=np.int8).reshape(
+        info.height, info.width, order="F"
+    )
+    ox, oy = info.origin.position.x, info.origin.position.y
+    radius = int(math.ceil(0.5 / res))
+    for t in np.linspace(0, 1, max(2, int(math.hypot(x1 - x0, y1 - y0) / res) + 1)):
+        i, j = (
+            round((x0 + t * (x1 - x0) - ox) / res),
+            round((y0 + t * (y1 - y0) - oy) / res),
+        )
+        if (
+            i - radius < 0
+            or j - radius < 0
+            or i + radius >= info.height
+            or j + radius >= info.width
+        ):
+            return False
+        if np.any(mask[i - radius : i + radius + 1, j - radius : j + radius + 1] != 0):
+            return False
+    return True
