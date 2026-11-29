@@ -232,7 +232,7 @@ void main() {
     expect(find.byKey(const ValueKey('native-map')), findsOneWidget);
     expect(find.text('Task'), findsNothing);
     expect(find.byKey(const ValueKey('assistant-trajectory')), findsNothing);
-    await t.tap(find.byTooltip('模型连接'));
+    await t.tap(find.byTooltip('Model connections'));
     await t.pumpAndSettle();
     expect(find.byType(AssistantConnections), findsOneWidget);
     await close(t);

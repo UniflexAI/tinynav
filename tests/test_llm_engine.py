@@ -180,6 +180,24 @@ class EngineTests(unittest.TestCase):
         self.assertNotIn("fixture-secret-key", json.dumps(public))
         self.assertTrue(public["profiles"][-1]["has_api_key"])
 
+    def test_saved_header_roundtrip_preserves_credentials_across_ui_language_change(
+        self,
+    ):
+        profile = self.store.profile("test")
+        profile["headers"] = {"X-Custom-Key": "fixture-header-secret"}
+        self.store.save_profile(profile)
+        for mask in (
+            "******** (saved)",
+            "\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022\uff08\u5df2\u4fdd\u5b58\uff09",
+        ):
+            edited = self.store.public()["profiles"][-1]
+            edited["headers"]["X-Custom-Key"] = mask
+            self.store.save_profile(edited)
+            self.assertEqual(
+                self.store.profile("test")["headers"]["X-Custom-Key"],
+                "fixture-header-secret",
+            )
+
     def test_connection_test_never_issues_movement(self):
         self.engine.call = lambda *_: "OK"
         result = wait(

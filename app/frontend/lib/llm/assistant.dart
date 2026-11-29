@@ -5,7 +5,6 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'api_errors.dart';
-import 'i18n.dart';
 import '../core/providers.dart';
 
 final operateAssistantOpenProvider =
@@ -256,8 +255,8 @@ class AssistantClient extends ChangeNotifier {
           value = {
             ...old,
             'status': 'lost',
-            'error': tr(
-                'The device no longer has this request. You can start a new one.')
+            'error':
+                'The device no longer has this request. You can start a new one.'
           };
         }
         if (_disposed) return;

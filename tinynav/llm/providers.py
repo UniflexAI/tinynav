@@ -26,7 +26,7 @@ class ProviderError(ValueError):
 def validate(profile):
     p = dict(profile)
     if p.get("kind") not in KINDS:
-        raise ValueError("\u8bf7\u9009\u62e9\u652f\u6301\u7684 API \u534f\u8bae")
+        raise ValueError("Select a supported API protocol")
     p["name"] = str(p.get("name", "")).strip()[:80] or p["kind"]
     p["model"] = str(p.get("model", "")).strip()[:200]
     p["base_url"] = (
@@ -41,10 +41,10 @@ def validate(profile):
             or url.password
         ):
             raise ValueError(
-                "API \u5730\u5740\u5e94\u4e3a HTTP(S) \u5730\u5740\uff1b\u5bc6\u94a5\u8bf7\u653e\u5728\u72ec\u7acb\u5b57\u6bb5"
+                "API URL must use HTTP(S); enter credentials in the separate key field"
             )
         if url.fragment:
-            raise ValueError("API \u5730\u5740\u4e0d\u80fd\u5305\u542b #fragment")
+            raise ValueError("API URL cannot contain a #fragment")
         for key, value in urllib.parse.parse_qsl(url.query):
             if (
                 re.search(r"key|token|secret|password|credential", key, re.I)
@@ -52,53 +52,47 @@ def validate(profile):
                 and "{{api_key}}" not in value
             ):
                 raise ValueError(
-                    "URL \u4e2d\u8bf7\u4f7f\u7528 {{api_key}} \u5360\u4f4d\u7b26\uff0c\u5bc6\u94a5\u653e\u5728\u72ec\u7acb\u5b57\u6bb5"
+                    "Use {{api_key}} in the URL and enter the key in the separate field"
                 )
         if not p["model"] and p["kind"] != "custom":
-            raise ValueError("\u8bf7\u586b\u5199\u6a21\u578b\u540d")
+            raise ValueError("Enter a model ID")
     p["timeout_s"] = float(p.get("timeout_s", 45))
     p["max_tokens"] = int(p.get("max_tokens", 1024))
     if not 2 <= p["timeout_s"] <= 120 or not 64 <= p["max_tokens"] <= 8192:
         raise ValueError(
-            "\u8d85\u65f6\u8303\u56f4 2\u2013120 \u79d2\uff0c\u8f93\u51fa\u957f\u5ea6\u8303\u56f4 64\u20138192 tokens"
+            "Timeout must be 2-120 seconds; output limit must be 64-8192 tokens"
         )
     p["token_field"] = p.get("token_field", "max_tokens")
     if p["token_field"] not in ("max_tokens", "max_completion_tokens"):
-        raise ValueError("\u8f93\u51fa\u957f\u5ea6\u5b57\u6bb5\u4e0d\u53d7\u652f\u6301")
+        raise ValueError("Unsupported output token limit field")
     p["vision"] = bool(p.get("vision", True))
     p["api_key"] = str(p.get("api_key") or "")
     p["custom_auth"] = p.get("custom_auth", "bearer")
     if p["custom_auth"] not in ("bearer", "none"):
-        raise ValueError(
-            "\u81ea\u5b9a\u4e49\u8ba4\u8bc1\u65b9\u5f0f\u4e0d\u53d7\u652f\u6301"
-        )
+        raise ValueError("Unsupported custom authentication method")
     p["headers"] = p.get("headers") or {}
     if not isinstance(p["headers"], dict) or any(
         not isinstance(k, str) or not isinstance(v, str)
         for k, v in p["headers"].items()
     ):
         raise ValueError(
-            "\u81ea\u5b9a\u4e49\u8bf7\u6c42\u5934\u5fc5\u987b\u662f JSON \u5b57\u7b26\u4e32\u952e\u503c\u5bf9\u8c61"
+            "Custom headers must be a JSON object with string keys and values"
         )
     if any("\n" in k + v or "\r" in k + v for k, v in p["headers"].items()):
-        raise ValueError("\u8bf7\u6c42\u5934\u4e0d\u80fd\u542b\u6362\u884c\u7b26")
+        raise ValueError("Headers cannot contain newlines")
     p["extra_body"] = p.get("extra_body") or {}
     if not isinstance(p["extra_body"], dict):
-        raise ValueError(
-            "\u9644\u52a0\u8bf7\u6c42\u53c2\u6570\u5fc5\u987b\u4e3a JSON \u5bf9\u8c61"
-        )
+        raise ValueError("Extra request parameters must be a JSON object")
     if set(p["extra_body"]) & {"model", "messages", "input", "contents", "stream"}:
         raise ValueError(
-            "\u9644\u52a0\u53c2\u6570\u4e0d\u80fd\u8986\u76d6\u6a21\u578b\u3001\u6d88\u606f\u6216\u6d41\u5f0f\u5f00\u5173"
+            "Extra parameters cannot override model, messages or streaming"
         )
     if p["kind"] == "custom":
         if not isinstance(p.get("request_template"), dict):
-            raise ValueError(
-                "\u81ea\u5b9a\u4e49 API \u9700\u8981 JSON \u8bf7\u6c42\u6a21\u677f"
-            )
+            raise ValueError("Custom APIs require a JSON request template")
         if not isinstance(p.get("response_path"), str) or not p["response_path"]:
             raise ValueError(
-                "\u8bf7\u586b\u5199\u54cd\u5e94\u6587\u672c\u8def\u5f84\uff0c\u5982 result.answer \u6216 choices.0.message.content"
+                "Enter a response text path, such as result.answer or choices.0.message.content"
             )
 
     def check_secrets(value):
@@ -115,7 +109,7 @@ def validate(profile):
                     and "{{api_key}}" not in v
                 ):
                     raise ValueError(
-                        "\u8bf7\u6c42\u6a21\u677f\u4e2d\u7684\u8ba4\u8bc1\u503c\u8bf7\u4f7f\u7528 {{api_key}} \u5360\u4f4d\u7b26"
+                        "Use {{api_key}} for credentials in request templates"
                     )
                 check_secrets(v)
         elif isinstance(value, list):
@@ -137,12 +131,12 @@ def render(value, variables):
     match = VARIABLE.fullmatch(value)
     if match:
         if match[1] not in variables:
-            raise ValueError(f"\u672a\u77e5\u6a21\u677f\u53d8\u91cf\uff1a{match[1]}")
+            raise ValueError(f"Unknown template variable: {match[1]}")
         return variables[match[1]]
 
     def replace(m):
         if m[1] not in variables:
-            raise ValueError(f"\u672a\u77e5\u6a21\u677f\u53d8\u91cf\uff1a{m[1]}")
+            raise ValueError(f"Unknown template variable: {m[1]}")
         v = variables[m[1]]
         return v if isinstance(v, str) else json.dumps(v, ensure_ascii=False)
 
@@ -166,9 +160,7 @@ def text_parts(value):
             for v in value
             if isinstance(v, dict) and isinstance(v.get("text"), str)
         )
-    raise ProviderError(
-        "\u54cd\u5e94\u4e2d\u6ca1\u6709\u53ef\u8bc6\u522b\u7684\u6587\u672c"
-    )
+    raise ProviderError("No recognizable text in the response")
 
 
 def endpoint(base, suffix, marker=None):
@@ -186,7 +178,7 @@ def request(p, messages, system, image=None, context=None):
     msgs = [dict(m) for m in messages]
     if image and not p["vision"]:
         raise ProviderError(
-            "\u6b64\u8fde\u63a5\u672a\u542f\u7528\u56fe\u7247\u80fd\u529b\uff0c\u8bf7\u5173\u95ed\u9644\u5e26\u753b\u9762\u6216\u542f\u7528\u56fe\u7247\u80fd\u529b"
+            "Images are disabled for this connection; disable image attachment or enable vision"
         )
     if kind in ("openai", "responses"):
         if p["api_key"]:
@@ -292,15 +284,13 @@ def request(p, messages, system, image=None, context=None):
         if p["api_key"] and p.get("custom_auth", "bearer") == "bearer":
             headers["Authorization"] = "Bearer " + p["api_key"]
     else:
-        raise ProviderError(
-            "\u6f14\u793a\u8fde\u63a5\u4e0d\u53d1\u9001 HTTP \u8bf7\u6c42"
-        )
+        raise ProviderError("Demo connections do not make HTTP requests")
     variables = {"api_key": p["api_key"], "model": model}
     headers.update(render(p["headers"], variables))
     if any(
         "\n" in str(k) + str(v) or "\r" in str(k) + str(v) for k, v in headers.items()
     ):
-        raise ProviderError("\u8bf7\u6c42\u5934\u4e0d\u80fd\u542b\u6362\u884c\u7b26")
+        raise ProviderError("Headers cannot contain newlines")
     body.update(p["extra_body"])
     return url, headers, body
 
@@ -322,7 +312,7 @@ def call(p, messages, system, image=None, context=None):
         ) as response:
             raw = response.read(MAX_RESPONSE + 1)
         if len(raw) > MAX_RESPONSE:
-            raise ProviderError("API \u54cd\u5e94\u8d85\u8fc7 4MB")
+            raise ProviderError("API response exceeds 4 MB")
         kind = p["kind"]
         try:
             result = json.loads(raw)
@@ -347,27 +337,27 @@ def call(p, messages, system, image=None, context=None):
             text = text_parts(at_path(result, p["response_path"]))
         if not text.strip():
             raise ProviderError(
-                "API \u672a\u8fd4\u56de\u6587\u672c\uff1b\u68c0\u67e5\u6a21\u578b\u3001\u54cd\u5e94\u8def\u5f84\u6216\u5185\u5bb9\u62e6\u622a\u72b6\u6001"
+                "API returned no text; check the model, response path or content filtering"
             )
         return text[:32000]
     except urllib.error.HTTPError as e:
         # Provider error bodies may echo credentials, requests or private images.
         detail = {
-            401: "\u8ba4\u8bc1\u5931\u8d25\uff0c\u8bf7\u68c0\u67e5\u5bc6\u94a5",
-            403: "\u6ca1\u6709\u6743\u9650",
-            404: "\u5730\u5740\u6216\u6a21\u578b\u4e0d\u5b58\u5728",
-            429: "\u9650\u6d41\u6216\u989d\u5ea6\u4e0d\u8db3",
-        }.get(e.code, "\u8bf7\u6c42\u5931\u8d25")
+            401: "Authentication failed; check the API key",
+            403: "Permission denied",
+            404: "Endpoint or model not found",
+            429: "Rate limit or quota exceeded",
+        }.get(e.code, "Request failed")
         code = e.code
         e.close()
-        raise ProviderError(f"API HTTP {code}\uff1a{detail}") from None
+        raise ProviderError(f"API HTTP {code}: {detail}") from None
     except (urllib.error.URLError, TimeoutError, OSError):
         raise ProviderError(
-            "API \u8fde\u63a5\u5931\u8d25\u6216\u8d85\u65f6\uff1b\u8bf7\u68c0\u67e5\u5730\u5740\u3001\u7f51\u7edc\u53ca\u8d85\u65f6\u8bbe\u7f6e"
+            "API connection failed or timed out; check the URL, network and timeout settings"
         ) from None
     except (KeyError, IndexError, TypeError, ValueError) as e:
         if isinstance(e, ProviderError):
             raise
         raise ProviderError(
-            "API \u54cd\u5e94\u683c\u5f0f\u4e0d\u5339\u914d\uff0c\u8bf7\u68c0\u67e5\u534f\u8bae\u548c\u54cd\u5e94\u6587\u672c\u8def\u5f84"
+            "Unexpected API response format; check the protocol and response text path"
         ) from None

@@ -1,7 +1,6 @@
 import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'assistant.dart';
-import 'i18n.dart';
 
 const _ink = Color(0xFF131C2C), _muted = Color(0xFF98A8C0);
 const _defaults = {
@@ -106,10 +105,10 @@ class _ConnectionsState extends State<AssistantConnections> {
                           controller == _url ||
                           (controller == _model && _kind != 'custom')) &&
                       (v ?? '').trim().isEmpty
-                  ? tr('Required')
+                  ? 'Required'
                   : null,
               decoration: InputDecoration(
-                  labelText: tr(label),
+                  labelText: label,
                   labelStyle: const TextStyle(color: _muted),
                   filled: true,
                   fillColor: const Color(0xFF0C1422),
@@ -117,7 +116,7 @@ class _ConnectionsState extends State<AssistantConnections> {
                       borderRadius: BorderRadius.circular(12)),
                   suffixIcon: password
                       ? IconButton(
-                          tooltip: tr('Show / hide key'),
+                          tooltip: 'Show / hide key',
                           icon: Icon(
                               _secret ? Icons.visibility_outlined : Icons.visibility_off_outlined),
                           onPressed: () => setState(() => _secret = !_secret))
@@ -127,7 +126,7 @@ class _ConnectionsState extends State<AssistantConnections> {
     await _run(() async {
       Map<String, dynamic> object(String text) {
         final value = jsonDecode(text);
-        if (value is! Map) throw FormatException(tr('Use a JSON object.'));
+        if (value is! Map) throw const FormatException('Use a JSON object.');
         return value.cast<String, dynamic>();
       }
 
@@ -155,7 +154,7 @@ class _ConnectionsState extends State<AssistantConnections> {
       if (mounted) {
         setState(() {
           _edit(c.profile);
-          _notice = tr('Saved and selected.');
+          _notice = 'Saved and selected.';
         });
       }
     });
@@ -176,14 +175,14 @@ class _ConnectionsState extends State<AssistantConnections> {
                 child: Row(children: [
                   const Icon(Icons.hub_outlined, color: Color(0xFF8AE8CE)),
                   const SizedBox(width: 10),
-                  Expanded(
-                      child: Text(tr('Model connections'),
-                          style: const TextStyle(
+                  const Expanded(
+                      child: Text('Model connections',
+                          style: TextStyle(
                               fontSize: 19,
                               fontWeight: FontWeight.w700,
                               color: Colors.white))),
                   IconButton(
-                      tooltip: tr('Close'),
+                      tooltip: 'Close',
                       onPressed: () => Navigator.pop(context),
                       icon: const Icon(Icons.close))
                 ])),
@@ -195,9 +194,10 @@ class _ConnectionsState extends State<AssistantConnections> {
                         child: Column(
                             crossAxisAlignment: CrossAxisAlignment.stretch,
                             children: [
-                              Text(tr('Keys stay on the device. Leave the key blank to keep it.'),
-                                  style: const TextStyle(
-                                      color: _muted, fontSize: 12)),
+                              const Text(
+                                  'Keys stay on the device. Leave the key blank to keep it.',
+                                  style:
+                                      TextStyle(color: _muted, fontSize: 12)),
                               const SizedBox(height: 16),
                               Wrap(spacing: 8, runSpacing: 8, children: [
                                 for (final p in c.profiles)
@@ -209,24 +209,24 @@ class _ConnectionsState extends State<AssistantConnections> {
                                           : (_) => setState(() => _edit(p))),
                                 ActionChip(
                                     avatar: const Icon(Icons.add, size: 16),
-                                    label: Text(tr('New connection')),
+                                    label: const Text('New connection'),
                                     onPressed: _busy
                                         ? null
                                         : () => setState(() => _edit({})))
                               ]),
                               const SizedBox(height: 20),
                               if (_demo)
-                                Padding(
-                                    padding: const EdgeInsets.only(bottom: 12),
+                                const Padding(
+                                    padding: EdgeInsets.only(bottom: 12),
                                     child: Text(
-                                        tr('Demo makes no external API requests. Add a connection for a real model.'),
-                                        style: const TextStyle(color: _muted))),
+                                        'Demo makes no external API requests. Add a connection for a real model.',
+                                        style: TextStyle(color: _muted))),
                               field('Connection name', _name),
                               DropdownButtonFormField<String>(
                                   initialValue: _kind,
                                   key: ValueKey('kind-$_kind-$_id'),
-                                  decoration: InputDecoration(
-                                      labelText: tr('Protocol')),
+                                  decoration: const InputDecoration(
+                                      labelText: 'Protocol'),
                                   isExpanded: true,
                                   items: [
                                     for (final e in const {
@@ -238,7 +238,7 @@ class _ConnectionsState extends State<AssistantConnections> {
                                     }.entries)
                                       DropdownMenuItem(
                                           value: e.key,
-                                          child: Text(tr(e.value),
+                                          child: Text(e.value,
                                               overflow: TextOverflow.ellipsis))
                                   ],
                                   onChanged: _busy || _demo
@@ -254,14 +254,14 @@ class _ConnectionsState extends State<AssistantConnections> {
                                   password: true),
                               if (c.profiles.any((p) =>
                                   p['id'] == _id && p['has_api_key'] == true))
-                                Text(tr('Key saved on device'),
-                                    style: const TextStyle(
+                                const Text('Key saved on device',
+                                    style: TextStyle(
                                         color: Color(0xFF8AE8CE),
                                         fontSize: 12)),
                               CheckboxListTile(
                                   contentPadding: EdgeInsets.zero,
                                   dense: true,
-                                  title: Text(tr('Clear saved key')),
+                                  title: const Text('Clear saved key'),
                                   value: _clear,
                                   onChanged: _busy || _demo
                                       ? null
@@ -269,7 +269,7 @@ class _ConnectionsState extends State<AssistantConnections> {
                               CheckboxListTile(
                                   contentPadding: EdgeInsets.zero,
                                   dense: true,
-                                  title: Text(tr('Model supports images')),
+                                  title: const Text('Model supports images'),
                                   value: _vision,
                                   onChanged: _busy || _demo
                                       ? null
@@ -289,41 +289,39 @@ class _ConnectionsState extends State<AssistantConnections> {
                                 field('Response text path', _response),
                                 DropdownButtonFormField<String>(
                                     initialValue: _customAuth,
-                                    decoration: InputDecoration(
-                                        labelText: tr('Authentication')),
-                                    items: [
+                                    decoration: const InputDecoration(
+                                        labelText: 'Authentication'),
+                                    items: const [
                                       DropdownMenuItem(
                                           value: 'bearer',
-                                          child: Text(tr('Bearer token'))),
+                                          child: Text('Bearer token')),
                                       DropdownMenuItem(
                                           value: 'none',
-                                          child: Text(
-                                              tr('Template / custom headers')))
+                                          child:
+                                              Text('Template / custom headers'))
                                     ],
                                     onChanged: _busy
                                         ? null
                                         : (v) =>
                                             setState(() => _customAuth = v!)),
-                                Padding(
-                                    padding: const EdgeInsets.symmetric(
-                                        vertical: 12),
+                                const Padding(
+                                    padding: EdgeInsets.symmetric(vertical: 12),
                                     child: Text(
-                                        tr(
-                                            'Variables: {{model}}, {{messages}}, {{prompt}}, {{system}}, {{state}}, {{image_base64}}, {{api_key}}. Use \$ for the full response.'),
-                                        style: const TextStyle(
+                                        'Variables: {{model}}, {{messages}}, {{prompt}}, {{system}}, {{state}}, {{image_base64}}, {{api_key}}. Use \$ for the full response.',
+                                        style: TextStyle(
                                             color: _muted, fontSize: 11)))
                               ],
                               ExpansionTile(
                                   tilePadding: EdgeInsets.zero,
-                                  title: Text(tr('Advanced request options')),
+                                  title: const Text('Advanced request options'),
                                   children: [
                                     field('Headers JSON', _headers, lines: 3),
                                     field('Extra body JSON', _extra, lines: 3),
                                     DropdownButtonFormField<String>(
                                         initialValue: _tokenField,
-                                        decoration: InputDecoration(
+                                        decoration: const InputDecoration(
                                             labelText:
-                                                tr('Chat token limit field')),
+                                                'Chat token limit field'),
                                         items: [
                                           for (final s in [
                                             'max_tokens',
@@ -350,7 +348,7 @@ class _ConnectionsState extends State<AssistantConnections> {
                                 FilledButton.icon(
                                     onPressed: _busy || _demo ? null : _save,
                                     icon: const Icon(Icons.check, size: 17),
-                                    label: Text(tr('Save and use'))),
+                                    label: const Text('Save and use')),
                                 OutlinedButton(
                                     onPressed: _busy || _id == null
                                         ? null
@@ -359,10 +357,10 @@ class _ConnectionsState extends State<AssistantConnections> {
                                                   await c.testConnection(_id!);
                                               if (mounted) {
                                                 setState(() => _notice =
-                                                    '${tr('Connected')}: $text');
+                                                    '${'Connected'}: $text');
                                               }
                                             }),
-                                    child: Text(tr('Test saved connection'))),
+                                    child: const Text('Test saved connection')),
                                 if (_id != null && !_demo)
                                   TextButton(
                                       onPressed: _busy
@@ -372,8 +370,8 @@ class _ConnectionsState extends State<AssistantConnections> {
                                                       bool>(
                                                   context: context,
                                                   builder: (ctx) => AlertDialog(
-                                                          title: Text(tr(
-                                                              'Delete connection?')),
+                                                          title: const Text(
+                                                              'Delete connection?'),
                                                           content:
                                                               Text(_name.text),
                                                           actions: [
@@ -382,15 +380,15 @@ class _ConnectionsState extends State<AssistantConnections> {
                                                                     Navigator.pop(
                                                                         ctx,
                                                                         false),
-                                                                child: Text(tr(
-                                                                    'Cancel'))),
+                                                                child: const Text(
+                                                                    'Cancel')),
                                                             FilledButton(
                                                                 onPressed: () =>
                                                                     Navigator.pop(
                                                                         ctx,
                                                                         true),
-                                                                child: Text(tr(
-                                                                    'Delete')))
+                                                                child: const Text(
+                                                                    'Delete'))
                                                           ]));
                                               if (yes == true) {
                                                 await _run(() async {
@@ -402,8 +400,8 @@ class _ConnectionsState extends State<AssistantConnections> {
                                                 });
                                               }
                                             },
-                                      child: Text(tr('Delete'),
-                                          style: const TextStyle(
+                                      child: const Text('Delete',
+                                          style: TextStyle(
                                               color: Color(0xFFFF949E))))
                               ]),
                               if (_busy)

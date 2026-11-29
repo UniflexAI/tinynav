@@ -5,7 +5,6 @@ import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'assistant.dart';
-import 'i18n.dart';
 import 'assistant_connections.dart';
 
 const _mint = Color(0xFF87E4C9),
@@ -22,7 +21,7 @@ class OperateAssistantToggle extends ConsumerWidget {
     return Padding(
         padding: const EdgeInsets.only(left: 6),
         child: Tooltip(
-            message: tr('AI Copilot'),
+            message: 'AI Copilot',
             child: Semantics(
                 button: true,
                 toggled: open,
@@ -64,7 +63,7 @@ class OperateAssistantToggle extends ConsumerWidget {
                           const Icon(Icons.auto_awesome_rounded,
                               color: _mint, size: 17),
                           const SizedBox(width: 6),
-                          Text(large ? tr('AI Copilot') : 'AI',
+                          Text(large ? 'AI Copilot' : 'AI',
                               style: const TextStyle(
                                   color: Colors.white,
                                   fontSize: 12,
@@ -239,7 +238,7 @@ class _AssistantBodyState extends State<_AssistantBody> {
                                     crossAxisAlignment:
                                         CrossAxisAlignment.start,
                                     children: [
-                                  Text(tr(widget.title),
+                                  Text(widget.title,
                                       maxLines: 1,
                                       overflow: TextOverflow.ellipsis,
                                       style: const TextStyle(
@@ -247,8 +246,8 @@ class _AssistantBodyState extends State<_AssistantBody> {
                                           fontSize: 16,
                                           fontWeight: FontWeight.w700)),
                                   if (!short)
-                                    Text(tr('Observe. Decide. Navigate.'),
-                                        style: const TextStyle(
+                                    const Text('Observe. Decide. Navigate.',
+                                        style: TextStyle(
                                             color: _muted,
                                             fontSize: 10,
                                             letterSpacing: .4))
@@ -256,13 +255,13 @@ class _AssistantBodyState extends State<_AssistantBody> {
                             if (veryShort && c.goalActive)
                               IconButton(
                                   key: const ValueKey('assistant-cancel-goal'),
-                                  tooltip: tr('Cancel target'),
+                                  tooltip: 'Cancel target',
                                   onPressed: c.cancelGoal,
                                   visualDensity: VisualDensity.compact,
                                   icon: const Icon(Icons.my_location,
                                       size: 17, color: _mint)),
                             IconButton(
-                                tooltip: tr('Model connections'),
+                                tooltip: 'Model connections',
                                 onPressed: () =>
                                     showAssistantConnections(context, c),
                                 visualDensity: VisualDensity.compact,
@@ -270,7 +269,7 @@ class _AssistantBodyState extends State<_AssistantBody> {
                                     size: 19, color: _muted)),
                             IconButton(
                                 key: const ValueKey('assistant-close'),
-                                tooltip: tr('Collapse assistant'),
+                                tooltip: 'Collapse assistant',
                                 onPressed: widget.onClose,
                                 visualDensity: VisualDensity.compact,
                                 icon: const Icon(
@@ -309,9 +308,9 @@ class _AssistantBodyState extends State<_AssistantBody> {
                                               style: const TextStyle(
                                                   color: Colors.white,
                                                   fontSize: 12),
-                                              hint: Text(tr('Select a model'),
-                                                  style: const TextStyle(
-                                                      color: _muted)),
+                                              hint: const Text('Select a model',
+                                                  style:
+                                                      TextStyle(color: _muted)),
                                               items: [
                                                 for (final p in c.profiles)
                                                   DropdownMenuItem(
@@ -339,25 +338,22 @@ class _AssistantBodyState extends State<_AssistantBody> {
                             padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
                             child: Wrap(spacing: 6, runSpacing: 6, children: [
                               chip(
-                                  c.connected
-                                      ? tr('Live context')
-                                      : tr('Disconnected'),
+                                  c.connected ? 'Live context' : 'Disconnected',
                                   color: c.connected
                                       ? _mint
                                       : const Color(0xFFFFC478),
                                   icon: Icons.sensors_rounded),
                               chip(
                                   c.observation['planner_available'] == true
-                                      ? tr('Planner linked')
-                                      : tr('Planner not ready'),
+                                      ? 'Planner linked'
+                                      : 'Planner not ready',
                                   color: _violet,
                                   icon: Icons.polyline_outlined),
                               chip(
-                                  tr(c.observation['device']
-                                              ?['navNodesRunning'] ==
+                                  c.observation['device']?['navNodesRunning'] ==
                                           true
                                       ? 'Navigation control active'
-                                      : 'Planning only'),
+                                      : 'Planning only',
                                   color: _muted)
                             ])),
                       if (c.loading)
@@ -386,12 +382,12 @@ class _AssistantBodyState extends State<_AssistantBody> {
                                               color: Color(0xFFFFCE9F),
                                               fontSize: 11))),
                                   IconButton(
-                                      tooltip: tr('Retry connection'),
+                                      tooltip: 'Retry connection',
                                       onPressed: c.load,
                                       icon:
                                           const Icon(Icons.refresh, size: 17)),
                                   IconButton(
-                                      tooltip: tr('Dismiss'),
+                                      tooltip: 'Dismiss',
                                       onPressed: c.clearError,
                                       icon: const Icon(Icons.close, size: 15))
                                 ]))),
@@ -414,14 +410,14 @@ class _AssistantBodyState extends State<_AssistantBody> {
                               const SizedBox(width: 8),
                               Expanded(
                                   child: Text(
-                                      '${tr('${job['status']}')} · ${job['profile_name']}',
+                                      '${'${job['status']}'} · ${job['profile_name']}',
                                       maxLines: 1,
                                       overflow: TextOverflow.ellipsis,
                                       style: const TextStyle(
                                           color: _muted, fontSize: 10))),
                               IconButton(
                                   key: const ValueKey('assistant-cancel'),
-                                  tooltip: tr('Cancel request'),
+                                  tooltip: 'Cancel request',
                                   onPressed: () => c.control('cancel'),
                                   icon: const Icon(Icons.stop_circle_outlined,
                                       size: 19, color: Color(0xFFFFA39F)))
@@ -440,22 +436,21 @@ class _AssistantBodyState extends State<_AssistantBody> {
                               Expanded(
                                   child: Text(
                                       c.goalActive
-                                          ? tr(
-                                              'Target active until arrival or cancellation')
-                                          : tr({
+                                          ? 'Target active until arrival or cancellation'
+                                          : {
                                                 'arrived': 'Target reached',
                                                 'cancelled': 'Target cancelled',
                                                 'failed': 'Target unavailable',
                                                 'expired': 'Target ended'
                                               }[c.goal['status']] ??
-                                              'No active target'),
+                                              'No active target',
                                       style: const TextStyle(
                                           color: _muted, fontSize: 10))),
                               if (c.goalActive)
                                 IconButton(
                                     key:
                                         const ValueKey('assistant-cancel-goal'),
-                                    tooltip: tr('Cancel target'),
+                                    tooltip: 'Cancel target',
                                     onPressed: c.cancelGoal,
                                     icon: const Icon(Icons.close,
                                         size: 17, color: _mint)),
@@ -469,16 +464,16 @@ class _AssistantBodyState extends State<_AssistantBody> {
         const SizedBox(height: 12),
         const Icon(Icons.blur_on_rounded, color: _mint, size: 40),
         const SizedBox(height: 14),
-        Text(tr('A second pair of eyes.'),
-            style: const TextStyle(
+        const Text('A second pair of eyes.',
+            style: TextStyle(
                 color: Colors.white,
                 fontSize: 23,
                 fontWeight: FontWeight.w700,
                 height: 1.18)),
         const SizedBox(height: 10),
-        Text(
-            tr('Ask about the live view, then turn an idea into a local target.'),
-            style: const TextStyle(color: _muted, fontSize: 12, height: 1.7)),
+        const Text(
+            'Ask about the live view, then turn an idea into a local target.',
+            style: TextStyle(color: _muted, fontSize: 12, height: 1.7)),
         const SizedBox(height: 20),
         for (final text in [
           'What is in front of me?',
@@ -487,9 +482,9 @@ class _AssistantBodyState extends State<_AssistantBody> {
           Padding(
               padding: const EdgeInsets.only(bottom: 8),
               child: ActionChip(
-                  label: Text(tr(text), style: const TextStyle(fontSize: 11)),
+                  label: Text(text, style: const TextStyle(fontSize: 11)),
                   avatar: const Icon(Icons.north_east, size: 13, color: _mint),
-                  onPressed: () => _text.text = tr(text))),
+                  onPressed: () => _text.text = text)),
       ]);
     }
     return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
@@ -518,7 +513,7 @@ class _AssistantBodyState extends State<_AssistantBody> {
                 child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Text(m['role'] == 'user' ? tr('You') : 'COPILOT',
+                      Text(m['role'] == 'user' ? 'You' : 'COPILOT',
                           style: TextStyle(
                               color: m['role'] == 'user' ? _mint : _violet,
                               fontSize: 9,
@@ -535,10 +530,9 @@ class _AssistantBodyState extends State<_AssistantBody> {
         Wrap(spacing: 6, children: [
           chip(_status(c.chatJob!), color: _muted),
           if (c.chatJob!['image_attached'] == true)
-            chip(tr('Image attached'),
-                color: _muted, icon: Icons.image_outlined),
+            chip('Image attached', color: _muted, icon: Icons.image_outlined),
           if (c.chatJob!['image_missing'] == true)
-            chip(tr('No fresh frame'), color: const Color(0xFFFFC478))
+            chip('No fresh frame', color: const Color(0xFFFFC478))
         ]),
       Align(
           alignment: Alignment.centerLeft,
@@ -550,12 +544,13 @@ class _AssistantBodyState extends State<_AssistantBody> {
                       _text.clear();
                     },
               icon: const Icon(Icons.add_comment_outlined, size: 14),
-              label: Text(tr('New conversation'),
-                  style: const TextStyle(fontSize: 11))))
+              label: const Text('New conversation',
+                  style: TextStyle(fontSize: 11))))
     ]);
   }
 
-  String _status(Map<String, dynamic> j) => tr({
+  String _status(Map<String, dynamic> j) =>
+      {
         'completed': 'Finished',
         'running': 'Processing',
         'queued': 'Queued',
@@ -565,7 +560,7 @@ class _AssistantBodyState extends State<_AssistantBody> {
         'stopped': 'Stopped',
         'lost': 'Unavailable'
       }[j['status']] ??
-      'Ready');
+      'Ready';
   Widget _composer(
           {required bool short, required bool veryShort, required bool busy}) =>
       Container(
@@ -600,13 +595,12 @@ class _AssistantBodyState extends State<_AssistantBody> {
                               unawaited(_send());
                             }
                           },
-                          decoration: InputDecoration(
+                          decoration: const InputDecoration(
                               hintText:
-                                  tr('Ask a question or tell me where to go…'),
-                              hintStyle:
-                                  const TextStyle(color: _muted, fontSize: 11),
+                                  'Ask a question or tell me where to go…',
+                              hintStyle: TextStyle(color: _muted, fontSize: 11),
                               border: InputBorder.none,
-                              contentPadding: const EdgeInsets.all(12),
+                              contentPadding: EdgeInsets.all(12),
                               counterText: ''))),
                   Padding(
                       padding: const EdgeInsets.all(5),
@@ -614,7 +608,7 @@ class _AssistantBodyState extends State<_AssistantBody> {
                           valueListenable: _text,
                           builder: (_, value, __) => IconButton.filled(
                               key: const ValueKey('assistant-send'),
-                              tooltip: tr('Send message'),
+                              tooltip: 'Send message',
                               style: IconButton.styleFrom(
                                   backgroundColor: _mint,
                                   foregroundColor: const Color(0xFF102826)),
@@ -631,14 +625,14 @@ class _AssistantBodyState extends State<_AssistantBody> {
               Padding(
                   padding: const EdgeInsets.only(top: 4),
                   child: Row(children: [
-                    _check(tr('Image'), c.includeImage && c.vision,
+                    _check('Image', c.includeImage && c.vision,
                         c.vision ? (v) => c.edit(image: v) : null),
                     const Spacer(),
-                    Flexible(
+                    const Flexible(
                         child: Text(
-                            tr('Enter to send · Shift+Enter for a new line'),
+                            'Enter to send · Shift+Enter for a new line',
                             textAlign: TextAlign.end,
-                            style: const TextStyle(color: _muted, fontSize: 9)))
+                            style: TextStyle(color: _muted, fontSize: 9)))
                   ])),
           ]));
   Widget _check(String title, bool value, ValueChanged<bool>? changed) =>

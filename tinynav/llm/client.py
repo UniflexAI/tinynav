@@ -10,9 +10,7 @@ import uuid
 
 def target_for(action, original, current, grid):
     if action["action"] != "move":
-        raise ValueError(
-            "\u89c4\u5212\u8054\u52a8\u76ee\u524d\u63a5\u6536\u4f4d\u7f6e\u76ee\u6807\uff1b\u8bf7\u9009 move \u5019\u9009\u70b9\uff0c\u539f\u5730\u8f6c\u5411\u6682\u4e0d\u652f\u6301"
-        )
+        raise ValueError("Choose a move candidate; in-place rotation is not supported")
     before, pose = original.get("pose"), current.get("pose")
     if (
         not before
@@ -24,21 +22,21 @@ def target_for(action, original, current, grid):
         or current["grid_age_s"] >= 2
     ):
         raise ValueError(
-            "\u4f4d\u59ff/\u5c40\u90e8\u7f51\u683c\u8fc7\u671f\u6216\u5750\u6807\u7cfb\u53d8\u5316\uff0c\u8bf7\u91cd\u65b0\u89c2\u5bdf"
+            "Pose or local grid is stale, or the frame changed; observe again"
         )
     if (
         math.hypot(pose["x"] - before["x"], pose["y"] - before["y"]) > 0.2
         or abs((pose["yaw_deg"] - before["yaw_deg"] + 180) % 360 - 180) > 15
     ):
         raise ValueError(
-            "\u6a21\u578b\u601d\u8003\u671f\u95f4\u673a\u5668\u4eba\u4f4d\u59ff\u5df2\u6539\u53d8\uff0c\u8bf7\u91cd\u65b0\u51b3\u7b56"
+            "Robot pose changed while the model was thinking; submit a new request"
         )
     point = next(
         (p for p in original["candidates"] if p["id"] == action.get("candidate_id")),
         None,
     )
     if point is None or point.get("frame") != pose["frame"]:
-        raise ValueError("\u76ee\u6807\u5019\u9009\u70b9\u65e0\u6548")
+        raise ValueError("Invalid target candidate")
     from tinynav.llm.robot import clear_corridor
 
     if (
@@ -47,7 +45,7 @@ def target_for(action, original, current, grid):
         or not clear_corridor(pose["x"], pose["y"], point["x"], point["y"], grid)
     ):
         raise ValueError(
-            "\u76ee\u6807\u901a\u9053\u5df2\u51fa\u73b0\u969c\u788d\u6216\u672a\u77e5\u533a\u57df\uff0c\u5df2\u53d6\u6d88\u4e0b\u53d1"
+            "The target corridor is blocked or unknown; target was not sent"
         )
     return {
         "x": point["x"],
@@ -166,7 +164,7 @@ class PlannerClient:
                     return self.goal()
                 self.lock.wait(0.1)
         raise ValueError(
-            "planning \u672a\u786e\u8ba4\u64a4\u9500\u76ee\u6807\uff0c\u8bf7\u68c0\u67e5\u8fde\u63a5"
+            "Planning has not confirmed cancellation; check the connection"
         )
 
     def plan(self, target, cancel, resume, on_update=None):
@@ -228,7 +226,7 @@ class PlannerClient:
                         "cancelled",
                     ):
                         raise ValueError(
-                            "planning\uff1a" + state.get("reason", state["status"])
+                            "Planning: " + state.get("reason", state["status"])
                         )
                 now = time.monotonic()
                 if not state and now - sent > 0.2:
@@ -239,9 +237,7 @@ class PlannerClient:
                     sent = now
                 with self.lock:
                     self.lock.wait(0.1)
-            raise ValueError(
-                "planning \u672a\u5728\u671f\u9650\u5185\u8fd4\u56de\u8f68\u8ff9\uff0c\u5df2\u64a4\u9500\u76ee\u6807"
-            )
+            raise ValueError("Planning did not return a path in time; target cancelled")
         finally:
             if not keep_goal or cancel.is_set() or not resume.is_set():
                 for _ in range(3):

@@ -2,7 +2,9 @@
 
 The native Operate screen contains a collapsible assistant: a desktop side dock
 and a compact bottom panel. It uses the existing backend and ROS executor; no
-plugin service, Pilot checkout or additional model daemon is required.
+plugin service, Pilot checkout or additional model daemon is required. The interface
+uses English labels and validation messages. Model replies default to English;
+users can explicitly request another language.
 
 ## Connections and data
 

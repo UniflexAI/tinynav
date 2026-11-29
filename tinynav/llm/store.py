@@ -9,7 +9,10 @@ import threading
 import uuid
 from tinynav.llm import providers
 
-MASK = "\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022\uff08\u5df2\u4fdd\u5b58\uff09"
+MASK = "******** (saved)"
+_LEGACY_MASK = (
+    "\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022\uff08\u5df2\u4fdd\u5b58\uff09"
+)
 
 
 class Store:
@@ -27,7 +30,7 @@ class Store:
                 "profiles": [
                     {
                         "id": "demo",
-                        "name": "\u5185\u7f6e\u6f14\u793a \xb7 \u65e0\u5916\u90e8\u8bf7\u6c42",
+                        "name": "Built-in demo - no external requests",
                         "kind": "demo",
                         "model": "demo",
                         "base_url": "",
@@ -65,10 +68,12 @@ class Store:
         with self.lock:
             data = copy.deepcopy(self.data)
         for p in data["profiles"]:
+            if p["id"] == "demo":
+                p["name"] = "Built-in demo - no external requests"
             p["has_api_key"] = bool(p.pop("api_key", ""))
             if not isinstance(p.get("headers") or {}, dict):
                 raise ValueError(
-                    "\u81ea\u5b9a\u4e49\u8bf7\u6c42\u5934\u5fc5\u987b\u662f JSON \u5b57\u7b26\u4e32\u952e\u503c\u5bf9\u8c61"
+                    "Custom headers must be a JSON object with string keys and values"
                 )
             p["headers"] = {
                 k: v if "{{" in v else MASK for k, v in p.get("headers", {}).items()
@@ -81,16 +86,14 @@ class Store:
             for p in self.data["profiles"]:
                 if p["id"] == identity:
                     return copy.deepcopy(p)
-        raise ValueError("\u6a21\u578b\u8fde\u63a5\u4e0d\u5b58\u5728")
+        raise ValueError("Model connection not found")
 
     def save_profile(self, body):
         with self.lock:
             identity = str(body.get("id") or uuid.uuid4().hex)
             old = next((p for p in self.data["profiles"] if p["id"] == identity), {})
             if identity == "demo":
-                raise ValueError(
-                    "\u6f14\u793a\u914d\u7f6e\u4fdd\u7559\uff0c\u8bf7\u65b0\u5efa\u6a21\u578b\u8fde\u63a5"
-                )
+                raise ValueError("The demo is reserved; create a new model connection")
             p = copy.deepcopy(body)
             p["id"] = identity
             if not p.get("api_key"):
@@ -99,10 +102,10 @@ class Store:
                 p["api_key"] = ""
             if not isinstance(p.get("headers") or {}, dict):
                 raise ValueError(
-                    "\u81ea\u5b9a\u4e49\u8bf7\u6c42\u5934\u5fc5\u987b\u662f JSON \u5b57\u7b26\u4e32\u952e\u503c\u5bf9\u8c61"
+                    "Custom headers must be a JSON object with string keys and values"
                 )
             p["headers"] = {
-                k: old.get("headers", {}).get(k, "") if v == MASK else v
+                k: old.get("headers", {}).get(k, "") if v in (MASK, _LEGACY_MASK) else v
                 for k, v in (p.get("headers") or {}).items()
             }
             p = providers.validate(p)
@@ -123,7 +126,7 @@ class Store:
 
     def delete(self, identity):
         if identity == "demo":
-            raise ValueError("\u4e0d\u80fd\u5220\u9664\u5185\u7f6e\u6f14\u793a")
+            raise ValueError("The built-in demo cannot be deleted")
         with self.lock:
             self.data["profiles"] = [
                 p for p in self.data["profiles"] if p["id"] != identity
