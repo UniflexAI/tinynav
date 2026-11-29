@@ -78,6 +78,51 @@ class HandoffTests(unittest.TestCase):
         self.assertEqual(node._global_path, [1])
         self.assertFalse(calls)
 
+    def test_nav_on_finishes_ai_before_starting_native_nodes(self):
+        node, calls = self.node()
+        node._nav_nodes_running = False
+        node.llm_engine = NS(
+            cancel_requests=lambda: calls.append(("cancel_requests", None))
+        )
+        node.cancel_llm_target = lambda: calls.append(("cancel_target", None))
+        node.map_path = "/tmp/test-map"
+        node._launch_proc = lambda name, *args, **kwargs: calls.append(("launch", name))
+        node.get_logger = lambda: NS(info=lambda _: None)
+        BackendNode.cmd_start_nav_nodes(node)
+        self.assertEqual(
+            calls[:2], [("cancel_requests", None), ("cancel_target", None)]
+        )
+        self.assertEqual(
+            [v for k, v in calls if k == "launch"], ["map_node", "cmd_vel_control"]
+        )
+        self.assertTrue(node._nav_nodes_running)
+
+    def test_nav_on_does_not_launch_nodes_if_ai_cancellation_is_unconfirmed(self):
+        node, calls = self.node()
+        node._nav_nodes_running = False
+
+        def unconfirmed():
+            raise ValueError("Cancellation not confirmed")
+
+        node.cancel_llm_target = unconfirmed
+        with self.assertRaisesRegex(ValueError, "not confirmed"):
+            BackendNode.cmd_start_nav_nodes(node)
+        self.assertFalse(node._nav_nodes_running)
+        self.assertFalse(calls)
+
+    def test_nav_on_api_reports_unconfirmed_cancel_as_conflict(self):
+        from fastapi import HTTPException
+        from app.backend.routers import nav
+        node = NS(_nav_nodes_running=False)
+        def unconfirmed():
+            raise ValueError("Cancellation not confirmed")
+        node.cmd_start_nav_nodes = unconfirmed
+        with patch.object(nav, "_require_node", return_value=node):
+            with self.assertRaises(HTTPException) as caught:
+                nav.nav_nodes_enable()
+        self.assertEqual(caught.exception.status_code, 409)
+        self.assertIn("Cancellation not confirmed", caught.exception.detail)
+
     def test_repeated_old_terminal_feedback_cannot_erase_a_new_manual_goal(self):
         node, _ = self.node()
         robot = LiveRobot.__new__(LiveRobot)

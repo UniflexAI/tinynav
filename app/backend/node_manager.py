@@ -803,7 +803,14 @@ class BackendNode(Ros2NodeManager):
     # Nav nodes toggle                                                     #
     # ------------------------------------------------------------------ #
 
+    @navigation_command
     def cmd_start_nav_nodes(self):
+        if self._nav_nodes_running:
+            return
+        engine = getattr(self, 'llm_engine', None)
+        if engine:
+            engine.cancel_requests()
+        self.cancel_llm_target()
         self._set_nav_active(False)
         _env = os.environ.copy()
         _env['PYTHONPATH'] = _VENV_SITE + ':' + _env.get('PYTHONPATH', '')

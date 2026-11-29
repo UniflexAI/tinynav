@@ -96,6 +96,12 @@ class Engine:
                 job["status"] = "cancelled"
             return self.public(job)
 
+    def cancel_requests(self):
+        with self.lock:
+            for job in self.jobs.values():
+                if job["status"] in ("queued", "running"):
+                    self.control(job["id"], "cancel")
+
     def invalidate_navigation(self):
         with self.lock:
             for job in self.jobs.values():
@@ -104,9 +110,10 @@ class Engine:
 
     def run(self, job, profile, image, connection):
         try:
-            if job["_cancel"].is_set():
-                return
-            job["status"] = "running"
+            with self.lock:
+                if job["_cancel"].is_set():
+                    return
+                job["status"] = "running"
             obs = self.robot.snapshot(image and not connection)
             context = {k: v for k, v in obs.items() if k != "image_base64"}
             context["current_goal"] = self.robot.goal()

@@ -51,7 +51,9 @@ request clears the original waypoint queue and replaces its destination. The
 old route does not resume. Arrival or cancellation disarms navigation and sends
 zero velocity. The language model never runs in the planning callback.
 
-Manual goals, waypoint changes, navigation pause/cancel, map building and
+Turning Nav ON cancels pending model requests and confirms cancellation of the
+current AI goal before starting native navigation nodes. New AI requests can
+then intervene in navigation. Manual goals, waypoint changes, navigation pause/cancel, map building and
 recording invalidate pending model movement decisions. A late response cannot
 replace a newer operator target. Cancellation acknowledgements include native
 state cleanup; a cancelled ID cannot be submitted later. For a standalone test

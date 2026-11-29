@@ -138,6 +138,32 @@ class EngineTests(unittest.TestCase):
         self.assertFalse(self.robot.sent)
         self.assertFalse(self.store.history("s"))
 
+    def test_nav_on_cancels_pending_requests_immediately_and_drops_late_reply(self):
+        entered, release = threading.Event(), threading.Event()
+
+        def call(*_):
+            entered.set()
+            release.wait(2)
+            return json.dumps(
+                {
+                    "observation_id": "fresh",
+                    "action": "move",
+                    "candidate_id": "forward",
+                    "reply": "Go",
+                }
+            )
+
+        self.engine.call = call
+        job = self.engine.submit("assistant", {"text": "Go", "session_id": "nav-on"})
+        self.assertTrue(entered.wait(1))
+        self.engine.cancel_requests()
+        self.assertEqual(self.engine.get(job["id"])["status"], "cancelled")
+        release.set()
+        self.engine.pool.shutdown(wait=True)
+        self.assertEqual(self.engine.get(job["id"])["status"], "cancelled")
+        self.assertFalse(self.robot.sent)
+        self.assertFalse(self.store.history("nav-on"))
+
     def test_operator_change_invalidates_late_movement_but_allows_chat(self):
         for action in ("move", "stop", "wait"):
             entered, release = threading.Event(), threading.Event()

@@ -175,8 +175,12 @@ def main():
         until(lambda: counts["local"] > 0)
         assert counts["controller"] == 0, counts
         assert not backend._nav_active
-        robot.cancel_goal()
-        backend._nav_nodes_running = True
+        with patch.object(backend, "_launch_proc", return_value=None):
+            backend.cmd_start_nav_nodes()
+        assert backend._nav_nodes_running
+        assert robot.goal()["status"] == "cancelled" and not robot.goal()["active"]
+        assert planner.target_pose is None
+        assert not backend._nav_active
         backend._set_nav_active(True)
         backend._global_path = [{"x": 9, "y": 9}]
         request("replace-navigation")
@@ -198,6 +202,7 @@ def main():
                     "model_calls": Model.calls,
                     "plan_only_isolated": True,
                     "navigation_replaced": True,
+                    "nav_on_cancelled_ai": True,
                     "measured_arrival": True,
                     "channels": counts,
                 }
