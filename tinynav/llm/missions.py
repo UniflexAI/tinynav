@@ -229,6 +229,8 @@ class Missions:
             if goal.get("id", goal.get("goal_id")) != identity:
                 raise ValueError("Planner goal ownership changed; task stopped")
             state = goal.get("status")
+            if state == "failed" and goal.get("reason") == "depth/odometry stopped":
+                return self.recover_sensors(task, identity, goal["reason"])
             if state == "arrived":
                 return "arrived"
             if state not in ("accepted", "planned", "blocked"):

@@ -354,3 +354,18 @@ class SensorRecoveryTests(unittest.TestCase):
         self.start()
         self.assertIn("Sensors did not recover", self.done()["message"])
         self.assertFalse(self.calls)
+
+    def test_failure_arriving_during_observation_still_recovers(self):
+        self.manager([decision(True), decision(True)])
+        self.sensors()
+        self.robot.state.update(status="planned")
+        original = self.robot.snapshot
+
+        def snapshot(image=False):
+            self.robot.state.update(status="failed")
+            return original(image)
+
+        self.robot.snapshot = snapshot
+        self.start()
+        self.assertEqual(self.done()["status"], "completed")
+        self.assertEqual(self.calls[0][1], "sensor_recovered")
