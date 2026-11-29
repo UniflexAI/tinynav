@@ -25,7 +25,8 @@ class AssistantTaskStatus extends StatelessWidget {
     final offline = active && !connected;
     final waiting = status.startsWith('waiting_');
     final blocked = active && phase == 'blocked';
-    final color = offline || waiting || blocked
+    final recovering = active && phase == 'recovering';
+    final color = offline || waiting || blocked || recovering
         ? const Color(0xFFFFCC80)
         : active
             ? const Color(0xFFB4A7FF)
@@ -36,28 +37,32 @@ class AssistantTaskStatus extends StatelessWidget {
                     : const Color(0xFFABB9CC);
     final title = offline
         ? 'Connection lost'
-        : active
-            ? 'Continuing task'
-            : status == 'completed'
-                ? 'Task completed'
-                : status == 'failed'
-                    ? 'Task failed'
-                    : status == 'cancelled'
-                        ? 'Task cancelled'
-                        : waiting
-                            ? 'Task paused'
-                            : 'Task stopped';
+        : recovering
+            ? 'Waiting for sensors'
+            : active
+                ? 'Continuing task'
+                : status == 'completed'
+                    ? 'Task completed'
+                    : status == 'failed'
+                        ? 'Task failed'
+                        : status == 'cancelled'
+                            ? 'Task cancelled'
+                            : waiting
+                                ? 'Task paused'
+                                : 'Task stopped';
     final icon = offline
         ? Icons.cloud_off_rounded
-        : active
-            ? Icons.autorenew_rounded
-            : status == 'completed'
-                ? Icons.check_circle_rounded
-                : status == 'failed'
-                    ? Icons.error_rounded
-                    : waiting
-                        ? Icons.pause_circle_filled_rounded
-                        : Icons.stop_circle_rounded;
+        : recovering
+            ? Icons.pause_circle_filled_rounded
+            : active
+                ? Icons.autorenew_rounded
+                : status == 'completed'
+                    ? Icons.check_circle_rounded
+                    : status == 'failed'
+                        ? Icons.error_rounded
+                        : waiting
+                            ? Icons.pause_circle_filled_rounded
+                            : Icons.stop_circle_rounded;
     final phaseText = switch (phase) {
       'moving' => 'Moving to local target',
       'blocked' => 'Path blocked · reassessing',
@@ -66,6 +71,7 @@ class AssistantTaskStatus extends StatelessWidget {
       'waiting' => 'Waiting for the recheck timeout',
       'continuing' => 'Local target reached · continuing',
       'replanning' => 'Choosing another local target',
+      'recovering' => 'Motion stopped · waiting to resume the original task',
       'confirming' => 'Checking completion with a fresh image',
       _ => 'Preparing the next step',
     };
@@ -86,7 +92,8 @@ class AssistantTaskStatus extends StatelessWidget {
                 detail,
                 if (active && task['message'] != null) '${task['message']}',
                 counts,
-        if (task['recheck_timeout_s'] != null) 'Recheck timeout: ${task['recheck_timeout_s']} seconds',
+                if (task['recheck_timeout_s'] != null)
+                  'Recheck timeout: ${task['recheck_timeout_s']} seconds',
                 if (task['last_reply'] != null)
                   'Latest AI response:\n${task['last_reply']}',
               ].join('\n\n'))),

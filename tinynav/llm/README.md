@@ -140,3 +140,11 @@ flutter build web --wasm --release --no-web-resources-cdn
 
 The smoke test uses synthetic sensors and a loopback model endpoint on a nonzero
 ROS domain. It does not start a controller or chassis driver.
+
+A planner target failing specifically with `depth/odometry stopped` is recoverable
+at the task layer: the target remains disarmed, the task shows **Waiting for
+sensors**, and inference pauses. Within 10 seconds, two distinct fresh image and
+odometry samples plus fresh grid/planner data allow a new visual decision for the
+original objective. There are at most three recoveries per task. This never
+resumes after operator takeover, ownership changes or an odometry frame reset;
+other planner failures retain their specific reason in the transcript.

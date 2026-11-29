@@ -271,6 +271,19 @@ void main() {
     await close(t);
   });
 
+  testWidgets('sensor recovery visibly holds the task and remains cancellable', (t) async {
+    final f = Fixture()..mission = {
+      'id': 'task', 'active': true, 'status': 'running', 'phase': 'recovering',
+      'steps': 9, 'calls': 9, 'objective': 'Cross the corridor and find the restroom',
+      'message': 'Depth/odometry interrupted; holding while sensors recover'};
+    await pump(t, f);
+    expect(find.text('Waiting for sensors').hitTestable(), findsOneWidget);
+    expect(find.text('Motion stopped · waiting to resume the original task'), findsOneWidget);
+    expect(find.text('Task failed'), findsNothing);
+    expect(find.byKey(const ValueKey('assistant-cancel-mission')).hitTestable(), findsOneWidget);
+    await close(t);
+  });
+
   testWidgets('overall task remains prominent across running, failed and completed', (t) async {
     final f = Fixture()..mission = {
       'id': 'task', 'active': true, 'status': 'running', 'phase': 'moving',

@@ -18,6 +18,8 @@ class Missions:
         max_calls=20,
         duration=600.0,
         report=lambda *args: None,
+        sensor_timeout=10.0,
+        max_sensor_recoveries=3,
     ):
         self.robot, self.decide, self.finished = robot, decide, finished
         self.goal_timeout, self.max_calls, self.duration = (
@@ -26,6 +28,8 @@ class Missions:
             duration,
         )
         self.report = report
+        self.sensor_timeout = sensor_timeout
+        self.max_sensor_recoveries = max_sensor_recoveries
         self.lock = threading.RLock()
         self.current = None
         self.thread = None
@@ -79,6 +83,8 @@ class Missions:
             "calls": 1,
             "steps": int(bool(goal)),
             "goal_id": (goal or {}).get("goal_id"),
+            "sensor_recoveries": 0,
+            "recovery_reason": None,
             "started_at": time.time(),
             "updated_at": time.time(),
             "max_calls": self.max_calls,
@@ -132,9 +138,85 @@ class Missions:
             task["_cancel"].wait(min(0.2, max(0.0, until - time.monotonic())))
         return self.check(task)
 
+    def recover_sensors(self, task, identity, reason):
+        # The planner has already disarmed this failed target. Never resubmit it.
+        self.robot.cancel_goal(identity)
+        attempts = task["sensor_recoveries"] + 1
+        if attempts > self.max_sensor_recoveries:
+            raise ValueError("Repeated sensor interruptions; task stopped: " + reason)
+        self.update(
+            task,
+            sensor_recoveries=attempts,
+            recovery_reason=reason,
+            phase="recovering",
+            message="Depth/odometry interrupted; holding while sensors recover",
+        )
+        deadline = time.monotonic() + self.sensor_timeout
+        first = self.robot.snapshot(False)
+        baseline = (first.get("image_stamp_ns"), first.get("odom_stamp_ns"))
+        previous = None
+        fresh_frames = 0
+        while self.check(task):
+            goal = self.robot.goal()
+            if goal.get("id", goal.get("goal_id")) != identity:
+                raise ValueError(
+                    "Planner goal ownership changed during recovery; task stopped"
+                )
+            if goal.get("status") != "failed" or goal.get("reason") != reason:
+                raise ValueError("Planner state changed during recovery; task stopped")
+            obs = self.robot.snapshot(True)
+            if not obs.get("execution_available"):
+                raise ValueError(
+                    "Motion was paused or disabled during sensor recovery; task stopped"
+                )
+            stamps = (obs.get("image_stamp_ns"), obs.get("odom_stamp_ns"))
+            fresh = (
+                obs.get("planner_available")
+                and obs.get("pose")
+                and obs.get("image_base64")
+                and all(
+                    isinstance(obs.get(key), (float, int)) and 0 <= obs[key] < 1.0
+                    for key in ("frame_age_s", "pose_age_s", "grid_age_s")
+                )
+                and all(
+                    stamp is not None and stamp != old
+                    for stamp, old in zip(stamps, baseline)
+                )
+            )
+            if fresh:
+                task["_memory"].sample(obs)
+                if previous is None or all(a != b for a, b in zip(stamps, previous)):
+                    fresh_frames += 1
+                    previous = stamps
+                if fresh_frames >= 2:
+                    self.update(
+                        task,
+                        phase="observing",
+                        message="Sensors recovered; rechecking the original task",
+                    )
+                    return "sensor_recovered"
+            else:
+                fresh_frames = 0
+                previous = None
+            if time.monotonic() >= deadline:
+                raise ValueError(
+                    "Sensors did not recover within the recovery timeout; task stopped: "
+                    + reason
+                )
+            task["_cancel"].wait(0.2)
+        return "cancelled"
+
     def wait_goal(self, task, identity):
         started = time.monotonic()
         while self.check(task):
+            goal = self.robot.goal()
+            if goal.get("id", goal.get("goal_id")) != identity:
+                raise ValueError("Planner goal ownership changed; task stopped")
+            if (
+                goal.get("status") == "failed"
+                and goal.get("reason") == "depth/odometry stopped"
+            ):
+                return self.recover_sensors(task, identity, goal["reason"])
             if not self.robot.visual_ready():
                 raise ValueError("Camera became stale while moving; task stopped")
             memory = task.get("_memory")
@@ -150,7 +232,12 @@ class Missions:
             if state == "arrived":
                 return "arrived"
             if state not in ("accepted", "planned", "blocked"):
-                raise ValueError("Planner ended this target: " + str(state))
+                raise ValueError(
+                    "Planner ended this target: "
+                    + str(state)
+                    + ": "
+                    + str(goal.get("reason") or "No details supplied")
+                )
             self.update(
                 task,
                 phase="blocked" if state == "blocked" else "moving",

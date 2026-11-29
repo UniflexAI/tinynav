@@ -128,6 +128,8 @@ def main():
     q = Rotation.from_matrix([[0, 0, 1], [-1, 0, 0], [0, -1, 0]]).as_quat()
     _, jpg = cv2.imencode(".jpg", np.zeros((48, 64, 3), dtype=np.uint8))
 
+    pause_depth = threading.Event()
+
     def sensors():
         stamp = source.get_clock().now().to_msg()
         info = CameraInfo()
@@ -146,6 +148,8 @@ def main():
         image = CompressedImage()
         image.header.stamp, image.format, image.data = stamp, "jpeg", jpg.tobytes()
         for pub, message in zip(pubs, (info, depth, odom, image)):
+            if message is depth and pause_depth.is_set():
+                continue
             pub.publish(message)
 
     source.create_timer(0.1, sensors)
@@ -237,6 +241,15 @@ def main():
             task_job["id"]
         )
         seen = set()
+        inject_sensor_loss = os.environ.get("TINYNAV_TEST_SENSOR_RECOVERY") == "1"
+        if inject_sensor_loss:
+            seen.add(robot.goal()["id"])
+            pause_depth.set()
+            until(lambda: engine.missions.public().get("phase") == "recovering")
+            assert engine.missions.public()["status"] == "running"
+            assert Model.task_calls == 1
+            assert not robot.goal().get("active") and planner.target_pose is None
+            pause_depth.clear()
 
         def task_done():
             task = engine.missions.public()
@@ -257,7 +270,10 @@ def main():
         assert len(seen) == 2, seen
         rounds = [m for m in store.history("loop") if m["content"].startswith("Round ")]
         assert len(rounds) == 4, rounds
-        assert "Target reached" in rounds[1]["content"]
+        if inject_sensor_loss:
+            assert task_state["sensor_recoveries"] == 1, task_state
+            assert "Sensors recovered" in rounds[1]["content"], rounds
+        assert ("Sensors recovered" if inject_sensor_loss else "Target reached") in rounds[1]["content"]
         assert "Completion check" in rounds[3]["content"]
         assert not backend._nav_active and not robot.goal().get("active")
         time.sleep(0.5)
@@ -278,6 +294,7 @@ def main():
                     "task_decisions": task_state["calls"],
                     "persisted_round_messages": len(rounds),
                     "two_frame_completion": True,
+                    "sensor_recovery": inject_sensor_loss,
                     "channels": counts,
                 }
             ),

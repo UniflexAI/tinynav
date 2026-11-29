@@ -402,3 +402,10 @@ without claiming success. This is local exploration memory, not a global map.
 Frames remain in bounded task-local RAM and are never written to chat history.
 Custom HTTP templates can consume `{{history_images}}` or `{{images}}` (typed lists
 of `label`/`image_base64` entries); existing current-image templates remain valid.
+
+A running visual task now holds and waits up to 10 seconds when its planner
+reports `depth/odometry stopped`. Two advancing, fresh camera/odometry samples and
+fresh planning data are required before a new model decision continues the same
+objective. The failed target is never replayed. Recovery is bounded to three
+interruptions; operator takeover, ownership/frame changes and persistent sensor
+loss still stop the task. Operate shows **Waiting for sensors** during the hold.

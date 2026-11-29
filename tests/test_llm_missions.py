@@ -229,3 +229,128 @@ class MissionTests(unittest.TestCase):
         self.assertEqual(
             events, [(2, "arrived"), (3, "arrived"), (4, "confirm_completion")]
         )
+
+
+class SensorRecoveryTests(unittest.TestCase):
+    manager = MissionTests.manager
+    start = MissionTests.start
+    done = MissionTests.done
+    tearDown = MissionTests.tearDown
+
+    def sensors(self, fresh=True):
+        self.robot.state.update(
+            status="failed", active=False, reason="depth/odometry stopped"
+        )
+        original = self.robot.snapshot
+
+        def snapshot(image=False):
+            obs = original(image)
+            obs.update(
+                pose={"x": 0, "y": 0, "yaw_deg": 0, "frame": "world"},
+                odom_stamp_ns=self.robot.frames,
+                planner_available=True,
+                frame_age_s=0.1,
+                pose_age_s=0.1 if fresh else 5.0,
+                grid_age_s=0.1,
+            )
+            return obs
+
+        self.robot.snapshot = snapshot
+        # A terminal failed target is already disarmed, as in PlannerClient.
+        self.robot.cancel_goal = lambda identity=None: (
+            self.robot.cancelled.append(identity) or dict(self.robot.state)
+        )
+        self.m.sensor_timeout = 0.7 if fresh else 0.05
+
+    def test_sensor_interruption_rechecks_and_replans_original_objective(self):
+        self.manager([decision(action="move"), decision(True), decision(True)])
+        self.sensors()
+        self.start()
+        state = self.done()
+        self.assertEqual(state["status"], "completed")
+        self.assertEqual(state["sensor_recoveries"], 1)
+        self.assertEqual(self.calls[0][1], "sensor_recovered")
+        self.assertEqual(len(self.robot.sent), 1)
+        self.assertIn("initial", self.robot.cancelled)
+        self.assertEqual(state["objective"], "Navigate out of this room")
+
+    def test_persistent_sensor_loss_times_out_without_inference_or_movement(self):
+        self.manager()
+        self.sensors(fresh=False)
+        self.start()
+        state = self.done()
+        self.assertEqual(state["status"], "failed")
+        self.assertIn("Sensors did not recover", state["message"])
+        self.assertIn("depth/odometry stopped", state["message"])
+        self.assertFalse(self.calls)
+        self.assertFalse(self.robot.sent)
+
+    def test_operator_cancel_during_recovery_cannot_resume(self):
+        self.manager()
+        self.sensors(fresh=False)
+        self.m.sensor_timeout = 1
+        entered = threading.Event()
+        original = self.robot.snapshot
+
+        def snapshot(image=False):
+            entered.set()
+            return original(image)
+
+        self.robot.snapshot = snapshot
+        self.start()
+        self.assertTrue(entered.wait(1))
+        self.m.cancel("Operator took over")
+        self.assertEqual(self.done()["status"], "cancelled")
+        self.assertFalse(self.calls)
+        self.assertFalse(self.robot.sent)
+
+    def test_foreign_goal_during_recovery_is_never_cancelled_or_replaced(self):
+        self.manager()
+        self.sensors()
+        original = self.robot.snapshot
+
+        def snapshot(image=False):
+            result = original(image)
+            if image:
+                self.robot.state.update(id="operator", status="planned")
+            return result
+
+        self.robot.snapshot = snapshot
+        self.start()
+        self.assertIn("ownership changed", self.done()["message"])
+        self.assertEqual(self.robot.state["id"], "operator")
+        self.assertNotIn("operator", self.robot.cancelled)
+        self.assertFalse(self.robot.sent)
+
+    def test_frame_reset_is_terminal_and_error_keeps_specific_reason(self):
+        self.manager()
+        self.robot.state.update(status="failed", reason="odometry frame restarted")
+        self.start()
+        state = self.done()
+        self.assertIn("odometry frame restarted", state["message"])
+        self.assertEqual(state["sensor_recoveries"], 0)
+        self.assertFalse(self.calls)
+
+    def test_recovery_budget_exhaustion_is_terminal(self):
+        self.manager()
+        self.sensors()
+        self.m.max_sensor_recoveries = 0
+        self.start()
+        self.assertIn("Repeated sensor interruptions", self.done()["message"])
+        self.assertFalse(self.calls)
+
+    def test_frozen_sensor_timestamps_do_not_count_as_recovery(self):
+        self.manager()
+        self.sensors()
+        self.m.sensor_timeout = 0.05
+        original = self.robot.snapshot
+
+        def snapshot(image=False):
+            result = original(image)
+            result.update(image_stamp_ns=7, odom_stamp_ns=7)
+            return result
+
+        self.robot.snapshot = snapshot
+        self.start()
+        self.assertIn("Sensors did not recover", self.done()["message"])
+        self.assertFalse(self.calls)
