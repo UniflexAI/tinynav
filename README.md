@@ -392,3 +392,13 @@ Thanks to our sponsor(s) for supporting the development of this project:
 
 **Looper Robotics** - https://looper-robotics.com/
 
+
+Visual tasks keep a task-start pose/heading, the last 12 measured action outcomes,
+and up to two labeled historical keyframes alongside each mandatory current view.
+"Left" in the objective stays relative to the task's starting heading. Repeated
+lateral goals, closed circuits and sustained rotation trigger an exploration guard;
+only unvisited forward/diagonal candidates may recover, otherwise the task stops
+without claiming success. This is local exploration memory, not a global map.
+Frames remain in bounded task-local RAM and are never written to chat history.
+Custom HTTP templates can consume `{{history_images}}` or `{{images}}` (typed lists
+of `label`/`image_base64` entries); existing current-image templates remain valid.

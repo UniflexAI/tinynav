@@ -176,6 +176,26 @@ def request(p, messages, system, image=None, context=None):
     kind, model, base = p["kind"], p["model"], p["base_url"]
     headers = {"Content-Type": "application/json"}
     msgs = [dict(m) for m in messages]
+    historical = (context or {}).get("_memory_images", [])[-2:] if image else []
+    # Keep binary frames out of the custom state/Observation JSON.
+    public_context = {k: v for k, v in (context or {}).items() if k != "_memory_images"}
+    frames = [
+        {
+            "label": "Historical view "
+            + str(i + 1)
+            + ": "
+            + json.dumps({k: v for k, v in f.items() if k != "image_base64"}),
+            "image_base64": f["image_base64"],
+        }
+        for i, f in enumerate(historical)
+    ]
+    if image:
+        frames.append(
+            {
+                "label": "Current camera view (use for completion evidence)",
+                "image_base64": image,
+            }
+        )
     if image and not p["vision"]:
         raise ProviderError(
             "Images are disabled for this connection; disable image attachment or enable vision"
@@ -191,6 +211,22 @@ def request(p, messages, system, image=None, context=None):
                         "type": "image_url",
                         "image_url": {"url": "data:image/jpeg;base64," + image},
                     },
+                ]
+            if historical:
+                msgs[-1]["content"] = [
+                    {"type": "text", "text": messages[-1]["content"]}
+                ] + [
+                    part
+                    for frame in frames
+                    for part in (
+                        {"type": "text", "text": frame["label"]},
+                        {
+                            "type": "image_url",
+                            "image_url": {
+                                "url": "data:image/jpeg;base64," + frame["image_base64"]
+                            },
+                        },
+                    )
                 ]
             body = {
                 "model": model,
@@ -215,6 +251,21 @@ def request(p, messages, system, image=None, context=None):
                         "image_url": "data:image/jpeg;base64," + image,
                     }
                 )
+            if historical:
+                inputs[-1]["content"] = [
+                    {"type": "input_text", "text": messages[-1]["content"]}
+                ] + [
+                    part
+                    for frame in frames
+                    for part in (
+                        {"type": "input_text", "text": frame["label"]},
+                        {
+                            "type": "input_image",
+                            "image_url": "data:image/jpeg;base64,"
+                            + frame["image_base64"],
+                        },
+                    )
+                ]
             body = {
                 "model": model,
                 "instructions": system,
@@ -238,6 +289,24 @@ def request(p, messages, system, image=None, context=None):
                 },
                 {"type": "text", "text": msgs[-1]["content"]},
             ]
+        if historical:
+            msgs[-1]["content"] = [
+                {"type": "text", "text": messages[-1]["content"]}
+            ] + [
+                part
+                for frame in frames
+                for part in (
+                    {"type": "text", "text": frame["label"]},
+                    {
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": "image/jpeg",
+                            "data": frame["image_base64"],
+                        },
+                    },
+                )
+            ]
         body = {
             "model": model,
             "system": system,
@@ -258,6 +327,20 @@ def request(p, messages, system, image=None, context=None):
             contents[-1]["parts"].append(
                 {"inlineData": {"mimeType": "image/jpeg", "data": image}}
             )
+        if historical:
+            contents[-1]["parts"] = [{"text": messages[-1]["content"]}] + [
+                part
+                for frame in frames
+                for part in (
+                    {"text": frame["label"]},
+                    {
+                        "inlineData": {
+                            "mimeType": "image/jpeg",
+                            "data": frame["image_base64"],
+                        }
+                    },
+                )
+            ]
         body = {
             "systemInstruction": {"parts": [{"text": system}]},
             "contents": contents,
@@ -276,7 +359,9 @@ def request(p, messages, system, image=None, context=None):
             "prompt": msgs[-1]["content"],
             "image_base64": image or "",
             "image_data_url": "data:image/jpeg;base64," + image if image else "",
-            "state": context or {},
+            "history_images": frames[:-1] if image else [],
+            "images": frames,
+            "state": public_context,
             "api_key": p["api_key"],
         }
         body = render(p["request_template"], variables)

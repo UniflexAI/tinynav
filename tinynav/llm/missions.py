@@ -4,6 +4,7 @@ import copy
 import threading
 import time
 import uuid
+from .memory import ExplorationMemory
 
 
 class Missions:
@@ -63,6 +64,7 @@ class Missions:
         goal,
         cancel,
         recheck_timeout_s=None,
+        memory=None,
     ):
         self.cancel("Replaced by a new task")
         task = {
@@ -84,10 +86,12 @@ class Missions:
             "recheck_timeout_s": self.goal_timeout
             if recheck_timeout_s is None
             else recheck_timeout_s,
+            "_memory": memory or ExplorationMemory(objective, observation),
             "_cancel": cancel,
             "_profile": profile,
             "_started": time.monotonic(),
         }
+        task["_memory"].begin(decision, observation)
         with self.lock:
             if cancel.is_set():
                 return {"active": False}
@@ -133,6 +137,12 @@ class Missions:
         while self.check(task):
             if not self.robot.visual_ready():
                 raise ValueError("Camera became stale while moving; task stopped")
+            memory = task.get("_memory")
+            if memory:
+                memory.sample(self.robot.snapshot(False))
+                if memory.guard and memory.rotation >= 300:
+                    self.robot.cancel_goal(identity)
+                    return "exploration_guard"
             goal = self.robot.goal()
             if goal.get("id", goal.get("goal_id")) != identity:
                 raise ValueError("Planner goal ownership changed; task stopped")
@@ -252,6 +262,7 @@ class Missions:
                 else:
                     return
                 previous_image = stamp
+                task["_memory"].finish(obs, outcome)
                 task["calls"] += 1
                 self.update(
                     task,
@@ -278,6 +289,7 @@ class Missions:
                 ):
                     resume = threading.Event()
                     resume.set()
+                    task["_memory"].begin(decision, obs)
                     goal = self.robot.plan(decision, obs, task["_cancel"], resume)
                     identity = goal.get("goal_id")
                     self.update(
