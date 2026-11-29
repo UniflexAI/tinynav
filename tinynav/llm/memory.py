@@ -30,7 +30,7 @@ class ExplorationMemory:
         self.guard = ""
         self.recoveries = 0
         self.pending = None
-        self.sample(obs)
+        self.prepare(obs)
 
     def sample(self, obs):
         pose = obs.get("pose")
@@ -73,6 +73,8 @@ class ExplorationMemory:
             self.guard
             and entry.get("distance_m", 0) >= 0.4
             and entry.get("candidate_id") in ("forward", "front_left", "front_right")
+            and entry.get("end")
+            and not any(distance(entry["end"], p) < 0.28 for p in self.visits[:-3])
         ):
             self.guard = ""
             self.recoveries = 0
@@ -84,11 +86,17 @@ class ExplorationMemory:
             e.get("candidate_id") in ("left", "right") for e in self.history[-2:]
         ):
             self.guard = "Two consecutive lateral actions. Advance into a new corridor instead of repeating body-relative turns."
-        recent = self.history[-4:]
-        if len(recent) == 4 and recent[0]["start"] and obs.get("pose"):
-            path = sum(e.get("distance_m", 0) for e in recent)
-            if path > 1.0 and distance(recent[0]["start"], obs["pose"]) < 0.55:
-                self.guard = "Recent actions returned to the same area. Choose new space; do not repeat the circuit."
+        if obs.get("pose"):
+            for index, entry in enumerate(self.history[:-3]):
+                recent = self.history[index:]
+                path = sum(e.get("distance_m", 0) for e in recent)
+                if (
+                    entry["start"]
+                    and path > 1.0
+                    and distance(entry["start"], obs["pose"]) < 0.55
+                ):
+                    self.guard = "Recent actions returned to the same area. Choose new space; do not repeat the circuit."
+                    break
 
     def begin(self, action, obs):
         self.pending = {
@@ -118,11 +126,20 @@ class ExplorationMemory:
             )
             yaw = math.radians(self.anchor["yaw_deg"])
             lateral = -math.sin(yaw) * dx + math.cos(yaw) * dy
+            forward = math.cos(yaw) * dx + math.sin(yaw) * dy
+            pose = obs.get("pose") or self.anchor
+            bearing = math.degrees(
+                math.atan2(candidate["y"] - pose["y"], candidate["x"] - pose["x"])
+            )
             annotations.append(
                 {
                     "id": candidate["id"],
                     "visited": visited,
                     "task_left_m": round(lateral, 2),
+                    "task_forward_m": round(forward, 2),
+                    "heading_from_task_start_deg": round(
+                        turn(self.anchor["yaw_deg"], bearing), 1
+                    ),
                 }
             )
         self.allowed = {
@@ -130,16 +147,15 @@ class ExplorationMemory:
             for c in annotations
             if not c["visited"] and c["id"] in ("forward", "front_left", "front_right")
         }
-        if self.guard and not self.allowed:
-            self.allowed = set()
-        metadata = [
-            {k: v for k, v in f.items() if k != "image_base64"}
-            for f in self.frames
-            if f["stamp"] != obs.get("image_stamp_ns")
-        ][-2:]
-        images = [f for f in self.frames if f["stamp"] != obs.get("image_stamp_ns")][
-            -2:
+        available_frames = [
+            f for f in self.frames if f["stamp"] != obs.get("image_stamp_ns")
         ]
+        images = (
+            available_frames
+            if len(available_frames) <= 2
+            else [available_frames[0], available_frames[-1]]
+        )
+        metadata = [{k: v for k, v in f.items() if k != "image_base64"} for f in images]
         current = {
             "stamp": obs.get("image_stamp_ns"),
             "pose": copy.deepcopy(obs.get("pose")),

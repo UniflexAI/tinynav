@@ -1,4 +1,5 @@
 import json
+import math
 import unittest
 
 from tinynav.llm.memory import ExplorationMemory
@@ -64,6 +65,28 @@ class MemoryTests(unittest.TestCase):
             m.begin({"candidate_id": "forward"}, obs(*a))
             m.finish(obs(*b), "arrived")
         self.assertIn("same area", m.guard)
+
+    def test_large_twelve_step_circuit_is_detected(self):
+        m = ExplorationMemory("Explore left", obs(1, 0))
+        for i in range(12):
+            a, b = i * math.pi / 6, (i + 1) * math.pi / 6
+            m.begin({"candidate_id": "front_left"}, obs(math.cos(a), math.sin(a)))
+            m.finish(obs(math.cos(b), math.sin(b)), "arrived")
+        self.assertIn("same area", m.guard)
+
+    def test_long_translation_with_turns_is_not_rotation_in_place(self):
+        m = ExplorationMemory("Explore left", obs())
+        m.begin({"candidate_id": "forward"}, obs())
+        for i in range(1, 20):
+            m.sample(obs(i * 0.2, 0, i * 25))
+        self.assertFalse(m.guard)
+
+    def test_historical_anchor_is_retained_after_many_keyframes(self):
+        m = ExplorationMemory("Explore left", obs())
+        for i in range(1, 8):
+            _, images = m.prepare(obs(i * 0.7, stamp=i + 1))
+        self.assertEqual(images[0]["stamp"], 1)
+        self.assertEqual(len(images), 2)
 
     def test_frame_change_fails_closed(self):
         m = ExplorationMemory("Explore", obs())
