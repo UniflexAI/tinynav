@@ -226,7 +226,12 @@ class MotionControlTests(unittest.TestCase):
         robot.frame_at = robot.pose_at = robot.grid_at = 0.0
         robot.stamps = {}
         robot.planner = NS(available=lambda: True)
-        robot.recovery=NS(inputs=NS(map_ack_ns=0),operator_epoch=0,core=NS(fields=lambda:{"health":{"stable":True,"epoch":0}}),translation_allowed=lambda:True)
+        robot.recovery = NS(
+            inputs=NS(map_ack_ns=0),
+            operator_epoch=0,
+            core=NS(fields=lambda: {"health": {"stable": True, "epoch": 0}}),
+            translation_allowed=lambda: True,
+        )
         obs = robot.snapshot(False)
         self.assertTrue(obs["execution_available"])
         self.assertEqual(obs["execution_mode"], "local")
@@ -252,3 +257,27 @@ class MotionControlTests(unittest.TestCase):
         node._pause_pub = NS(publish=lambda msg: flags.append(msg.data))
         node.ensure_motion_control()
         self.assertEqual(flags, [False])
+
+
+class RecoveryShutdownTests(unittest.TestCase):
+    def test_shutdown_disarms_and_fences_recovery_before_ros_teardown(self):
+        from tinynav.llm.recovery_runtime import NativeRecovery
+        from unittest.mock import Mock
+
+        recovery = NativeRecovery.__new__(NativeRecovery)
+        recovery.node = NS(
+            _llm_dispatch_lock=threading.RLock(),
+            _set_nav_active=Mock(),
+            publish_cmd_vel=Mock(),
+        )
+        recovery.core = Mock()
+        recovery.core.health.fault_seq = 3
+        recovery.operator_epoch = 0
+        recovery.stopping = False
+        recovery.stop()
+        recovery.core.cancel.assert_called_once()
+        recovery.node._set_nav_active.assert_called_once_with(False)
+        recovery.node.publish_cmd_vel.assert_called_once_with(0.0, 0.0, 0.0)
+        recovery.tick()
+        recovery.core.needs_recovery.assert_not_called()
+        self.assertTrue(recovery.stopping)

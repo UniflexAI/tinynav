@@ -36,8 +36,11 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
-        app.state.llm.engine.close()
-        runner.stop()
+        try:
+            robot.recovery.stop()
+        finally:
+            app.state.llm.engine.close()
+            runner.stop()
 
 
 app = FastAPI(title='TinyNav API', version='0.1.0', lifespan=lifespan)

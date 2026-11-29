@@ -12,6 +12,7 @@ class NativeRecovery:
 
         self.node, self.robot = node, robot
         self.operator_epoch = 0
+        self.stopping = False
         self.lock = threading.RLock()
         self.break_pub = node.create_publisher(Empty, "/nav/odom_break", 10)
         self.core = Recovery(
@@ -61,7 +62,8 @@ class NativeRecovery:
     def translation_allowed(self):
         h = self.core.health.fields(time.monotonic())
         return (
-            h["stable"]
+            not self.stopping
+            and h["stable"]
             and (self.restoring or self.core.phase not in self.core.ACTIVE)
             and self.core.phase != "waiting_localization"
             and (self.restoring or not self.core.motion_held)
@@ -120,7 +122,16 @@ class NativeRecovery:
             self.operator_epoch += 1
             self.core.handled = self.core.health.fault_seq
 
+    def stop(self):
+        with self.node._llm_dispatch_lock:
+            self.stopping = True
+            self.operator_changed()
+            self.node._set_nav_active(False)
+            self.node.publish_cmd_vel(0.0, 0.0, 0.0)
+
     def tick(self):
+        if self.stopping:
+            return
         if not self.node._llm_dispatch_lock.acquire(blocking=False):
             return
         try:
