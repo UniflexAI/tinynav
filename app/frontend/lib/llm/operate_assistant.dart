@@ -7,6 +7,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'assistant.dart';
 import 'assistant_connections.dart';
 import 'task_status.dart';
+import 'task_timing.dart';
 
 const _mint = Color(0xFF87E4C9),
     _violet = Color(0xFFB4A7FF),
@@ -140,6 +141,7 @@ class _AssistantBody extends StatefulWidget {
 class _AssistantBodyState extends State<_AssistantBody> {
   final _text = TextEditingController(), _scroll = ScrollController();
   int _count = -1;
+  String _lastMessage = '';
   late final FocusNode _inputFocus = FocusNode(onKeyEvent: (_, event) {
     if ((event is KeyDownEvent || event is KeyRepeatEvent) &&
         (event.logicalKey == LogicalKeyboardKey.enter ||
@@ -188,8 +190,10 @@ class _AssistantBodyState extends State<_AssistantBody> {
   Widget build(BuildContext context) => LayoutBuilder(builder: (context, box) {
         final short = box.maxHeight < 440, veryShort = box.maxHeight < 310;
         final count = c.messages.length;
-        if (count != _count) {
+        final last = c.messages.isEmpty ? '' : '${c.messages.last['content']}';
+        if (count != _count || last != _lastMessage) {
           _count = count;
+          _lastMessage = last;
           WidgetsBinding.instance.addPostFrameCallback((_) {
             if (mounted && _scroll.hasClients) {
               _scroll.animateTo(_scroll.position.maxScrollExtent,
@@ -266,6 +270,10 @@ class _AssistantBodyState extends State<_AssistantBody> {
                                   visualDensity: VisualDensity.compact,
                                   icon: const Icon(Icons.my_location,
                                       size: 17, color: _mint)),
+                            IconButton(tooltip: 'Task timing',
+                                onPressed: () => showTaskTiming(context, c),
+                                visualDensity: VisualDensity.compact,
+                                icon: const Icon(Icons.timer_outlined, size: 18, color: _muted)),
                             IconButton(
                                 tooltip: 'Model connections',
                                 onPressed: () =>
@@ -560,7 +568,7 @@ class _AssistantBodyState extends State<_AssistantBody> {
 
   String _status(Map<String, dynamic> j) =>
       {
-        'completed': 'Finished',
+        'completed': 'Reply received',
         'running': 'Processing',
         'queued': 'Queued',
         'paused': 'Paused',

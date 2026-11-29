@@ -227,7 +227,6 @@ def main():
         assert Model.calls == 3, Model.calls
         backend.cmd_stop_nav_nodes()
         assert not backend._nav_nodes_running
-        engine.missions.interval = 0.3
         engine.missions.goal_timeout = 10.0
         task_job = engine.submit(
             "assistant",
@@ -256,6 +255,10 @@ def main():
         task_state = until(task_done)
         assert task_state["calls"] == 4 and task_state["steps"] == 2, task_state
         assert len(seen) == 2, seen
+        rounds = [m for m in store.history("loop") if m["content"].startswith("Round ")]
+        assert len(rounds) == 4, rounds
+        assert "Target reached" in rounds[1]["content"]
+        assert "Completion check" in rounds[3]["content"]
         assert not backend._nav_active and not robot.goal().get("active")
         time.sleep(0.5)
         assert Model.calls == 7 and Model.task_calls == 4, Model.calls
@@ -273,6 +276,7 @@ def main():
                     "measured_arrival": True,
                     "task_local_goals": len(seen),
                     "task_decisions": task_state["calls"],
+                    "persisted_round_messages": len(rounds),
                     "two_frame_completion": True,
                     "channels": counts,
                 }

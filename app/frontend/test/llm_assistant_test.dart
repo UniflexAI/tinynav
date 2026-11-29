@@ -18,11 +18,13 @@ class Fixture implements HttpClientAdapter {
   final histories = <String, List<Map<String, dynamic>>>{};
   bool finish = true, offline = false, missingJob = false;
   String selected = 'cloud';
+  double timeout = 25;
   Map<String, dynamic> goal = {}, mission = {};
 
   Completer<void>? postGate;
   Map<String, dynamic> get config => {
         'selected': selected,
+        'task_settings': {'recheck_timeout_s': timeout},
         'profiles': [
           {
             'id': 'demo',
@@ -56,7 +58,9 @@ class Fixture implements HttpClientAdapter {
         body = o.data is Map ? o.data as Map : {};
     dynamic value = <String, dynamic>{};
     int code = 200;
-    if (path == 'mission')
+    if (path == 'task/settings') {
+      timeout = (body['recheck_timeout_s'] as num).toDouble(); value = config;
+    } else if (path == 'mission')
       value = mission;
     else if (path == 'mission/cancel')
       value = mission = {...mission, 'active': false, 'status': 'cancelled'};
@@ -239,6 +243,33 @@ void main() {
     await t.pumpWidget(const SizedBox());
     await t.pump();
   }
+
+  test('loop history is synchronized without duplicates and keeps a pending question', () async {
+    final f = Fixture()..finish = false;
+    final c = AssistantClient(f.dio());
+    addTearDown(c.dispose);
+    await c.load();
+    await c.send('What do you see?');
+    f.histories[c.session] = [
+      {'role': 'assistant', 'content': 'Round 2 · Target reached\nView: Doorway\nWhy: Exit is visible'}];
+    await c.refreshJobs();
+    await c.refreshJobs();
+    expect(c.messages.where((m) => m['content'].toString().startsWith('Round 2')).length, 1);
+    expect(c.messages.last['content'], 'What do you see?');
+    expect(f.jobs.length, 1);
+  });
+
+  testWidgets('task timeout can be set without sending a model request', (t) async {
+    final f = Fixture();
+    await pump(t, f);
+    await t.tap(find.byTooltip('Task timing')); await t.pumpAndSettle();
+    await t.enterText(find.byType(TextFormField), '40');
+    await t.tap(find.text('Save'));
+    for (var i = 0; i < 8; i++) { await t.pump(const Duration(milliseconds:100)); }
+    expect(f.timeout, 40);
+    expect(f.jobs, isEmpty);
+    await close(t);
+  });
 
   testWidgets('overall task remains prominent across running, failed and completed', (t) async {
     final f = Fixture()..mission = {

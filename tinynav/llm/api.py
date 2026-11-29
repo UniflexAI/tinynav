@@ -55,6 +55,8 @@ def get(path: str, request: Request):
 def post(path: str, request: Request, body: dict = Body(default={})):
     app = application(request)
     try:
+        if path == "task/settings":
+            return app.store.save_task_settings(body)
         if path == "profiles/save":
             return app.store.save_profile(body)
         if path == "profiles/select":

@@ -40,13 +40,26 @@ while the overall task is active. Task details show the objective, full failure
 reason and latest AI reply; a lost connection is shown as unknown status rather
 than implying completion.
 
-Tasks re-observe after each measured local arrival, after 5 seconds of blockage,
-or after a 25-second local-target timeout. Calls are at least 3 seconds apart,
-with a maximum of 20 decisions or 10 minutes per task. Three attempts without
-progress stop the task. Camera loss, planner ownership changes, native manual
-commands (including joystick takeover/STOP) and Nav ON cancel execution; late model replies cannot restart it.
-A new explicit movement/task replaces the previous AI task. Ordinary conversation
-can continue while a task is running. At most two model HTTP requests run at once.
+Each loop reply appears in the same conversation as a numbered round, including
+what the model saw, the proposed action, a short practical reason, and the trigger
+(target reached, timeout or completion confirmation). History is synchronized
+without duplicating messages or invoking inference from UI polling. Late cancelled
+replies are discarded. Failures are also recorded in the conversation.
+
+A measured target arrival triggers the next fresh-image request immediately,
+without a fixed delay. Otherwise the task rechecks after a default 25 seconds,
+including blocked targets. The timeout cancels the old local goal before taking
+a new image and deciding again. With no local target, it holds until that same
+timeout. There is no separate short blocked-path timer or periodic 3-second loop.
+The header's Task timing control accepts 5–120 seconds and applies to new tasks;
+the value is stored privately in `task-settings.json`, independently of model
+credentials. Completion confirmation still waits for a distinct fresh frame.
+
+Tasks stop after 20 decisions, 10 minutes or three attempts without progress.
+Camera loss, planner ownership changes, native manual commands (including
+joystick takeover/STOP) and Nav ON cancel execution; late model replies cannot
+restart it. A new explicit movement/task replaces the previous AI task. Ordinary
+conversation can continue during a task; at most two model HTTP requests run at once.
 
 A visible object or reached destination must be confirmed by two fresh camera
 frames, with explicit visual evidence. The robot holds position during confirmation.

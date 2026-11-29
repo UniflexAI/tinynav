@@ -13,19 +13,18 @@ class Missions:
         decide,
         finished,
         *,
-        interval=3.0,
         goal_timeout=25.0,
-        blocked_timeout=5.0,
         max_calls=20,
         duration=600.0,
+        report=lambda *args: None,
     ):
         self.robot, self.decide, self.finished = robot, decide, finished
-        self.interval, self.goal_timeout = interval, goal_timeout
-        self.blocked_timeout, self.max_calls, self.duration = (
-            blocked_timeout,
+        self.goal_timeout, self.max_calls, self.duration = (
+            goal_timeout,
             max_calls,
             duration,
         )
+        self.report = report
         self.lock = threading.RLock()
         self.current = None
         self.thread = None
@@ -54,7 +53,16 @@ class Missions:
             return self.public()
 
     def start(
-        self, objective, kind, profile, session, decision, observation, goal, cancel
+        self,
+        objective,
+        kind,
+        profile,
+        session,
+        decision,
+        observation,
+        goal,
+        cancel,
+        recheck_timeout_s=None,
     ):
         self.cancel("Replaced by a new task")
         task = {
@@ -73,6 +81,9 @@ class Missions:
             "updated_at": time.time(),
             "max_calls": self.max_calls,
             "duration_s": self.duration,
+            "recheck_timeout_s": self.goal_timeout
+            if recheck_timeout_s is None
+            else recheck_timeout_s,
             "_cancel": cancel,
             "_profile": profile,
             "_started": time.monotonic(),
@@ -137,10 +148,9 @@ class Missions:
                 if state != "blocked"
                 else "Local path blocked",
             )
-            timeout = self.blocked_timeout if state == "blocked" else self.goal_timeout
-            if time.monotonic() - started >= timeout:
+            if time.monotonic() - started >= task["recheck_timeout_s"]:
                 self.robot.cancel_goal(identity)
-                return "blocked" if state == "blocked" else "timeout"
+                return "timeout"
             task["_cancel"].wait(0.2)
         return "cancelled"
 
@@ -215,23 +225,43 @@ class Missions:
                     raise ValueError(
                         "Task decision limit reached; send a new request to continue"
                     )
-                if not self.wait(task, self.interval):
-                    return
+                if outcome == "no_local_target":
+                    self.update(
+                        task,
+                        phase="waiting",
+                        message="Holding position until the recheck timeout",
+                    )
+                    if not self.wait(task, task["recheck_timeout_s"]):
+                        return
+                    outcome = "timeout"
                 self.update(
                     task, phase="observing", message="Reading a fresh camera image"
                 )
-                obs = self.robot.snapshot(True)
-                if not obs.get("image_base64"):
-                    raise ValueError("Camera image unavailable; task stopped")
-                # A new wrapper ID alone is not a new camera frame.
-                stamp = obs.get("image_stamp_ns")
-                if stamp is not None and stamp == previous_image:
-                    raise ValueError("Camera frame did not advance; task stopped")
+                deadline = time.monotonic() + 1.5
+                while self.check(task):
+                    obs = self.robot.snapshot(True)
+                    if not obs.get("image_base64"):
+                        raise ValueError("Camera image unavailable; task stopped")
+                    stamp = obs.get("image_stamp_ns")
+                    if stamp is None or stamp != previous_image:
+                        break
+                    if time.monotonic() >= deadline:
+                        raise ValueError("Camera frame did not advance; task stopped")
+                    if not self.wait(task, 0.05):
+                        return
+                else:
+                    return
                 previous_image = stamp
                 task["calls"] += 1
+                self.update(
+                    task,
+                    phase="thinking",
+                    message="Deciding the next step from the fresh image",
+                )
                 decision = self.decide(task, obs, outcome)
                 if not self.check(task):
                     return
+                self.report(task, decision, outcome)
                 self.update(task, last_reply=decision.get("reply", ""))
                 if decision["action"] == "stop":
                     self.robot.hold(task["_cancel"])
@@ -260,6 +290,8 @@ class Missions:
                 else "Visual task failed; check the backend"
             )
             self.update(task, status="failed", phase="stopped", message=message[:1000])
+            if not task["_cancel"].is_set():
+                self.finished(task, "Task failed: " + message[:1000])
         finally:
             if identity:
                 try:

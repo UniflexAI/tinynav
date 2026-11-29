@@ -46,7 +46,6 @@ class AssistantClient extends ChangeNotifier {
   Timer? _pollTimer, _observationTimer;
   bool _disposed = false, _polling = false, _observing = false;
   int _views = 0, _generation = 0;
-  final _completedChats = <String>{};
   List<Map<String, dynamic>> get profiles => _maps(config['profiles']);
   String get selected => '${config['selected'] ?? ''}';
   Map<String, dynamic> get profile =>
@@ -157,6 +156,23 @@ class AssistantClient extends ChangeNotifier {
     await refreshObservation();
   }
 
+  Future<void> _refreshHistory() async {
+    final current = session;
+    final data = await get('history', query: {'session': current});
+    if (_disposed || session != current) return;
+    messages = _maps(data['messages']);
+    if (chatJob != null && chatJob!['status'] != 'completed' &&
+        (messages.isEmpty || messages.last['content'] != chatJob!['text'])) {
+      messages.add({'role': 'user', 'content': chatJob!['text']});
+    }
+  }
+
+  double get recheckTimeout => (config['task_settings']?['recheck_timeout_s'] as num?)?.toDouble() ?? 25;
+  Future<void> saveTaskTiming(double seconds) async {
+    config = await post('task/settings', {'recheck_timeout_s': seconds});
+    _notify();
+  }
+
   Future<void> refreshObservation() async {
     if (_disposed || _observing) return;
     _observing = true;
@@ -165,6 +181,7 @@ class AssistantClient extends ChangeNotifier {
       if (!_disposed) {
         observation = value;
         mission = await get('mission');
+        await _refreshHistory();
         _schedulePoll();
         connected = true;
       }
@@ -270,18 +287,11 @@ class AssistantClient extends ChangeNotifier {
         if (_disposed) return;
         if (chatJob?['id'] != old['id']) return;
         chatJob = value;
-        if (!assistantJobActive(value) &&
-            value['result'] is String &&
-            _completedChats.add('${value['id']}')) {
-          messages = [
-            ...messages,
-            {'role': 'assistant', 'content': value['result']}
-          ];
-        }
         if (value['error'] != null) error = '${value['error']}';
       }
       goal = await get('goal');
       mission = await get('mission');
+      await _refreshHistory();
       connected = true;
     } catch (e) {
       if (!_disposed) {

@@ -3,6 +3,7 @@
 from __future__ import annotations
 import copy
 import json
+import math
 import os
 from pathlib import Path
 import threading
@@ -45,6 +46,9 @@ class Store:
             }
         )
         self.histories = self.read("history.json", {})
+        self.task_settings = self.read(
+            "task-settings.json", {"recheck_timeout_s": 25.0}
+        )
 
     def read(self, name, default):
         p = self.root / name
@@ -67,6 +71,7 @@ class Store:
     def public(self):
         with self.lock:
             data = copy.deepcopy(self.data)
+            data["task_settings"] = copy.deepcopy(self.task_settings)
         for p in data["profiles"]:
             if p["id"] == "demo":
                 p["name"] = "Built-in demo - no external requests"
@@ -79,6 +84,20 @@ class Store:
                 k: v if "{{" in v else MASK for k, v in p.get("headers", {}).items()
             }
         return data
+
+    def save_task_settings(self, body):
+        value = body.get("recheck_timeout_s")
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not math.isfinite(value)
+            or not 5 <= value <= 120
+        ):
+            raise ValueError("Recheck timeout must be between 5 and 120 seconds")
+        with self.lock:
+            self.task_settings = {"recheck_timeout_s": float(value)}
+            self.write("task-settings.json", self.task_settings)
+        return self.public()
 
     def profile(self, identity=None):
         with self.lock:

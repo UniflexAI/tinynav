@@ -63,6 +63,7 @@ class AssistantTaskStatus extends StatelessWidget {
       'blocked' => 'Path blocked · reassessing',
       'observing' => 'Observing / deciding the next step',
       'thinking' => 'Thinking about the next step',
+      'waiting' => 'Waiting for the recheck timeout',
       'continuing' => 'Local target reached · continuing',
       'replanning' => 'Choosing another local target',
       'confirming' => 'Checking completion with a fresh image',
@@ -85,6 +86,7 @@ class AssistantTaskStatus extends StatelessWidget {
                 detail,
                 if (active && task['message'] != null) '${task['message']}',
                 counts,
+        if (task['recheck_timeout_s'] != null) 'Recheck timeout: ${task['recheck_timeout_s']} seconds',
                 if (task['last_reply'] != null)
                   'Latest AI response:\n${task['last_reply']}',
               ].join('\n\n'))),

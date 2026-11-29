@@ -11,10 +11,10 @@ from . import providers
 from .missions import Missions
 
 SYSTEM = """You are TinyNav's visual navigation assistant. Reply in English unless the user explicitly requests another language.
-Return one JSON object: {"observation_id":"current id","action":"wait|move|stop","candidate_id":"candidate id","reason":"short reason","reply":"natural response", "mission":{"kind":"none|navigate|find","complete":false,"evidence":"current visual evidence"}}.
+Return one JSON object: {"observation_id":"current id","action":"wait|move|stop","candidate_id":"candidate id","observation":"brief visible scene","reason":"brief practical action justification","reply":"natural response", "mission":{"kind":"none|navigate|find","complete":false,"evidence":"current visual evidence"}}.
 For explicit requests to navigate to a place or find an object, set mission.kind to navigate or find; these are ongoing tasks across short local goals. For ordinary questions and single local steps use none. Set mission.complete=true only when the requested destination is reached or object is visibly found, use action=wait and provide concrete current visual evidence. Completion requires a second fresh-image confirmation. Never declare a task complete merely because a local path/goal was returned. When task_context is present, continue its original objective; task_context.outcome explains the previous local step. If the route is blocked or uncertain use wait and explain; never invent candidates or spin in place.
 Use wait for ordinary questions; it MUST NOT change a current goal. Only explicit requests to go somewhere may use move. Choose an existing candidate; never invent coordinates. Stop cancels the current owned goal.
-If navigation is already active, an explicit movement request REPLACES its current destination and clears the old waypoint queue; the old route will not resume. Explain the replacement. Otherwise only local planning runs; do not claim the robot moved.
+If navigation is already active, an explicit movement request REPLACES its current destination and clears the old waypoint queue; the old route will not resume. Explain the replacement. With Nav off, explicit movement starts independent local control without map navigation. Never claim movement until measured arrival.
 Candidate corridors are only local obstacle checks, not proof of an exit or safe terrain. If no credible candidate exists, wait and explain. Arrival is measured by the planner, never inferred from a returned path.
 The current user message carries a separate image content part when camera_image.attached is true. Inspect that image for visual questions; image bytes are not repeated inside Observation JSON. History contains text only and is not evidence that the current image is missing. If an attached image cannot be interpreted, say so rather than claiming no image was sent. When camera_image.attached is false, explicitly distinguish absent camera input from available navigation data; do not invent visible objects.
 Use current_goal from this observation as the source of navigation ownership; old conversational destinations may already be cancelled or reached. Do not claim movement or a continuing autonomous task from conversation history.
@@ -30,7 +30,12 @@ class Engine:
         )
         self.slots = threading.BoundedSemaphore(2)
         self.jobs = {}
-        self.missions = Missions(robot, self._mission_decide, self._mission_finished)
+        self.missions = Missions(
+            robot,
+            self._mission_decide,
+            self._mission_finished,
+            report=self._mission_report,
+        )
 
     @staticmethod
     def _task_request(text):
@@ -104,6 +109,50 @@ class Engine:
             if secret and "{{" not in secret:
                 text = text.replace(secret, "[redacted]")
         return text
+
+    @staticmethod
+    def _round_text(action, number, outcome):
+        trigger = {
+            "initial": "Task started",
+            "arrived": "Target reached",
+            "timeout": "Recheck timeout",
+            "confirm_completion": "Completion check",
+        }.get(outcome, "Recheck timeout")
+        complete = (action.get("mission") or {}).get("complete") is True
+        move = action.get("action") == "move"
+        intent = (
+            "Confirm completion"
+            if complete
+            else (
+                "Move toward " + str(action.get("candidate_id"))
+                if move
+                else "Stop"
+                if action.get("action") == "stop"
+                else "Hold position"
+            )
+        )
+        reply, view, reason = (
+            str(action.get(k) or "").strip()[:2000]
+            for k in ("reply", "observation", "reason")
+        )
+        lines = [f"Round {number} \u00b7 {trigger}"]
+        if view:
+            lines.append("View: " + view)
+        if reply and reply != view:
+            lines.append(reply)
+        lines.append("Decision: " + intent)
+        if reason and reason not in (view, reply):
+            lines.append("Why: " + reason)
+        return "\n".join(lines)
+
+    def _mission_report(self, task, action, outcome):
+        with self.lock:
+            if task["_cancel"].is_set():
+                return
+            text = self._round_text(action, task["calls"], outcome)
+            self.store.append(
+                task["session_id"], "assistant", self._clean(text, task["_profile"])
+            )
 
     def _mission_decide(self, task, obs, outcome):
         profile = task["_profile"]
@@ -328,7 +377,11 @@ class Engine:
                     if job["_goal_cancel"].is_set():
                         raise ValueError("Navigation changed; stale task ignored")
                     self.robot.hold(job["_goal_cancel"])
-                result = str(action.get("reply") or action.get("reason") or "")[:8000]
+                result = (
+                    self._round_text(action, 1, "initial")
+                    if is_task
+                    else str(action.get("reply") or action.get("reason") or "")
+                )[:8000]
                 if action["action"] == "move":
                     if action.get("candidate_id") not in {
                         p["id"] for p in obs["candidates"]
@@ -377,6 +430,9 @@ class Engine:
                         obs,
                         job.get("goal"),
                         job["_goal_cancel"],
+                        recheck_timeout_s=self.store.public()["task_settings"][
+                            "recheck_timeout_s"
+                        ],
                     )
                     job["mission_id"] = mission.get("id")
         except Exception as exc:

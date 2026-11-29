@@ -73,9 +73,7 @@ class MissionTests(unittest.TestCase):
             self.robot,
             decide,
             lambda *v: self.finished.append(v),
-            interval=0.01,
             goal_timeout=0.05,
-            blocked_timeout=0.02,
             max_calls=kw.get("max_calls", 10),
             duration=kw.get("duration", 2),
         )
@@ -169,7 +167,7 @@ class MissionTests(unittest.TestCase):
         self.start(decision(True), goal=False)
         self.assertIn("did not advance", self.done()["message"])
         self.assertFalse(self.calls)
-        self.assertFalse(self.finished)
+        self.assertIn("Task failed", self.finished[-1][1])
 
     def test_operator_cancellation_discards_late_decision(self):
         self.manager()
@@ -204,3 +202,30 @@ class MissionTests(unittest.TestCase):
         self.assertIn("ownership changed", self.done()["message"])
         self.assertEqual(self.robot.state["id"], "manual")
         self.assertEqual(self.robot.state["status"], "arrived")
+
+    def test_reached_target_has_no_extra_periodic_wait(self):
+        self.manager([decision(True), decision(True)])
+        waits = []
+        self.m.wait = lambda task, seconds: waits.append(seconds) or True
+        self.start()
+        self.assertEqual(self.done()["status"], "completed")
+        self.assertEqual(waits, [])
+
+    def test_blockage_uses_the_same_target_timeout(self):
+        self.manager([decision(True), decision(True)])
+        self.robot.state.update(status="blocked", active=True)
+        self.start()
+        self.assertEqual(self.done()["status"], "completed")
+        self.assertEqual(self.calls[0][1], "timeout")
+
+    def test_each_new_decision_is_reported_once_and_late_cancel_is_not_reported(self):
+        self.manager([decision(action="move"), decision(True), decision(True)])
+        events = []
+        self.m.report = lambda task, action, outcome: events.append(
+            (task["calls"], outcome)
+        )
+        self.start()
+        self.done()
+        self.assertEqual(
+            events, [(2, "arrived"), (3, "arrived"), (4, "confirm_completion")]
+        )

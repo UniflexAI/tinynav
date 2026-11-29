@@ -66,3 +66,21 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(result.status_code, 200)
         self.assertNotIn("fixture-secret", result.text)
         self.assertNotIn("fixture-secret", self.client.get("/llm/config").text)
+
+    def test_recheck_timeout_is_validated_and_saved_without_model_calls(self):
+        response = self.client.post(
+            "/llm/task/settings", json={"recheck_timeout_s": 40}
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["task_settings"]["recheck_timeout_s"], 40)
+        self.assertEqual(
+            Store(self.tmp.name).public()["task_settings"]["recheck_timeout_s"], 40
+        )
+        for value in (0, 121, True, "fast"):
+            self.assertEqual(
+                self.client.post(
+                    "/llm/task/settings", json={"recheck_timeout_s": value}
+                ).status_code,
+                400,
+            )
+        self.assertFalse(self.engine.jobs)

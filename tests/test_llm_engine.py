@@ -364,7 +364,6 @@ class EngineTests(unittest.TestCase):
             return {**original(image), "image_stamp_ns": frames[0]}
 
         self.robot.snapshot = snapshot
-        self.engine.missions.interval = 0.08
 
         def call(p, m, s, i, c):
             if "Find the bed" in m[-1]["content"]:
@@ -411,3 +410,28 @@ class EngineTests(unittest.TestCase):
         )
         self.assertEqual(result["result"], "OK")
         self.assertFalse(self.robot.sent)
+
+    def test_loop_rounds_are_persisted_with_scene_and_action_reason(self):
+        action = {
+            "action": "wait",
+            "reply": "The door is visible",
+            "observation": "A doorway ahead",
+            "reason": "Need a second image",
+            "mission": {"kind": "find", "complete": True, "evidence": "Doorway"},
+        }
+        text = self.engine._round_text(action, 2, "arrived")
+        self.assertIn("Round 2", text)
+        self.assertIn("Target reached", text)
+        self.assertIn("View: A doorway ahead", text)
+        self.assertIn("Why: Need a second image", text)
+        task = {
+            "session_id": "rounds",
+            "_profile": self.store.profile(),
+            "_cancel": threading.Event(),
+            "calls": 2,
+        }
+        self.engine._mission_report(task, action, "arrived")
+        self.assertEqual(self.store.history("rounds")[0]["content"], text)
+        task["_cancel"].set()
+        self.engine._mission_report(task, action, "timeout")
+        self.assertEqual(len(self.store.history("rounds")), 1)
