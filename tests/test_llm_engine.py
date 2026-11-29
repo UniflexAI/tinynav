@@ -224,6 +224,67 @@ class EngineTests(unittest.TestCase):
                 "fixture-header-secret",
             )
 
+    def test_image_presence_is_explicit_for_each_turn_not_inferred_from_history(self):
+        contexts = []
+
+        def call(profile, messages, system, image, context):
+            contexts.append((image, context["camera_image"], messages[-1]["content"]))
+            return json.dumps(
+                {"observation_id": "fresh", "action": "wait", "reply": "Observed"}
+            )
+
+        self.engine.call = call
+        self.store.append(
+            "camera", "assistant", "No image was provided in an earlier turn."
+        )
+        for include in (True, False):
+            result = wait(
+                self.engine,
+                self.engine.submit(
+                    "assistant",
+                    {
+                        "text": "What do you see?",
+                        "session_id": "camera",
+                        "include_image": include,
+                    },
+                ),
+            )
+            self.assertEqual(result["status"], "completed")
+        self.assertEqual(contexts[0][0], "fixture-image")
+        self.assertTrue(contexts[0][1]["attached"])
+        self.assertIn('"attached": true', contexts[0][2])
+        self.assertIsNone(contexts[1][0])
+        self.assertFalse(contexts[1][1]["attached"])
+        self.assertFalse(contexts[1][1]["requested"])
+        self.assertEqual(len(contexts), 2)
+
+    def test_requested_but_missing_frame_is_not_reported_as_attached(self):
+        self.robot.snapshot = lambda _: {
+            "id": "fresh",
+            "candidates": [],
+            "frame_age_s": 4.0,
+        }
+        contexts = []
+
+        def call(profile, messages, system, image, context):
+            contexts.append(context["camera_image"])
+            return json.dumps(
+                {"observation_id": "fresh", "action": "wait", "reply": "No fresh image"}
+            )
+
+        self.engine.call = call
+        result = wait(
+            self.engine,
+            self.engine.submit(
+                "assistant", {"text": "What do you see?", "include_image": True}
+            ),
+        )
+        self.assertTrue(result["image_missing"])
+        self.assertFalse(result["image_attached"])
+        self.assertEqual(
+            contexts, [{"requested": True, "attached": False, "age_s": None}]
+        )
+
     def test_connection_test_never_issues_movement(self):
         self.engine.call = lambda *_: "OK"
         result = wait(
