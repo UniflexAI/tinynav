@@ -243,7 +243,11 @@ def main():
         assert counts["queue_clears"] >= 2
         target = robot.goal()["target"]
         assert np.allclose(planner.target_pose, [target[k] for k in ("x", "y", "z")])
-        position[:] = [target[k] for k in ("x", "y", "z")]
+        destination=np.array([target[k] for k in ("x","y","z")])
+        while np.linalg.norm(destination-position)>.01:
+            delta=destination-position
+            position[:]=np.array(position)+delta*min(.04/np.linalg.norm(delta),1.)
+            time.sleep(.1)
         until(lambda: robot.goal().get("status") == "arrived")
         until(lambda: not backend._nav_active)
         assert planner.target_pose is None
@@ -280,13 +284,11 @@ def main():
                 and goal["id"] not in seen
             ):
                 seen.add(goal["id"])
-                if not backtrack_test:
-                    position[:] = [goal["target"][k] for k in ("x", "y", "z")]
-            if backtrack_test and goal.get("active") and goal.get("status") == "planned":
+            if goal.get("active") and goal.get("status") == "planned":
                 delta = np.array([goal["target"][k] for k in ("x", "y", "z")]) - np.array(position)
                 length = np.linalg.norm(delta)
                 if length > 0:
-                    position[:] = np.array(position) + delta * min(0.04 / length, 1.0)
+                    position[:] = np.array(position) + delta * min(0.02 / length, 1.0)
             if task.get("status") in ("failed", "cancelled"):
                 raise AssertionError(task)
             return task if task.get("status") == "completed" else None

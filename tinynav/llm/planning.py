@@ -3,7 +3,7 @@
 import json
 import time
 import numpy as np
-from std_msgs.msg import String
+from std_msgs.msg import String, Empty
 from nav_msgs.msg import Path
 from .goals import LocalTarget
 from .topics import TARGET, STATUS, PATH
@@ -23,6 +23,15 @@ class PlanningBridge:
         self.path_pub = node.create_publisher(Path, PATH, 1)
         node.create_subscription(String, TARGET, self.command, 10)
         node.create_timer(0.2, self.tick)
+        node.create_subscription(
+            Empty, "/nav/odom_break", self.invalidate_coordinates, 10
+        )
+
+    def invalidate_coordinates(self, _msg):
+        self.clear("failed", "localization coordinate epoch invalidated")
+        self.node.occupancy_grid.fill(0)
+        self.pose = None
+        self.at = 0.0
 
     def clear(self, state, reason):
         if self.goals.active:
@@ -169,7 +178,9 @@ class PlanningBridge:
             )
         else:
             self.goals.trajectory(
-                points, path.header.frame_id, {"sel_omega": float(self.node.last_param[1])}
+                points,
+                path.header.frame_id,
+                {"sel_omega": float(self.node.last_param[1])},
             )
         if not self.goals.active:
             self.node.target_pose = None

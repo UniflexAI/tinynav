@@ -15,6 +15,12 @@ def turn(a, b):
 class ExplorationMemory:
     def __init__(self, objective, obs):
         self.anchor = copy.deepcopy(obs.get("pose"))
+        self.coordinate_epoch = (
+            (obs.get("localization") or {}).get("health") or {}
+        ).get("epoch", 0)
+        self.anchor_valid = ((obs.get("localization") or {}).get("health") or {}).get(
+            "stable", True
+        )
         text = objective.lower()
         self.side = (
             1
@@ -99,6 +105,54 @@ class ExplorationMemory:
                 ):
                     self.guard = "Recent actions returned to the same area. Choose new space; do not repeat the circuit."
                     break
+
+    def recover_coordinates(self, obs, correction):
+        if correction:
+            dx, dy, yaw = correction
+            c, s = math.cos(math.radians(yaw)), math.sin(math.radians(yaw))
+
+            def transform(p):
+                if not p:
+                    return
+                x, y = p["x"], p["y"]
+                p.update(
+                    x=dx + c * x - s * y,
+                    y=dy + s * x + c * y,
+                    yaw_deg=turn(0, p["yaw_deg"] + yaw),
+                    frame=obs["pose"]["frame"],
+                )
+
+            for p in [
+                self.anchor,
+                self.rotation_origin,
+                self.last_pose,
+                *self.visits,
+                *self.dead_ends,
+            ]:
+                transform(p)
+            for entry in self.history:
+                transform(entry.get("start"))
+                transform(entry.get("end"))
+            if self.pending:
+                transform(self.pending.get("start"))
+            for frame in self.frames:
+                transform(frame.get("pose"))
+        else:
+            for entry in self.history:
+                entry.update(start=None, end=None, coordinate_valid=False)
+            for frame in self.frames:
+                frame["pose"] = None
+                frame["coordinate_valid"] = False
+            self.anchor = copy.deepcopy(obs.get("pose"))
+            self.rotation_origin = copy.deepcopy(self.anchor)
+            self.last_pose = None
+            self.visits = []
+            self.dead_ends = []
+            self.pending = None
+        self.guard = ""
+        self.rotation = 0
+        self.recoveries = 0
+        self.sample(obs)
 
     def mark_dead_end(self, obs):
         pose = obs.get("pose")

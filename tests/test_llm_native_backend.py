@@ -226,6 +226,7 @@ class MotionControlTests(unittest.TestCase):
         robot.frame_at = robot.pose_at = robot.grid_at = 0.0
         robot.stamps = {}
         robot.planner = NS(available=lambda: True)
+        robot.recovery=NS(inputs=NS(map_ack_ns=0),operator_epoch=0,core=NS(fields=lambda:{"health":{"stable":True,"epoch":0}}),translation_allowed=lambda:True)
         obs = robot.snapshot(False)
         self.assertTrue(obs["execution_available"])
         self.assertEqual(obs["execution_mode"], "local")

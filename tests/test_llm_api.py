@@ -42,6 +42,7 @@ class ApiTests(unittest.TestCase):
         self.robot.state = {"active": True}
         result = self.client.post("/llm/goal/cancel", json={})
         self.assertFalse(result.json()["active"])
+        self.assertTrue(self.robot.recovery_cancelled)
         self.assertFalse(self.engine.jobs)
 
     def test_mission_status_and_cancel_do_not_invoke_a_model(self):

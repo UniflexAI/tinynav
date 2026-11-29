@@ -8,7 +8,7 @@ import os
 from pathlib import Path
 import threading
 import uuid
-from tinynav.llm import providers
+from . import providers
 
 MASK = "******** (saved)"
 _LEGACY_MASK = (
@@ -114,6 +114,9 @@ class Store:
             if identity == "demo":
                 raise ValueError("The demo is reserved; create a new model connection")
             p = copy.deepcopy(body)
+            select = p.pop("select", True)
+            if not isinstance(select, bool):
+                raise ValueError("select must be a boolean")
             p["id"] = identity
             if not p.get("api_key"):
                 p["api_key"] = old.get("api_key", "")
@@ -132,7 +135,8 @@ class Store:
             self.data["profiles"] = [
                 x for x in self.data["profiles"] if x["id"] != identity
             ] + [p]
-            self.data["selected"] = identity
+            if select:
+                self.data["selected"] = identity
             self.write("profiles.json", self.data)
         return self.public()
 

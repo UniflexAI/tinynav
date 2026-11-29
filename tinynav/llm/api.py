@@ -25,6 +25,8 @@ def get(path: str, request: Request):
                     request.query_params.get("session", "default")[:100]
                 )
             }
+        if path == "recovery":
+            return app.robot.localization_status()
         if path == "mission":
             return app.engine.missions.public()
         if path == "goal":
@@ -55,6 +57,21 @@ def get(path: str, request: Request):
 def post(path: str, request: Request, body: dict = Body(default={})):
     app = application(request)
     try:
+        if path == "recovery":
+            import threading
+
+            if body.get("op") == "cancel":
+                app.robot.cancel_recovery()
+                return app.robot.localization_status()
+            obs = app.robot.snapshot(True)
+            expected = body.get("operator_epoch")
+            if expected is not None and expected != obs["localization"].get(
+                "current_operator_epoch"
+            ):
+                raise ValueError("Operator epoch changed; stale recovery ignored")
+            return app.robot.request_recovery(
+                obs, threading.Event(), body.get("direction"), body.get("generation")
+            )
         if path == "task/settings":
             return app.store.save_task_settings(body)
         if path == "profiles/save":
@@ -77,6 +94,7 @@ def post(path: str, request: Request, body: dict = Body(default={})):
         if path == "mission/cancel":
             return app.engine.cancel_mission()
         if path == "goal/cancel":
+            app.robot.cancel_recovery()
             app.engine.missions.cancel("Target cancelled")
             return app.robot.cancel_goal()
         parts = path.split("/")

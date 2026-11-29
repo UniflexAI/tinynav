@@ -16,6 +16,7 @@ class AssistantTaskStatus extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final active = task['active'] == true;
+    final recoveryOnly = task['recovery_only'] == true;
     final status = '${task['status']}';
     final reached = localGoal['status'] == 'arrived' &&
         (task['goal_id'] == null || task['goal_id'] == localGoal['id']);
@@ -25,7 +26,9 @@ class AssistantTaskStatus extends StatelessWidget {
     final offline = active && !connected;
     final waiting = status.startsWith('waiting_');
     final blocked = active && phase == 'blocked';
-    final recovering = active && phase == 'recovering';
+    final recovering = active && ['recovering','relocalizing','restoring'].contains(phase);
+    final localization = task['recovery_state'] is Map ? task['recovery_state'] as Map : const {};
+    final localizationPhase = '${localization['phase']}';
     final color = offline || waiting || blocked || recovering
         ? const Color(0xFFFFCC80)
         : active
@@ -38,7 +41,7 @@ class AssistantTaskStatus extends StatelessWidget {
     final title = offline
         ? 'Connection lost'
         : recovering
-            ? 'Waiting for sensors'
+            ? (localization.isNotEmpty ? (phase == 'relocalizing' ? 'Relocalizing' : 'Recovering localization') : 'Waiting for sensors')
             : active
                 ? 'Continuing task'
                 : status == 'completed'
@@ -71,7 +74,9 @@ class AssistantTaskStatus extends StatelessWidget {
       'waiting' => 'Waiting for the recheck timeout',
       'continuing' => 'Local target reached · continuing',
       'replanning' => 'Choosing another local target',
-      'recovering' => 'Motion stopped · waiting to resume the original task',
+      'recovering' => localization.isNotEmpty ? (localizationPhase == 'observing' ? 'Translation stopped · observing safely' : 'Verifying localization before resuming') : 'Motion stopped · waiting to resume the original task',
+      'relocalizing' => 'Waiting for verified map alignment',
+      'restoring' => 'Replanning the original task',
       'confirming' => 'Checking completion with a fresh image',
       _ => 'Preparing the next step',
     };
@@ -91,7 +96,8 @@ class AssistantTaskStatus extends StatelessWidget {
                 if (task['objective'] != null) '${task['objective']}',
                 detail,
                 if (active && task['message'] != null) '${task['message']}',
-                counts,
+                if (!recoveryOnly) counts,
+                if (task['stage'] != null) 'Task stage: ${task['stage']}',
                 if (task['recheck_timeout_s'] != null)
                   'Recheck timeout: ${task['recheck_timeout_s']} seconds',
                 if (task['last_reply'] != null)
@@ -138,7 +144,7 @@ class AssistantTaskStatus extends StatelessWidget {
                             overflow: TextOverflow.ellipsis,
                             style: const TextStyle(
                                 color: Color(0xFFE1E8F3), fontSize: 11)),
-                        if (!compact) ...[
+                        if (!compact && !recoveryOnly) ...[
                           const SizedBox(height: 5),
                           Text(counts,
                               style: const TextStyle(
@@ -146,7 +152,7 @@ class AssistantTaskStatus extends StatelessWidget {
                         ],
                       ])),
                   IconButton(
-                      tooltip: 'Task details',
+                      tooltip: recoveryOnly ? 'Recovery details' : 'Task details',
                       onPressed: details,
                       visualDensity: VisualDensity.compact,
                       icon: Icon(Icons.info_outline_rounded,
@@ -154,7 +160,7 @@ class AssistantTaskStatus extends StatelessWidget {
                   if (active || waiting)
                     IconButton(
                         key: const ValueKey('assistant-cancel-mission'),
-                        tooltip: 'Cancel task',
+                        tooltip: recoveryOnly ? 'Cancel recovery' : 'Cancel task',
                         onPressed: onCancel,
                         visualDensity: VisualDensity.compact,
                         icon: Icon(Icons.stop_circle_outlined,
@@ -168,4 +174,14 @@ class AssistantTaskStatus extends StatelessWidget {
           ]),
         ));
   }
+}
+
+
+Map<String, dynamic>? navigationRecoveryBanner(Map<String, dynamic> observation) {
+  final value = observation['localization'];
+  if (value is! Map || (value['active'] != true && value['phase'] != 'waiting_localization')) return null;
+  return {'recovery_only': true, 'id': value['generation'], 'objective': 'Restore navigation localization',
+    'active': value['active'], 'status': value['active'] == true ? 'running' : 'waiting_localization',
+    'phase': value['phase'] == 'relocalizing' ? 'relocalizing' : 'recovering',
+    'message': value['reason'], 'recovery_state': value};
 }

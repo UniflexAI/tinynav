@@ -20,6 +20,7 @@ class Missions:
         report=lambda *args: None,
         sensor_timeout=10.0,
         max_sensor_recoveries=3,
+        recovery_advice=lambda *args: None,
     ):
         self.robot, self.decide, self.finished = robot, decide, finished
         self.goal_timeout, self.max_calls, self.duration = (
@@ -28,6 +29,7 @@ class Missions:
             duration,
         )
         self.report = report
+        self.recovery_advice = recovery_advice
         self.sensor_timeout = sensor_timeout
         self.max_sensor_recoveries = max_sensor_recoveries
         self.lock = threading.RLock()
@@ -47,7 +49,12 @@ class Missions:
     def cancel(self, reason="Task cancelled"):
         with self.lock:
             task = self.current
-            if task and task["status"] in ("running", "waiting_motion", "waiting_path"):
+            if task and task["status"] in (
+                "running",
+                "waiting_motion",
+                "waiting_path",
+                "waiting_localization",
+            ):
                 task["_cancel"].set()
                 task.update(
                     status="cancelled",
@@ -84,6 +91,14 @@ class Missions:
             "steps": int(bool(goal)),
             "goal_id": (goal or {}).get("goal_id"),
             "sensor_recoveries": 0,
+            "localization_recoveries": 0,
+            "recovery_model_calls": 0,
+            "stage": (decision.get("mission") or {}).get(
+                "stage", "search" if kind == "find" else "navigate"
+            ),
+            "_coordinate_epoch": (
+                (observation.get("localization") or {}).get("health") or {}
+            ).get("epoch", 0),
             "recovery_reason": None,
             "started_at": time.time(),
             "updated_at": time.time(),
@@ -97,14 +112,16 @@ class Missions:
             "_profile": profile,
             "_started": time.monotonic(),
         }
+        task["_coordinate_epoch"] = task["_memory"].coordinate_epoch
+        task["_anchor_valid"] = task["_memory"].anchor_valid
         task["_memory"].begin(decision, observation)
         with self.lock:
             if cancel.is_set():
                 return {"active": False}
             self.current = task
-        if not observation.get("execution_available") and not (
-            decision.get("mission") or {}
-        ).get("complete"):
+        if not observation.get(
+            "operator_available", observation.get("execution_available")
+        ) and not (decision.get("mission") or {}).get("complete"):
             task.update(
                 status="waiting_motion",
                 phase="stopped",
@@ -135,8 +152,149 @@ class Missions:
     def wait(self, task, seconds):
         until = time.monotonic() + seconds
         while self.check(task) and time.monotonic() < until:
+            if hasattr(self.robot, "localization_status") and self.localization_unready(
+                {"localization": self.robot.localization_status()}
+            ):
+                return True
             task["_cancel"].wait(min(0.2, max(0.0, until - time.monotonic())))
         return self.check(task)
+
+    @staticmethod
+    def localization_unready(obs):
+        state = obs.get("localization")
+        return bool(
+            state
+            and (
+                not (state.get("health") or {}).get("stable")
+                or state.get("active")
+                or state.get("motion_held")
+                or state.get("phase") == "waiting_localization"
+            )
+        )
+
+    def recover_localization(self, task, identity, observation):
+        if identity:
+            self.robot.cancel_goal(identity)
+        if task["localization_recoveries"] >= 3:
+            self.update(
+                task,
+                status="waiting_localization",
+                phase="stopped",
+                goal_id=None,
+                message="Repeated localization faults; original task retained for assistance",
+            )
+            return "paused"
+        self.update(
+            task,
+            localization_recoveries=task["localization_recoveries"] + 1,
+            phase="recovering",
+            goal_id=None,
+            message="Localization unverified; original task held",
+        )
+        state = self.robot.request_recovery(observation, task["_cancel"])
+        deadline = time.monotonic() + 60
+        advised = False
+        previous = None
+        while self.check(task) and time.monotonic() < deadline:
+            obs = self.robot.snapshot(True)
+            state = obs.get("localization") or state
+            phase = state.get("phase")
+            if phase != previous:
+                previous = phase
+                self.update(
+                    task,
+                    phase="relocalizing" if phase == "relocalizing" else "recovering",
+                    recovery_state=state,
+                    message=state.get(
+                        "reason", "Waiting for localization verification"
+                    ),
+                )
+                self.finished(task, "Recovery: " + str(state.get("reason") or phase))
+            if phase == "cancelled":
+                self.update(
+                    task,
+                    status="cancelled",
+                    phase="stopped",
+                    message="Operator cancelled recovery",
+                )
+                return "paused"
+            if phase == "waiting_localization":
+                self.update(
+                    task,
+                    status="waiting_localization",
+                    phase="stopped",
+                    recovery_state=state,
+                    message=state.get("reason", "Localization assistance required"),
+                )
+                return "paused"
+            if phase == "ready" and (state.get("health") or {}).get("stable"):
+                epoch = state["health"]["epoch"]
+                if epoch != task["_coordinate_epoch"] or not task.get(
+                    "_anchor_valid", True
+                ):
+                    correction = (
+                        state.get("coordinate_correction")
+                        if task.get("_anchor_valid", True)
+                        else None
+                    )
+                    if (
+                        state.get("correction_from_epoch", task["_coordinate_epoch"])
+                        != task["_coordinate_epoch"]
+                    ):
+                        correction = None
+                    if not correction and task["_memory"].side:
+                        self.update(
+                            task,
+                            status="waiting_localization",
+                            phase="stopped",
+                            message="Original direction requires a verified map anchor after the coordinate reset",
+                        )
+                        return "paused"
+                    task["_memory"].recover_coordinates(obs, correction)
+                    task["_coordinate_epoch"] = epoch
+                    task["_anchor_valid"] = True
+                    task["_memory"].coordinate_epoch = epoch
+                    task["_memory"].anchor_valid = True
+                self.update(
+                    task,
+                    phase="observing",
+                    recovery_state=state,
+                    message="Localization verified; reassessing the original objective and stage",
+                )
+                return "localization_recovered"
+            if not advised and phase == "observing" and obs.get("image_base64"):
+                advised = True
+                advice = self.recovery_advice(task, obs)
+                if advice and self.check(task):
+                    current = self.robot.snapshot(False).get("localization") or {}
+                    if current.get("generation") == state.get(
+                        "generation"
+                    ) and current.get("active"):
+                        try:
+                            self.robot.request_recovery(
+                                obs,
+                                task["_cancel"],
+                                advice["look"],
+                                state.get("generation"),
+                            )
+                        except ValueError:
+                            continue
+                        self.finished(
+                            task,
+                            "Recovery observation: "
+                            + advice["look"]
+                            + "; "
+                            + advice.get("reason", ""),
+                        )
+            task["_cancel"].wait(0.1)
+        if not task["_cancel"].is_set():
+            self.update(
+                task,
+                status="waiting_localization",
+                phase="stopped",
+                message="Localization recovery timed out; original task retained",
+            )
+        return "paused"
 
     def recover_sensors(self, task, identity, reason):
         # The planner has already disarmed this failed target. Never resubmit it.
@@ -157,6 +315,9 @@ class Missions:
         previous = None
         fresh_frames = 0
         while self.check(task):
+            current = self.robot.snapshot(False)
+            if self.localization_unready(current):
+                return self.recover_localization(task, identity, current)
             goal = self.robot.goal()
             if goal.get("id", goal.get("goal_id")) != identity:
                 raise ValueError(
@@ -209,6 +370,9 @@ class Missions:
     def wait_goal(self, task, identity):
         started = time.monotonic()
         while self.check(task):
+            current = self.robot.snapshot(False)
+            if self.localization_unready(current):
+                return self.recover_localization(task, identity, current)
             goal = self.robot.goal()
             if goal.get("id", goal.get("goal_id")) != identity:
                 raise ValueError("Planner goal ownership changed; task stopped")
@@ -262,7 +426,16 @@ class Missions:
                 mission = decision.get("mission") or {}
                 complete = mission.get("complete") is True
                 evidence = str(mission.get("evidence", "")).strip()
-                if (
+                recovered = False
+                if self.localization_unready(obs):
+                    outcome = self.recover_localization(task, identity, obs)
+                    identity = None
+                    if outcome == "paused":
+                        return
+                    obs = self.robot.snapshot(True)
+                    recovered = True
+                    confirmations = 0
+                if not recovered and (
                     decision["action"] == "wait"
                     and not complete
                     and obs.get("candidates") == []
@@ -274,7 +447,9 @@ class Missions:
                     )
                     self.finished(task, "Task paused: " + message)
                     return
-                if complete:
+                if recovered:
+                    complete = False
+                elif complete:
                     if not evidence:
                         raise ValueError(
                             "Task completion needs evidence from the current image"
@@ -311,8 +486,10 @@ class Missions:
                         outcome = self.wait_goal(task, identity)
                         identity = None
                         self.update(task, goal_id=None)
-                        if outcome == "cancelled":
+                        if outcome in ("cancelled", "paused"):
                             return
+                        if outcome == "localization_recovered":
+                            obs = self.robot.snapshot(True)
                         stalled = (
                             stalled + 1 if outcome in ("blocked", "timeout") else 0
                         )
@@ -332,7 +509,10 @@ class Missions:
                         message="Motion is paused or unavailable. Resume motion, then send the task again.",
                     )
                     return
-                if task["calls"] >= self.max_calls:
+                if (
+                    task["calls"] + task.get("recovery_model_calls", 0)
+                    >= self.max_calls
+                ):
                     raise ValueError(
                         "Task decision limit reached; send a new request to continue"
                     )
@@ -362,6 +542,12 @@ class Missions:
                         return
                 else:
                     return
+                if self.localization_unready(obs):
+                    outcome = self.recover_localization(task, None, obs)
+                    if outcome == "paused":
+                        return
+                    obs = self.robot.snapshot(True)
+                    stamp = obs.get("image_stamp_ns")
                 previous_image = stamp
                 task["_memory"].finish(obs, outcome)
                 task["calls"] += 1
@@ -374,7 +560,11 @@ class Missions:
                 if not self.check(task):
                     return
                 self.report(task, decision, outcome)
-                self.update(task, last_reply=decision.get("reply", ""))
+                self.update(
+                    task,
+                    last_reply=decision.get("reply", ""),
+                    stage=(decision.get("mission") or {}).get("stage", task["stage"]),
+                )
                 if decision["action"] == "stop":
                     self.robot.hold(task["_cancel"])
                     self.update(
@@ -390,8 +580,19 @@ class Missions:
                 ):
                     resume = threading.Event()
                     resume.set()
+                    current = self.robot.snapshot(False)
+                    if self.localization_unready(current):
+                        obs = current
+                        continue
                     task["_memory"].begin(decision, obs)
-                    goal = self.robot.plan(decision, obs, task["_cancel"], resume)
+                    try:
+                        goal = self.robot.plan(decision, obs, task["_cancel"], resume)
+                    except ValueError:
+                        current = self.robot.snapshot(False)
+                        if self.localization_unready(current):
+                            obs = current
+                            continue
+                        raise
                     identity = goal.get("goal_id")
                     self.update(
                         task, steps=task["steps"] + 1, goal_id=identity, phase="moving"

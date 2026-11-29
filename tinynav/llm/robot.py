@@ -26,6 +26,10 @@ class LiveRobot:
         self._tracked_id = None
         self.planner = PlannerClient(node)
         self.planner.on_status = self.on_status
+        from .recovery_runtime import NativeRecovery
+
+        self.recovery = NativeRecovery(node, self)
+        node.localization_recovery = self.recovery
         from nav_msgs.msg import Path
         from tinynav.llm.topics import PATH
 
@@ -184,7 +188,43 @@ class LiveRobot:
                 round(image_age, 2) if image_age is not None else None
             )
             result["image_base64"] = base64.b64encode(jpeg).decode() if jpeg else None
+        result["localization"] = self.localization_status()
+        result["operator_available"] = result["execution_available"]
+        if not self.recovery.translation_allowed():
+            result["execution_available"] = False
+            result["candidates"] = []
         return result
+
+    def localization_status(self):
+        return dict(
+            self.recovery.core.fields(),
+            current_operator_epoch=self.recovery.operator_epoch,
+            map_epoch_ack_ns=self.recovery.inputs.map_ack_ns,
+        )
+
+    def request_recovery(self, observation, cancel, direction=None, generation=None):
+        if cancel.is_set():
+            raise ValueError("Operator cancelled recovery")
+        if (
+            observation.get("localization", {}).get("current_operator_epoch")
+            != self.recovery.operator_epoch
+        ):
+            raise ValueError("Operator epoch changed; stale recovery ignored")
+        state = self.recovery.core.fields()
+        if (
+            state.get("phase") == "ready"
+            and state["health"]["stable"]
+            and generation is None
+        ):
+            return state
+        self.recovery.core.request(direction, generation)
+        return self.recovery.core.fields()
+
+    def cancel_recovery(self, operator=True):
+        if operator:
+            self.recovery.operator_changed()
+        else:
+            self.recovery.core.cancel()
 
     def recovery_candidates(self, observation, history, trail):
         with self.lock:
@@ -235,6 +275,21 @@ class LiveRobot:
             with self.node._llm_dispatch_lock:
                 if cancel.is_set():
                     raise ValueError("Navigation changed; stale target ignored")
+                if (
+                    hasattr(self, "recovery")
+                    and observation.get("localization", {}).get(
+                        "current_operator_epoch"
+                    )
+                    != self.recovery.operator_epoch
+                ):
+                    raise ValueError("Operator epoch changed; stale target ignored")
+                if (
+                    hasattr(self, "recovery")
+                    and not self.recovery.translation_allowed()
+                ):
+                    raise ValueError(
+                        "Localization is unverified; target held for recovery"
+                    )
                 if self.node.state not in ("idle", "navigation"):
                     raise ValueError(
                         "Cannot change target during recording or map building"

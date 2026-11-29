@@ -127,6 +127,9 @@ def navigation_command(fn):
     @wraps(fn)
     def synchronized(self, *args, **kwargs):
         with self._llm_dispatch_lock:
+            recovery=getattr(self,'localization_recovery',None)
+            if recovery:
+                recovery.operator_changed()
             return fn(self, *args, **kwargs)
     return synchronized
 
@@ -254,6 +257,9 @@ class BackendNode(Ros2NodeManager):
             self._battery = float(msg.data)
 
     def _set_nav_active(self, active: bool):
+        recovery=getattr(self,'localization_recovery',None)
+        if active and recovery and not recovery.translation_allowed():
+            active=False
         with self._lock:
             self._nav_active = bool(active)
         self._nav_active_pub.publish(Bool(data=bool(active)))

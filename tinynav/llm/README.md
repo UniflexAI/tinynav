@@ -160,3 +160,43 @@ original filter. Known dead-end endpoints are excluded from subsequent proposals
 If no checked ordinary/retreat path exists, the task enters `waiting_path`, shows
 **Task paused**, retains its objective, and asks for repositioning followed by a
 new request. It does not infer repeatedly from the same fresh wall view.
+
+
+## Localization recovery
+
+Localization faults hold translation and retain the task's original objective,
+ID and stage. The runtime checks odometry continuity, physically plausible motion,
+reported uncertainty and disagreement with an independent body-frame IMU. Fresh
+structured estimator quality is optional and missing quality remains unknown.
+A fresh pose stream is not proof of correct localization.
+
+A bounded observation can rotate at up to 0.22 rad/s, never translate, and requires
+both a level independent body IMU and fresh rotation-clearance evidence. Missing
+inputs cause a hold. Observe/verify/relocalize/restore phases appear in the existing
+Operate banner and conversation; no additional model process runs continuously.
+The model may suggest left/right/hold once per recovery, but cannot declare tracking
+healthy, choose velocities or bypass the guards.
+
+A continuous tracking interruption does not force map relocalization. A coordinate
+reset or detected drift clears the previous local goal and odometry fusion graph,
+while retaining the map destination. With Nav on, restoring execution requires a
+new map epoch acknowledgement and two consistent fresh map fixes paired with VIO.
+A late-starting map node publishes its initial epoch; unacknowledged invalidation
+is retried while recovery remains bounded. Ordinary navigation additionally needs
+a fresh replanned path before it is armed again.
+
+An AI task re-reads a fresh image and sends a new goal after recovery. A verified
+map transform reprojects its anchor and spatial memory. Without that transform,
+semantic search can re-anchor while discarding stale spatial coordinates; an
+original left/right task pauses for assistance. Persistent tracking failure also
+pauses, and operator Stop/Nav/mode changes fence late work.
+
+Simulation-only fault injection requires both `TINYNAV_RECOVERY_SIMULATION=1` and
+`TINYNAV_RECOVERY_FAULT_FILE`. `tests/office_recovery_sensors.py` provides independent
+simulation IMU and collision-volume rotation clearance. Explicit oracle map fixes
+are test fixtures, not evidence of successful image relocalization.
+`tests/office_llm_recovery_smoke.py` uses a temporary unselected loopback model
+profile and the real Office image/depth/planner flow; it must run only in the
+configured simulation domain. No user API settings or images belong in Git.
+Body-frame IMU and clearance adapters still need physical hardware validation;
+these injections do not reproduce real low-texture VIO behavior.

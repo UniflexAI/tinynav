@@ -407,7 +407,11 @@ class _AssistantBodyState extends State<_AssistantBody> {
                                       onPressed: c.clearError,
                                       icon: const Icon(Icons.close, size: 15))
                                 ]))),
-                      if (c.mission['id'] != null)
+                      if (navigationRecoveryBanner(c.observation) != null &&
+                          !c.missionActive && !'${c.mission['status']}'.startsWith('waiting_'))
+                        AssistantTaskStatus(task: navigationRecoveryBanner(c.observation)!, compact: short,
+                          connected: c.connected, onCancel: c.cancelMission)
+                      else if (c.mission['id'] != null)
                         AssistantTaskStatus(task: c.mission, localGoal: c.goal, compact: short,
                           connected: c.connected, onCancel: c.cancelMission),
                       Expanded(

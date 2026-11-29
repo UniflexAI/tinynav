@@ -23,6 +23,9 @@ class Robot:
             "image_base64": "fixture-image" if image else None,
         }
 
+    def cancel_recovery(self,operator=True):
+        self.recovery_cancelled=operator
+
     def goal(self):
         return dict(self.state)
 
