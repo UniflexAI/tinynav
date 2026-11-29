@@ -253,12 +253,13 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(contexts[0][0], "fixture-image")
         self.assertTrue(contexts[0][1]["attached"])
         self.assertIn('"attached": true', contexts[0][2])
-        self.assertIsNone(contexts[1][0])
-        self.assertFalse(contexts[1][1]["attached"])
-        self.assertFalse(contexts[1][1]["requested"])
+        self.assertEqual(contexts[1][0], "fixture-image")
+        self.assertTrue(contexts[1][1]["attached"])
+        self.assertTrue(contexts[1][1]["requested"])
         self.assertEqual(len(contexts), 2)
 
     def test_requested_but_missing_frame_is_not_reported_as_attached(self):
+        self.robot.state = {"active": True, "goal_id": "retained"}
         self.robot.snapshot = lambda _: {
             "id": "fresh",
             "candidates": [],
@@ -281,9 +282,22 @@ class EngineTests(unittest.TestCase):
         )
         self.assertTrue(result["image_missing"])
         self.assertFalse(result["image_attached"])
-        self.assertEqual(
-            contexts, [{"requested": True, "attached": False, "age_s": None}]
+        self.assertEqual(result["status"], "failed")
+        self.assertIn("No fresh camera", result["error"])
+        self.assertEqual(contexts, [])
+        self.assertFalse(self.robot.sent)
+        self.assertEqual(self.robot.goal()["goal_id"], "retained")
+
+    def test_non_vision_connection_cannot_silently_answer_without_camera(self):
+        profile = self.store.profile("test")
+        profile["vision"] = False
+        self.store.save_profile(profile)
+        result = wait(
+            self.engine, self.engine.submit("assistant", {"text": "What do you see?"})
         )
+        self.assertEqual(result["status"], "failed")
+        self.assertIn("vision-capable", result["error"])
+        self.assertFalse(self.calls)
 
     def test_connection_test_never_issues_movement(self):
         self.engine.call = lambda *_: "OK"

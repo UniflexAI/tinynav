@@ -88,6 +88,7 @@ class ProviderTests(unittest.TestCase):
         )
         self.assertEqual(body["question"], '"\\ ${not-code}')
         self.assertEqual(body["robot"], {"x": [1, 2]})
+        self.assertEqual(body["image"], "abc")
         self.assertEqual(providers.render("{{messages}}", {"messages": [1, 2]}), [1, 2])
         with self.assertRaises(ValueError):
             providers.render("{{unknown}}", {})
@@ -160,6 +161,20 @@ class ProviderTests(unittest.TestCase):
         p["request_template"]["auth"] = {"api_key": "secret"}
         with self.assertRaises(ValueError):
             providers.validate(p)
+
+    def test_custom_vision_request_cannot_omit_or_override_image(self):
+        p = self.profile("custom", "/custom")
+        for body in (
+            {"request_template": {"question": "{{prompt}}"}},
+            {"extra_body": {"image": None}},
+        ):
+            with self.subTest(body=body), self.assertRaises(providers.ProviderError):
+                providers.request(
+                    {**p, **body},
+                    [{"role": "user", "content": "Look"}],
+                    "system",
+                    "YWJj",
+                )
 
     def test_endpoint_suffix_preserves_gateway_query_parameters(self):
         for kind, suffix in [

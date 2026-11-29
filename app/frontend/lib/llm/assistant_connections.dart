@@ -37,7 +37,7 @@ class _ConnectionsState extends State<AssistantConnections> {
       _response = TextEditingController();
   String? _id, _notice;
   String _kind = 'openai', _tokenField = 'max_tokens', _customAuth = 'bearer';
-  bool _vision = true, _clear = false, _busy = false, _secret = true;
+  bool _clear = false, _busy = false, _secret = true;
   bool get _demo => _id == 'demo';
   AssistantClient get c => widget.client;
   String pretty(dynamic value) =>
@@ -68,7 +68,6 @@ class _ConnectionsState extends State<AssistantConnections> {
           'state': '{{state}}'
         });
     _response.text = '${p['response_path'] ?? 'result.answer'}';
-    _vision = p['vision'] != false;
     _clear = false;
     _tokenField = '${p['token_field'] ?? 'max_tokens'}';
     _customAuth = '${p['custom_auth'] ?? 'bearer'}';
@@ -138,7 +137,7 @@ class _ConnectionsState extends State<AssistantConnections> {
         'model': _model.text.trim(),
         'api_key': _key.text,
         'clear_api_key': _clear,
-        'vision': _vision,
+        'vision': true,
         'timeout_s': double.parse(_timeout.text),
         'max_tokens': int.parse(_tokens.text),
         'token_field': _tokenField,
@@ -266,14 +265,6 @@ class _ConnectionsState extends State<AssistantConnections> {
                                   onChanged: _busy || _demo
                                       ? null
                                       : (v) => setState(() => _clear = v!)),
-                              CheckboxListTile(
-                                  contentPadding: EdgeInsets.zero,
-                                  dense: true,
-                                  title: const Text('Model supports images'),
-                                  value: _vision,
-                                  onChanged: _busy || _demo
-                                      ? null
-                                      : (v) => setState(() => _vision = v!)),
                               Row(children: [
                                 Expanded(
                                     child: field('Timeout (seconds)', _timeout,

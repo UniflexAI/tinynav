@@ -235,6 +235,9 @@ void main() {
     await t.tap(find.byTooltip('Model connections'));
     await t.pumpAndSettle();
     expect(find.byType(AssistantConnections), findsOneWidget);
+    expect(find.text('Model supports images'), findsNothing);
+    expect(find.text('Image'), findsNothing);
+    expect(find.text('Image attached'), findsNothing);
     await close(t);
   });
   testWidgets('Enter sends once; Shift Enter and IME do not send', (t) async {
@@ -247,6 +250,8 @@ void main() {
       await t.pump(const Duration(milliseconds: 100));
     }
     expect(f.jobs.length, 1);
+    expect(f.jobs.values.single['image_attached'], isTrue);
+    expect(find.text('Image'), findsNothing);
     await t.enterText(input, 'draft');
     await t.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
     await t.sendKeyEvent(LogicalKeyboardKey.enter);

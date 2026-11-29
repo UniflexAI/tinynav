@@ -529,8 +529,6 @@ class _AssistantBodyState extends State<_AssistantBody> {
       if (c.chatJob != null && !c.busyChat)
         Wrap(spacing: 6, children: [
           chip(_status(c.chatJob!), color: _muted),
-          if (c.chatJob!['image_attached'] == true)
-            chip('Image attached', color: _muted, icon: Icons.image_outlined),
           if (c.chatJob!['image_missing'] == true)
             chip('No fresh frame', color: const Color(0xFFFFC478))
         ]),
@@ -622,35 +620,14 @@ class _AssistantBodyState extends State<_AssistantBody> {
                                   size: 19))))
                 ])),
             if (!veryShort)
-              Padding(
-                  padding: const EdgeInsets.only(top: 4),
-                  child: Row(children: [
-                    _check('Image', c.includeImage && c.vision,
-                        c.vision ? (v) => c.edit(image: v) : null),
-                    const Spacer(),
-                    const Flexible(
-                        child: Text(
-                            'Enter to send · Shift+Enter for a new line',
-                            textAlign: TextAlign.end,
-                            style: TextStyle(color: _muted, fontSize: 9)))
-                  ])),
+              const Padding(
+                  padding: EdgeInsets.only(top: 4),
+                  child: Align(
+                      alignment: Alignment.centerRight,
+                      child: Text('Enter to send · Shift+Enter for a new line',
+                          textAlign: TextAlign.end,
+                          style: TextStyle(color: _muted, fontSize: 9)))),
           ]));
-  Widget _check(String title, bool value, ValueChanged<bool>? changed) =>
-      InkWell(
-          onTap: changed == null ? null : () => changed(!value),
-          borderRadius: BorderRadius.circular(8),
-          child: Padding(
-              padding: const EdgeInsets.symmetric(vertical: 5, horizontal: 4),
-              child: Row(children: [
-                Icon(
-                    value
-                        ? Icons.check_box_rounded
-                        : Icons.check_box_outline_blank_rounded,
-                    size: 14,
-                    color: changed == null ? _muted : _mint),
-                const SizedBox(width: 4),
-                Text(title, style: const TextStyle(color: _muted, fontSize: 10))
-              ])));
   @override
   void dispose() {
     c.detach();

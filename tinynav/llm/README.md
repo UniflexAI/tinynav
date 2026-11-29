@@ -11,7 +11,12 @@ users can explicitly request another language.
 Use the connection dialog to select OpenAI-compatible Chat Completions, OpenAI
 Responses, Anthropic Messages, Gemini, or a custom JSON HTTP endpoint. Custom
 connections support headers, request templates and a response extraction path.
-Enable vision only for endpoints that accept images. A demo connection works
+Every assistant message requires a fresh camera image and a vision-capable endpoint.
+There is no attachment toggle or text-only fallback. Missing camera frames fail
+before inference without changing the current goal. Cancel target and native STOP
+remain available without a camera or model request. Custom templates must include
+`{{image_base64}}` or `{{image_data_url}}` in the request body. Connection tests
+remain text-only health checks. A demo connection works
 without credentials. Enter sends a message, Shift+Enter inserts a newline, and
 IME composition does not submit prematurely.
 

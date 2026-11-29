@@ -36,7 +36,6 @@ class AssistantClient extends ChangeNotifier {
       '${DateTime.now().microsecondsSinceEpoch}-${Random().nextInt(1 << 30)}';
   late String session;
   bool loading = true, connected = false, submitting = false;
-  bool includeImage = true;
   String chatDraft = '';
   String? error;
   Map<String, dynamic> config = {}, observation = {}, goal = {};
@@ -52,7 +51,6 @@ class AssistantClient extends ChangeNotifier {
   Map<String, dynamic> get profile =>
       profiles.firstWhere((p) => p['id'] == selected, orElse: () => {});
   bool get busyChat => assistantJobActive(chatJob);
-  bool get vision => profile['vision'] != false;
   static List<Map<String, dynamic>> _maps(dynamic value) => value is List
       ? [
           for (final x in value)
@@ -96,11 +94,6 @@ class AssistantClient extends ChangeNotifier {
     _notify();
   }
 
-  void edit({bool? image}) {
-    if (image != null) includeImage = image;
-    _notify();
-  }
-
   void draft(String value) {
     chatDraft = value;
   }
@@ -135,7 +128,6 @@ class AssistantClient extends ChangeNotifier {
       config = data[0];
       goal = data[3];
       messages = _maps(data[1]['messages']);
-      if (!vision) includeImage = false;
       final jobs = _maps(data[2]['jobs']);
       chatJob = jobs
           .where((j) =>
@@ -195,7 +187,7 @@ class AssistantClient extends ChangeNotifier {
         'text': text,
         'session_id': session,
         'profile_id': selected,
-        'include_image': includeImage && vision,
+        'include_image': true,
         'include_state': true,
       });
       if (_disposed) return false;
@@ -321,7 +313,6 @@ class AssistantClient extends ChangeNotifier {
     final value = await post('profiles/select', {'id': id});
     if (!_disposed) {
       config = value;
-      if (!vision) includeImage = false;
       _notify();
     }
   }
@@ -330,7 +321,6 @@ class AssistantClient extends ChangeNotifier {
     final value = await post('profiles/save', body);
     if (!_disposed) {
       config = value;
-      if (!vision) includeImage = false;
       _notify();
     }
   }

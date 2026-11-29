@@ -16,7 +16,7 @@ DEFAULTS = {
     "gemini": "https://generativelanguage.googleapis.com/v1beta",
 }
 MAX_RESPONSE = 4 * 1024 * 1024
-VARIABLE = re.compile(r"\{\{([a-z_]+)\}\}")
+VARIABLE = re.compile(r"\{\{([a-z_][a-z_0-9]*)\}\}")
 
 
 class ProviderError(ValueError):
@@ -292,6 +292,19 @@ def request(p, messages, system, image=None, context=None):
     ):
         raise ProviderError("Headers cannot contain newlines")
     body.update(p["extra_body"])
+    if image and kind == "custom":
+
+        def carries_image(value):
+            if isinstance(value, dict):
+                return any(carries_image(v) for v in value.values())
+            if isinstance(value, list):
+                return any(carries_image(v) for v in value)
+            return isinstance(value, str) and image in value
+
+        if not carries_image(body):
+            raise ProviderError(
+                "Custom vision requests must include {{image_base64}} or {{image_data_url}} in the request body"
+            )
     return url, headers, body
 
 

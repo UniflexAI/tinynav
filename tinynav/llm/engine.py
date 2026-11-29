@@ -80,7 +80,6 @@ class Engine:
                 self.run,
                 job,
                 profile,
-                bool(body.get("include_image", True)),
                 kind == "connection",
             )
             return self.public(job)
@@ -110,21 +109,28 @@ class Engine:
                 if job["status"] in ("queued", "running"):
                     job["_goal_cancel"].set()
 
-    def run(self, job, profile, image, connection):
+    def run(self, job, profile, connection):
         try:
             with self.lock:
                 if job["_cancel"].is_set():
                     return
                 job["status"] = "running"
-            obs = self.robot.snapshot(image and not connection)
+            obs = self.robot.snapshot(not connection)
             context = {k: v for k, v in obs.items() if k != "image_base64"}
             context["current_goal"] = self.robot.goal()
             job["image_attached"] = bool(obs.get("image_base64"))
-            job["image_missing"] = (
-                image and not connection and not job["image_attached"]
-            )
+            job["image_missing"] = not connection and not job["image_attached"]
+            if not connection:
+                if not job["image_attached"]:
+                    raise ValueError(
+                        "No fresh camera image available. Check the camera and try again."
+                    )
+                if not profile.get("vision", True):
+                    raise ValueError(
+                        "A vision-capable model connection is required. Choose a vision-capable model and save its connection again."
+                    )
             context["camera_image"] = {
-                "requested": image and not connection,
+                "requested": not connection,
                 "attached": job["image_attached"],
                 "age_s": obs.get("frame_age_s") if job["image_attached"] else None,
             }
