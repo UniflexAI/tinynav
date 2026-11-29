@@ -45,13 +45,14 @@ class Model(BaseHTTPRequestHandler):
         obs = json.loads(text.split("\nObservation: ", 1)[1])
         type(self).calls += 1
         task = "Navigate to the test destination" in text
+        question = "What can you see?" in text
         if task:
             type(self).task_calls += 1
         complete = task and type(self).task_calls >= 3
         decision = json.dumps(
             {
                 "observation_id": obs["id"],
-                "action": "wait" if complete else "move",
+                "action": "wait" if complete or question else "move",
                 "candidate_id": obs["candidates"][0]["id"]
                 if obs["candidates"]
                 else None,
@@ -107,6 +108,11 @@ def main():
             "api_key": "fixture-only",
         }
     )
+    launches = []
+    backend._launch_proc = lambda name, *a, **kw: (
+        launches.append(name) or type("TestProcess", (), {"poll": lambda _: None})()
+    )
+    backend._kill_proc = lambda _: None
     engine = Engine(store, robot)
     backend.llm_engine = engine
     pubs = [
@@ -187,12 +193,20 @@ def main():
             assert result["goal"]["goal_active"], result
             return result
 
-        request("plan-only")
-        until(lambda: counts["local"] > 0)
-        assert counts["controller"] == 0, counts
-        assert not backend._nav_active
-        with patch.object(backend, "_launch_proc", return_value=None):
-            backend.cmd_start_nav_nodes()
+        question = engine.submit(
+            "assistant", {"text": "What can you see?", "session_id": "question"}
+        )
+        until(lambda: engine.get(question["id"])["status"] not in ("queued", "running"))
+        assert engine.get(question["id"])["status"] == "completed"
+        assert not launches and backend._cmd_vel_proc is None
+        assert not backend._nav_nodes_running
+        request("independent")
+        until(lambda: counts["local"] > 0 and counts["controller"] > 0)
+        assert not backend._nav_nodes_running
+        assert backend._nav_active
+        assert launches == ["cmd_vel_control"], launches
+        backend.cmd_start_nav_nodes()
+        assert launches == ["cmd_vel_control", "map_node"], launches
         assert backend._nav_nodes_running
         assert robot.goal()["status"] == "cancelled" and not robot.goal()["active"]
         assert planner.target_pose is None
@@ -210,7 +224,9 @@ def main():
         until(lambda: not backend._nav_active)
         assert planner.target_pose is None
         time.sleep(0.5)
-        assert Model.calls == 2, Model.calls
+        assert Model.calls == 3, Model.calls
+        backend.cmd_stop_nav_nodes()
+        assert not backend._nav_nodes_running
         engine.missions.interval = 0.3
         engine.missions.goal_timeout = 10.0
         task_job = engine.submit(
@@ -242,13 +258,16 @@ def main():
         assert len(seen) == 2, seen
         assert not backend._nav_active and not robot.goal().get("active")
         time.sleep(0.5)
-        assert Model.calls == 6 and Model.task_calls == 4, Model.calls
+        assert Model.calls == 7 and Model.task_calls == 4, Model.calls
         print(
             "NATIVE_SMOKE_PASS="
             + json.dumps(
                 {
                     "model_calls": Model.calls,
-                    "plan_only_isolated": True,
+                    "independent_navigation": True,
+                    "shared_controller": True,
+                    "question_starts_no_controller": True,
+                    "task_without_nav": not backend._nav_nodes_running,
                     "navigation_replaced": True,
                     "nav_on_cancelled_ai": True,
                     "measured_arrival": True,

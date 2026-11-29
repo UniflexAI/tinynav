@@ -45,9 +45,11 @@ can continue while a task is running. At most two model HTTP requests run at onc
 A visible object or reached destination must be confirmed by two fresh camera
 frames, with explicit visual evidence. The robot holds position during confirmation.
 This is model-based confirmation, not an independently verified object detector.
-Tasks need navigation enabled to move; with Nav off or paused, a local target is
-only a preview and no automatic movement loop runs. Enable Nav and resend the
-task to start it. An already-visible find task can confirm without moving.
+Tasks work with Nav on or off. With Nav off, an explicit movement request starts
+only the shared local motion controller, leaving map navigation off. With Nav on,
+it reuses that same controller and replaces the native route. Ordinary questions
+never start a controller. Paused/unavailable motion holds the task; resume and
+resend it. An already-visible find task can confirm without moving.
 Service restart cancels tasks; tasks are not automatically resumed.
 Connection tests never issue targets.
 
@@ -67,11 +69,16 @@ cancellation, replacement, or invalid sensor/frame/planner state. A returned pat
 is not arrival. A blocked target remains pending. The acknowledgement timeout
 only bounds waiting for the initial planner response.
 
-With navigation nodes disabled, paths are published only to `/llm/trajectory`,
-not the controller's `/planning/trajectory_path`. The main map displays this
-local plan and target. With navigation nodes enabled, an explicit movement
-request clears the original waypoint queue and replaces its destination. The
-old route does not resume. Arrival or cancellation disarms navigation and sends
+AI movement targets publish local feedback on `/llm/trajectory` and executable
+paths on `/planning/trajectory_path`, independently of `map_node`. Low-level
+plan-only protocol callers may still submit `navigation:false` for isolated
+previews. The main map displays the target and path. With Nav enabled an explicit
+movement request clears the original waypoint queue and replaces its destination;
+the old route does not resume. Starting Nav cancels the old AI task but reuses an
+already-running controller. Stopping Nav tears down that shared controller and
+cancels old work; a new AI request can start local-only control again. An idle
+controller may remain resident after completion, with `/nav/active` false; it does
+not imply Nav/map navigation is enabled. Arrival or cancellation disarms navigation and sends
 zero velocity. The language model never runs in the planning callback.
 
 Turning Nav ON cancels pending model requests and confirms cancellation of the

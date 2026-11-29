@@ -361,8 +361,10 @@ class _AssistantBodyState extends State<_AssistantBody> {
                               chip(
                                   c.observation['device']?['navNodesRunning'] ==
                                           true
-                                      ? 'Navigation control active'
-                                      : 'Planning only',
+                                      ? 'Nav linked'
+                                      : c.observation['execution_available'] == true
+                                          ? 'Independent AI navigation'
+                                          : 'Motion paused or unavailable',
                                   color: _muted)
                             ])),
                       if (c.loading)

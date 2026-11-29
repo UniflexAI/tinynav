@@ -228,7 +228,7 @@ class BackendNode(Ros2NodeManager):
         # Path to the last successfully verified bag (after stop + ros2 bag info check)
         self._last_verified_bag: str | None = None
 
-        # Nav nodes (map_node + cmd_vel_control) managed independently of _stop_all
+        # Map navigation shares cmd_vel_control with independent AI local goals.
         self._nav_nodes_running: bool = False
         self._map_node_proc: subprocess.Popen | None = None
         self._cmd_vel_proc: subprocess.Popen | None = None
@@ -803,6 +803,23 @@ class BackendNode(Ros2NodeManager):
     # Nav nodes toggle                                                     #
     # ------------------------------------------------------------------ #
 
+    def ensure_motion_control(self):
+        """Share one controller between map navigation and independent AI goals.
+
+        Called under _llm_dispatch_lock; starting the process never arms motion.
+        """
+        if self._cmd_vel_proc is not None and self._cmd_vel_proc.poll() is None:
+            return
+        self._set_nav_active(False)
+        self._pause_pub.publish(Bool(data=self._nav_paused))
+        env = os.environ.copy()
+        env['PYTHONPATH'] = _VENV_SITE + ':' + env.get('PYTHONPATH', '')
+        self._cmd_vel_proc = self._launch_proc(
+            'cmd_vel_control',
+            ['uv', 'run', 'python', '/tinynav/tinynav/platforms/cmd_vel_control.py'],
+            env=env,
+        )
+
     @navigation_command
     def cmd_start_nav_nodes(self):
         if self._nav_nodes_running:
@@ -822,11 +839,7 @@ class BackendNode(Ros2NodeManager):
             ],
             env=_env,
         )
-        self._cmd_vel_proc = self._launch_proc(
-            'cmd_vel_control',
-            ['uv', 'run', 'python', '/tinynav/tinynav/platforms/cmd_vel_control.py'],
-            env=_env,
-        )
+        self.ensure_motion_control()
         with self._lock:
             self._nav_nodes_running = True
         self.get_logger().info('Nav nodes started')
@@ -1087,7 +1100,7 @@ class BackendNode(Ros2NodeManager):
         return True
 
     def prepare_llm_target(self):
-        """Replace the native waypoint queue, keeping the existing nav processes."""
+        """Clear the native waypoint queue and disarm before an AI local target."""
         self._set_nav_active(False)
         self.publish_cmd_vel(0.,0.,0.)
         self._cmd_pois_pub.publish(String(data='{}'))

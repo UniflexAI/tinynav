@@ -304,7 +304,7 @@ class EngineTests(unittest.TestCase):
         self.assertIn("vision-capable", result["error"])
         self.assertFalse(self.calls)
 
-    def test_explicit_task_is_registered_as_preview_without_background_inference_when_nav_off(
+    def test_explicit_task_waits_without_background_inference_when_motion_unavailable(
         self,
     ):
         self.engine.call = lambda p, m, s, i, c: json.dumps(
@@ -322,7 +322,7 @@ class EngineTests(unittest.TestCase):
         )
         self.assertEqual(result["status"], "completed")
         task = self.engine.missions.public()
-        self.assertEqual(task["status"], "waiting_navigation")
+        self.assertEqual(task["status"], "waiting_motion")
         self.assertEqual(task["calls"], 1)
         self.assertEqual(result["mission_id"], task["id"])
         self.engine.cancel_requests()

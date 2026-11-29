@@ -125,10 +125,10 @@ class MissionTests(unittest.TestCase):
         self.assertEqual(len(self.calls), 1)
         self.assertEqual(self.robot.holds, 2)
 
-    def test_nav_off_keeps_one_preview_and_makes_no_background_calls(self):
+    def test_unavailable_motion_keeps_one_preview_and_makes_no_background_calls(self):
         self.manager()
         state = self.start(execution=False)
-        self.assertEqual(state["status"], "waiting_navigation")
+        self.assertEqual(state["status"], "waiting_motion")
         self.assertFalse(state["active"])
         self.assertIsNone(self.m.thread)
         self.assertFalse(self.calls)

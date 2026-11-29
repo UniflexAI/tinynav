@@ -141,8 +141,12 @@ class LiveRobot:
             "pose": None,
             "candidates": [],
             "execution_available": bool(
-                status.get("navNodesRunning") and not status.get("navPaused")
+                status.get("rawState", "idle") in ("idle", "navigation")
+                and not status.get("navPaused")
             ),
+            "execution_mode": "nav_linked"
+            if status.get("navNodesRunning")
+            else "local",
             "planner_available": bool(self.planner and self.planner.available()),
         }
         if pose is not None:
@@ -229,6 +233,10 @@ class LiveRobot:
                     raise ValueError(
                         "Cannot change target during recording or map building"
                     )
+                if self.node._nav_paused:
+                    raise ValueError(
+                        "Motion is paused; resume before sending a movement task"
+                    )
                 if self.planner.goal().get("active"):
                     self.planner.cancel_active()
                 boundary = self.planner.goal().get("boundary_ns", 0)
@@ -247,7 +255,8 @@ class LiveRobot:
                 target = target_for(action, observation, current, grid)
                 target["observed_ns"] = current.get("observed_ns")
                 self.node.prepare_llm_target()
-                target["navigation"] = bool(self.node._nav_nodes_running)
+                self.node.ensure_motion_control()
+                target["navigation"] = True
             result = self.planner.plan(target, cancel, resume, on_update=on_update)
             with self.node._llm_dispatch_lock:
                 if cancel.is_set():

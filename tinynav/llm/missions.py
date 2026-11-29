@@ -43,7 +43,7 @@ class Missions:
     def cancel(self, reason="Task cancelled"):
         with self.lock:
             task = self.current
-            if task and task["status"] in ("running", "waiting_navigation"):
+            if task and task["status"] in ("running", "waiting_motion"):
                 task["_cancel"].set()
                 task.update(
                     status="cancelled",
@@ -85,9 +85,9 @@ class Missions:
             decision.get("mission") or {}
         ).get("complete"):
             task.update(
-                status="waiting_navigation",
+                status="waiting_motion",
                 phase="stopped",
-                message="Navigation is off or paused. Enable Nav, then send the task again.",
+                message="Motion is paused or unavailable. Resume motion, then send the task again.",
             )
             return self.public()
         self.thread = threading.Thread(
@@ -206,9 +206,9 @@ class Missions:
                 if not obs.get("execution_available") and not complete:
                     self.update(
                         task,
-                        status="waiting_navigation",
+                        status="waiting_motion",
                         phase="stopped",
-                        message="Navigation is off or paused. Enable Nav, then send the task again.",
+                        message="Motion is paused or unavailable. Resume motion, then send the task again.",
                     )
                     return
                 if task["calls"] >= self.max_calls:

@@ -1449,7 +1449,9 @@ class _PauseButtonState extends ConsumerState<_PauseButton> {
   Widget build(BuildContext context) {
     final status = widget.statusAsync.valueOrNull;
     final running = status?.navNodesRunning ?? false;
-    if (!running) return const SizedBox.shrink();
+    if (!running && status?.navStatus != 'navigating' && !(status?.navPaused ?? false)) {
+      return const SizedBox.shrink();
+    }
 
     final paused = status?.navPaused ?? false;
     return FilledButton.icon(
