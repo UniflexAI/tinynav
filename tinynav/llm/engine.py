@@ -1,15 +1,18 @@
-"""One model call per message; persistent goals belong to the native planner."""
+"""Visual conversation and bounded tasks; persistent goals belong to planning."""
 
 import concurrent.futures
 import copy
 import json
+import re
 import threading
 import time
 import uuid
 from . import providers
+from .missions import Missions
 
 SYSTEM = """You are TinyNav's visual navigation assistant. Reply in English unless the user explicitly requests another language.
-Return one JSON object: {"observation_id":"current id","action":"wait|move|stop","candidate_id":"candidate id","reason":"short reason","reply":"natural response"}.
+Return one JSON object: {"observation_id":"current id","action":"wait|move|stop","candidate_id":"candidate id","reason":"short reason","reply":"natural response", "mission":{"kind":"none|navigate|find","complete":false,"evidence":"current visual evidence"}}.
+For explicit requests to navigate to a place or find an object, set mission.kind to navigate or find; these are ongoing tasks across short local goals. For ordinary questions and single local steps use none. Set mission.complete=true only when the requested destination is reached or object is visibly found, use action=wait and provide concrete current visual evidence. Completion requires a second fresh-image confirmation. Never declare a task complete merely because a local path/goal was returned. When task_context is present, continue its original objective; task_context.outcome explains the previous local step. If the route is blocked or uncertain use wait and explain; never invent candidates or spin in place.
 Use wait for ordinary questions; it MUST NOT change a current goal. Only explicit requests to go somewhere may use move. Choose an existing candidate; never invent coordinates. Stop cancels the current owned goal.
 If navigation is already active, an explicit movement request REPLACES its current destination and clears the old waypoint queue; the old route will not resume. Explain the replacement. Otherwise only local planning runs; do not claim the robot moved.
 Candidate corridors are only local obstacle checks, not proof of an exit or safe terrain. If no credible candidate exists, wait and explain. Arrival is measured by the planner, never inferred from a returned path.
@@ -27,6 +30,131 @@ class Engine:
         )
         self.slots = threading.BoundedSemaphore(2)
         self.jobs = {}
+        self.missions = Missions(robot, self._mission_decide, self._mission_finished)
+
+    @staticmethod
+    def _task_request(text):
+        text = text.strip().lower()
+        if re.match(r"^(what|where|why|how|which|when|is|are|do|does|did|who)\b", text):
+            return False
+        return any(
+            phrase in text
+            for phrase in (
+                "navigate",
+                "navigation",
+                "nav ",
+                "find ",
+                "search for",
+                "look for",
+                "go to",
+                "go out",
+                "go beside",
+                "take me",
+                "guide me",
+                "lead me",
+                "get out",
+                "exit ",
+                "walk to",
+                "bring me",
+                "\u5bfc\u822a",
+                "\u5e26\u6211",
+                "\u627e",
+                "\u8d70\u51fa",
+                "\u53bb",
+            )
+        )
+
+    @staticmethod
+    def _parse(reply, obs):
+        raw = reply.strip()
+        if raw.startswith("```"):
+            raw = raw.split("\n", 1)[1].rsplit("```", 1)[0]
+        action = json.loads(raw)
+        if (
+            not isinstance(action, dict)
+            or action.get("observation_id") != obs["id"]
+            or action.get("action") not in ("move", "wait", "stop")
+        ):
+            raise ValueError("Invalid or stale model decision")
+        mission = action.get("mission") or {}
+        if not isinstance(mission, dict) or mission.get("kind", "none") not in (
+            "none",
+            "navigate",
+            "find",
+        ):
+            raise ValueError("Invalid visual task decision")
+        if mission.get("complete") is True and (
+            action["action"] != "wait" or not str(mission.get("evidence", "")).strip()
+        ):
+            raise ValueError(
+                "Visual completion requires wait and current image evidence"
+            )
+        action["reply"] = str(action.get("reply") or action.get("reason") or "")[:8000]
+        action["reason"] = str(action.get("reason", ""))[:600]
+        if mission:
+            mission["evidence"] = str(mission.get("evidence", ""))[:1000]
+        return action
+
+    @staticmethod
+    def _clean(text, profile):
+        for secret in [
+            profile.get("api_key", ""),
+            *profile.get("headers", {}).values(),
+        ]:
+            if secret and "{{" not in secret:
+                text = text.replace(secret, "[redacted]")
+        return text
+
+    def _mission_decide(self, task, obs, outcome):
+        profile = task["_profile"]
+        if not profile.get("vision", True):
+            raise ValueError("A vision-capable model is required")
+        context = {k: v for k, v in obs.items() if k != "image_base64"}
+        context.update(
+            current_goal=self.robot.goal(),
+            camera_image={
+                "requested": True,
+                "attached": True,
+                "age_s": obs.get("frame_age_s"),
+            },
+            task_context={
+                "objective": task["objective"],
+                "kind": task["kind"],
+                "outcome": outcome,
+                "steps": task["steps"],
+                "calls": task["calls"],
+            },
+        )
+        messages = [
+            {
+                "role": "user",
+                "content": task["objective"] + "\nObservation: " + json.dumps(context),
+            }
+        ]
+        while not task["_cancel"].is_set():
+            if self.slots.acquire(timeout=0.2):
+                break
+        else:
+            raise ValueError("Task cancelled")
+        try:
+            reply = self.call(profile, messages, SYSTEM, obs["image_base64"], context)
+            action = self._parse(self._clean(reply, profile), obs)
+            if (action.get("mission") or {}).get("kind") != task["kind"]:
+                raise ValueError("Model changed the ongoing task kind; task stopped")
+            return action
+        finally:
+            self.slots.release()
+
+    def _mission_finished(self, task, message):
+        self.store.append(
+            task["session_id"], "assistant", self._clean(message, task["_profile"])
+        )
+
+    def cancel_mission(self):
+        task = self.missions.cancel()
+        if task.get("goal_id"):
+            self.robot.cancel_goal(task["goal_id"])
+        return self.missions.public()
 
     def public(self, job):
         with self.lock:
@@ -99,12 +227,14 @@ class Engine:
 
     def cancel_requests(self):
         with self.lock:
+            self.missions.cancel("Nav enabled or operator took control")
             for job in self.jobs.values():
                 if job["status"] in ("queued", "running"):
                     self.control(job["id"], "cancel")
 
     def invalidate_navigation(self):
         with self.lock:
+            self.missions.cancel("Operator changed navigation")
             for job in self.jobs.values():
                 if job["status"] in ("queued", "running"):
                     job["_goal_cancel"].set()
@@ -118,6 +248,7 @@ class Engine:
             obs = self.robot.snapshot(not connection)
             context = {k: v for k, v in obs.items() if k != "image_base64"}
             context["current_goal"] = self.robot.goal()
+            context["active_task"] = self.missions.public()
             job["image_attached"] = bool(obs.get("image_base64"))
             job["image_missing"] = not connection and not job["image_attached"]
             if not connection:
@@ -177,16 +308,26 @@ class Engine:
             if connection:
                 result = reply
             else:
-                raw = reply.strip()
-                if raw.startswith("```"):
-                    raw = raw.split("\n", 1)[1].rsplit("```", 1)[0]
-                action = json.loads(raw)
-                if (
-                    not isinstance(action, dict)
-                    or action.get("observation_id") != obs["id"]
-                    or action.get("action") not in ("move", "wait", "stop")
+                action = self._parse(reply, obs)
+                if action["action"] == "move" and re.match(
+                    r"^(what|where|why|how|which|when|is|are|do|does|did|who)\b",
+                    job["text"].strip().lower(),
                 ):
-                    raise ValueError("Invalid or stale model decision")
+                    raise ValueError(
+                        "A question cannot issue a movement target; send an explicit navigation request"
+                    )
+                mission_kind = (action.get("mission") or {}).get("kind", "none")
+                is_task = (
+                    mission_kind in ("navigate", "find")
+                    and self._task_request(job["text"])
+                    and action["action"] != "stop"
+                )
+                if is_task or action["action"] in ("move", "stop"):
+                    self.cancel_mission()
+                if is_task and action["action"] == "wait":
+                    if job["_goal_cancel"].is_set():
+                        raise ValueError("Navigation changed; stale task ignored")
+                    self.robot.hold(job["_goal_cancel"])
                 result = str(action.get("reply") or action.get("reason") or "")[:8000]
                 if action["action"] == "move":
                     if action.get("candidate_id") not in {
@@ -226,6 +367,18 @@ class Engine:
                     self.store.append(job["session_id"], "user", job["text"])
                     self.store.append(job["session_id"], "assistant", result)
                 job["result"], job["status"] = result, "completed"
+                if not connection and is_task and not job["_goal_cancel"].is_set():
+                    mission = self.missions.start(
+                        job["text"],
+                        mission_kind,
+                        profile,
+                        job["session_id"],
+                        action,
+                        obs,
+                        job.get("goal"),
+                        job["_goal_cancel"],
+                    )
+                    job["mission_id"] = mission.get("id")
         except Exception as exc:
             message = (
                 str(exc)
@@ -245,6 +398,7 @@ class Engine:
             self.slots.release()
 
     def close(self):
+        self.missions.close()
         with self.lock:
             for job in self.jobs.values():
                 if job["status"] in ("queued", "running"):

@@ -17,7 +17,8 @@ before inference without changing the current goal. Cancel target and native STO
 remain available without a camera or model request. Custom templates must include
 `{{image_base64}}` or `{{image_data_url}}` in the request body. Connection tests
 remain text-only health checks. A demo connection works
-without credentials. Enter sends a message, Shift+Enter inserts a newline, and
+without credentials; it produces one local suggestion rather than an ongoing task.
+Enter sends a message, Shift+Enter inserts a newline, and
 IME composition does not submit prematurely.
 
 `TINYNAV_LLM_DATA_DIR` defaults to `~/.local/share/tinynav/llm`. Profiles and text
@@ -28,10 +29,27 @@ provider receives the requested image, observation and conversation context.
 Use a trusted local network: the existing native backend does not authenticate
 clients, including clients that can edit connections or issue navigation commands.
 
-Each submitted message makes one model request. Goal polling, planner updates,
-and arrival never trigger inference. The engine accepts at most two simultaneous
-requests and serializes movement handoffs. An ordinary question preserves the
-current goal. Connection tests never issue targets.
+Ordinary questions make one model request and preserve the current goal.
+Explicit requests such as "Navigate out of the room" or "Find the red cup" may
+start an ongoing visual task. A compact task card reports progress and allows
+cancellation; there is still one composer, with no separate task tab.
+
+Tasks re-observe after each measured local arrival, after 5 seconds of blockage,
+or after a 25-second local-target timeout. Calls are at least 3 seconds apart,
+with a maximum of 20 decisions or 10 minutes per task. Three attempts without
+progress stop the task. Camera loss, planner ownership changes, native manual
+commands (including joystick takeover/STOP) and Nav ON cancel execution; late model replies cannot restart it.
+A new explicit movement/task replaces the previous AI task. Ordinary conversation
+can continue while a task is running. At most two model HTTP requests run at once.
+
+A visible object or reached destination must be confirmed by two fresh camera
+frames, with explicit visual evidence. The robot holds position during confirmation.
+This is model-based confirmation, not an independently verified object detector.
+Tasks need navigation enabled to move; with Nav off or paused, a local target is
+only a preview and no automatic movement loop runs. Enable Nav and resend the
+task to start it. An already-visible find task can confirm without moving.
+Service restart cancels tasks; tasks are not automatically resumed.
+Connection tests never issue targets.
 
 ## Planning and navigation
 
@@ -40,7 +58,7 @@ it cannot supply arbitrary coordinates or velocities. Candidates use a conservat
 0.5 m clearance corridor. The target is revalidated after the model response;
 stale poses, changed frames, unavailable candidates and new obstacles fail closed.
 These are local obstacle checks, not a guarantee of traversable terrain or an
-ability to find and exit an arbitrary room in one request.
+guarantee that an arbitrary destination or object can be found autonomously.
 
 The resident `PlanningNode` owns each accepted target. There is no default
 30-second target lifetime. A completed model request leaves its target active
@@ -66,7 +84,8 @@ computer, set `TINYNAV_NO_CHASSIS=1` to skip automatic chassis driver startup.
 
 ## Layout and protocol
 
-- `api.py`, `engine.py`: native `/llm` HTTP endpoints and bounded one-shot jobs.
+- `api.py`, `engine.py`: native `/llm` endpoints, conversation and task handoff.
+- `missions.py`: bounded, event-driven visual navigation/find tasks.
 - `providers.py`, `store.py`: transport adapters and private profile/history storage.
 - `robot.py`, `client.py`: live observations, target validation and ROS handoff.
 - `planning.py`, `goals.py`: planner ownership, feedback and measured arrival.
@@ -74,7 +93,8 @@ computer, set `TINYNAV_NO_CHASSIS=1` to skip automatic chassis driver startup.
 
 The backend exposes `/llm/config`, `/llm/history`, `/llm/observation`, `/llm/goal`,
 `/llm/messages`, `/llm/connection/test`, `/llm/profiles/{save,select,delete}`,
-`/llm/jobs/{id}` and `/llm/jobs/{id}/cancel`, plus `/llm/goal/cancel`.
+`/llm/jobs/{id}` and `/llm/jobs/{id}/cancel`, plus `/llm/goal/cancel`,
+`/llm/mission` and `/llm/mission/cancel`.
 ROS commands use `/llm/target`, feedback `/llm/status`, and local paths
 `/llm/trajectory`. Ownership is `native_llm`; `navigation` explicitly selects
 controller-path publication. Existing non-LLM topics and JIT kernels are retained.

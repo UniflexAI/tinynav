@@ -38,7 +38,8 @@ class AssistantClient extends ChangeNotifier {
   bool loading = true, connected = false, submitting = false;
   String chatDraft = '';
   String? error;
-  Map<String, dynamic> config = {}, observation = {}, goal = {};
+  Map<String, dynamic> config = {}, observation = {}, goal = {}, mission = {};
+  bool get missionActive => mission['active'] == true;
   bool get goalActive => goal['active'] == true;
   List<Map<String, dynamic>> messages = [];
   Map<String, dynamic>? chatJob;
@@ -122,11 +123,13 @@ class AssistantClient extends ChangeNotifier {
         get('config'),
         get('history', query: {'session': session}),
         get('jobs'),
-        get('goal')
+        get('goal'),
+        get('mission')
       ]);
       if (_disposed || generation != _generation) return;
       config = data[0];
       goal = data[3];
+      mission = data[4];
       messages = _maps(data[1]['messages']);
       final jobs = _maps(data[2]['jobs']);
       chatJob = jobs
@@ -161,6 +164,8 @@ class AssistantClient extends ChangeNotifier {
       final value = await get('observation');
       if (!_disposed) {
         observation = value;
+        mission = await get('mission');
+        _schedulePoll();
         connected = true;
       }
     } catch (_) {
@@ -208,6 +213,17 @@ class AssistantClient extends ChangeNotifier {
     }
   }
 
+  Future<void> cancelMission() async {
+    try {
+      mission = await post('mission/cancel');
+      goal = await get('goal');
+      _schedulePoll();
+      _notify();
+    } catch (e) {
+      reportError(e);
+    }
+  }
+
   Future<void> cancelGoal() async {
     try {
       final value = await post('goal/cancel');
@@ -222,7 +238,7 @@ class AssistantClient extends ChangeNotifier {
 
   void _schedulePoll() {
     if (_disposed) return;
-    if (busyChat || goalActive) {
+    if (busyChat || goalActive || missionActive) {
       _pollTimer ??= Timer.periodic(
           const Duration(milliseconds: 850), (_) => refreshJobs());
     } else {
@@ -265,6 +281,7 @@ class AssistantClient extends ChangeNotifier {
         if (value['error'] != null) error = '${value['error']}';
       }
       goal = await get('goal');
+      mission = await get('mission');
       connected = true;
     } catch (e) {
       if (!_disposed) {

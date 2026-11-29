@@ -113,15 +113,29 @@ class HandoffTests(unittest.TestCase):
     def test_nav_on_api_reports_unconfirmed_cancel_as_conflict(self):
         from fastapi import HTTPException
         from app.backend.routers import nav
+
         node = NS(_nav_nodes_running=False)
+
         def unconfirmed():
             raise ValueError("Cancellation not confirmed")
+
         node.cmd_start_nav_nodes = unconfirmed
         with patch.object(nav, "_require_node", return_value=node):
             with self.assertRaises(HTTPException) as caught:
                 nav.nav_nodes_enable()
         self.assertEqual(caught.exception.status_code, 409)
         self.assertIn("Cancellation not confirmed", caught.exception.detail)
+
+    def test_joystick_takeover_disarms_task_before_publishing_manual_velocity(self):
+        node, calls = self.node()
+        node.llm_robot = NS(goal=lambda: {"active": True})
+        node.llm_engine = NS(missions=NS(public=lambda: {"active": True}))
+        node.cancel_llm_target = lambda: calls.append(("cancel_ai", None))
+        BackendNode.cmd_teleop(node, 0.2, 0.0, 0.0)
+        self.assertEqual(calls[:2], [("active", False), ("velocity", (0.0, 0.0, 0.0))])
+        self.assertEqual(
+            calls[-2:], [("cancel_ai", None), ("velocity", (0.2, 0.0, 0.0))]
+        )
 
     def test_repeated_old_terminal_feedback_cannot_erase_a_new_manual_goal(self):
         node, _ = self.node()

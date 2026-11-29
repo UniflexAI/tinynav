@@ -77,21 +77,25 @@ class LiveRobot:
             setattr(self, name, msg)
             setattr(self, name + "_at", time.monotonic())
 
-    def jpeg(self):
+    def visual_ready(self):
+        with self.lock:
+            return self.frame is not None and time.monotonic() - self.frame_at <= 3.0
+
+    def _jpeg_frame(self):
         import cv2
         import numpy as np
 
         with self.lock:
-            frame, at = self.frame, self.frame_at
+            frame, at, stamp = self.frame, self.frame_at, self.stamps.get("frame")
         if frame is None or time.monotonic() - at > 3:
-            return None
+            return None, None, None
         image = (
             cv2.imdecode(np.frombuffer(frame.data, dtype=np.uint8), cv2.IMREAD_COLOR)
             if hasattr(frame, "format")
             else self.bridge.imgmsg_to_cv2(frame, desired_encoding="bgr8")
         )
         if image is None:
-            return None
+            return None, None, None
         h, w = image.shape[:2]
         if max(w, h) > 768:
             image = cv2.resize(
@@ -102,7 +106,11 @@ class LiveRobot:
                 ),
             )
         ok, data = cv2.imencode(".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, 75])
-        return data.tobytes() if ok else None
+        stamp_ns = stamp[0] * 10**9 + stamp[1] if stamp else None
+        return (data.tobytes() if ok else None), stamp_ns, time.monotonic() - at
+
+    def jpeg(self):
+        return self._jpeg_frame()[0]
 
     def snapshot(self, include_image=False):
         now = time.monotonic()
@@ -132,7 +140,9 @@ class LiveRobot:
             **ages,
             "pose": None,
             "candidates": [],
-            "execution_available": bool(status.get("navNodesRunning")),
+            "execution_available": bool(
+                status.get("navNodesRunning") and not status.get("navPaused")
+            ),
             "planner_available": bool(self.planner and self.planner.available()),
         }
         if pose is not None:
@@ -157,8 +167,17 @@ class LiveRobot:
                 and grid.header.frame_id == pose.header.frame_id
             ):
                 result["candidates"] = candidates(result["pose"], grid)
+        with self.lock:
+            image_stamp = self.stamps.get("frame")
+        result["image_stamp_ns"] = (
+            (image_stamp[0] * 10**9 + image_stamp[1]) if image_stamp else None
+        )
         if include_image:
-            jpeg = self.jpeg()
+            jpeg, image_stamp, image_age = self._jpeg_frame()
+            result["image_stamp_ns"] = image_stamp
+            result["frame_age_s"] = (
+                round(image_age, 2) if image_age is not None else None
+            )
             result["image_base64"] = base64.b64encode(jpeg).decode() if jpeg else None
         return result
 
@@ -185,10 +204,18 @@ class LiveRobot:
                 else {"active": False}
             )
 
+    def hold(self, cancel):
+        with self.node._llm_dispatch_lock:
+            if cancel.is_set():
+                raise ValueError("Navigation changed; stale task ignored")
+            self.node.prepare_llm_target()
+            if self.planner:
+                self.planner.cancel_active()
+
     def plan(self, action, observation, cancel, resume, on_update=None):
         from tinynav.llm.client import target_for
 
-        if not self._target_lock.acquire(blocking=False):
+        if not self._target_lock.acquire(timeout=2.0):
             raise ValueError("Another navigation request is being handed to planning")
         try:
             current = self.snapshot(False)

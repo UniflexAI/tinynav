@@ -44,6 +44,13 @@ class ApiTests(unittest.TestCase):
         self.assertFalse(result.json()["active"])
         self.assertFalse(self.engine.jobs)
 
+    def test_mission_status_and_cancel_do_not_invoke_a_model(self):
+        self.assertFalse(self.client.get("/llm/mission").json()["active"])
+        self.assertEqual(
+            self.client.post("/llm/mission/cancel", json={}).status_code, 200
+        )
+        self.assertFalse(self.engine.jobs)
+
     def test_saved_secret_is_device_local(self):
         result = self.client.post(
             "/llm/profiles/save",

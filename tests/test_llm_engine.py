@@ -26,6 +26,11 @@ class Robot:
     def goal(self):
         return dict(self.state)
 
+    def hold(self, cancel):
+        if cancel.is_set():
+            raise ValueError("Cancelled")
+        self.cancel_goal()
+
     def plan(self, action, obs, cancel, resume):
         self.sent.append(action)
         self.state = {"active": True, "status": "planned", "goal_id": "native-goal"}
@@ -298,6 +303,106 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(result["status"], "failed")
         self.assertIn("vision-capable", result["error"])
         self.assertFalse(self.calls)
+
+    def test_explicit_task_is_registered_as_preview_without_background_inference_when_nav_off(
+        self,
+    ):
+        self.engine.call = lambda p, m, s, i, c: json.dumps(
+            {
+                "observation_id": c["id"],
+                "action": "move",
+                "candidate_id": "forward",
+                "reply": "Next step",
+                "mission": {"kind": "navigate", "complete": False},
+            }
+        )
+        result = wait(
+            self.engine,
+            self.engine.submit("assistant", {"text": "Navigate out of the room"}),
+        )
+        self.assertEqual(result["status"], "completed")
+        task = self.engine.missions.public()
+        self.assertEqual(task["status"], "waiting_navigation")
+        self.assertEqual(task["calls"], 1)
+        self.assertEqual(result["mission_id"], task["id"])
+        self.engine.cancel_requests()
+        self.assertEqual(self.engine.missions.public()["status"], "cancelled")
+
+    def test_ordinary_question_cannot_start_an_autonomous_task_or_move(self):
+        self.engine.call = lambda p, m, s, i, c: json.dumps(
+            {
+                "observation_id": c["id"],
+                "action": "wait",
+                "reply": "A room",
+                "mission": {"kind": "find", "complete": False},
+            }
+        )
+        result = wait(
+            self.engine, self.engine.submit("assistant", {"text": "What do you see?"})
+        )
+        self.assertEqual(result["status"], "completed")
+        self.assertFalse(self.engine.missions.public()["active"])
+        self.assertFalse(self.robot.sent)
+        self.action = "move"
+        self.engine.call = lambda p, m, s, i, c: json.dumps(
+            {"observation_id": c["id"], "action": "move", "candidate_id": "forward"}
+        )
+        result = wait(
+            self.engine, self.engine.submit("assistant", {"text": "Where is the exit?"})
+        )
+        self.assertEqual(result["status"], "failed")
+        self.assertFalse(self.robot.sent)
+
+    def test_visible_find_task_gets_two_fresh_images_and_can_still_chat_while_running(
+        self,
+    ):
+        frames = [0]
+        original = self.robot.snapshot
+
+        def snapshot(image=False):
+            frames[0] += 1
+            return {**original(image), "image_stamp_ns": frames[0]}
+
+        self.robot.snapshot = snapshot
+        self.engine.missions.interval = 0.08
+
+        def call(p, m, s, i, c):
+            if "Find the bed" in m[-1]["content"]:
+                return json.dumps(
+                    {
+                        "observation_id": c["id"],
+                        "action": "wait",
+                        "reply": "Bed visible",
+                        "mission": {
+                            "kind": "find",
+                            "complete": True,
+                            "evidence": "Bed with blue cover visible",
+                        },
+                    }
+                )
+            return json.dumps(
+                {"observation_id": c["id"], "action": "wait", "reply": "A room"}
+            )
+
+        self.engine.call = call
+        job = wait(
+            self.engine,
+            self.engine.submit(
+                "assistant", {"text": "Find the bed", "session_id": "shared"}
+            ),
+        )
+        self.assertEqual(job["status"], "completed")
+        chat = wait(
+            self.engine,
+            self.engine.submit(
+                "assistant", {"text": "What do you see?", "session_id": "shared"}
+            ),
+        )
+        self.assertEqual(chat["status"], "completed")
+        self.engine.missions.thread.join(2)
+        self.assertEqual(self.engine.missions.public()["status"], "completed")
+        self.assertEqual(self.engine.missions.public()["calls"], 2)
+        self.assertFalse(self.robot.sent)
 
     def test_connection_test_never_issues_movement(self):
         self.engine.call = lambda *_: "OK"

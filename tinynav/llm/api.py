@@ -25,6 +25,8 @@ def get(path: str, request: Request):
                     request.query_params.get("session", "default")[:100]
                 )
             }
+        if path == "mission":
+            return app.engine.missions.public()
         if path == "goal":
             return app.robot.goal()
         if path == "observation":
@@ -70,7 +72,10 @@ def post(path: str, request: Request, body: dict = Body(default={})):
                     "include_image": False,
                 },
             )
+        if path == "mission/cancel":
+            return app.engine.cancel_mission()
         if path == "goal/cancel":
+            app.engine.missions.cancel("Target cancelled")
             return app.robot.cancel_goal()
         parts = path.split("/")
         if len(parts) == 3 and parts[0] == "jobs":

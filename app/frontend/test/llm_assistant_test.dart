@@ -18,7 +18,7 @@ class Fixture implements HttpClientAdapter {
   final histories = <String, List<Map<String, dynamic>>>{};
   bool finish = true, offline = false, missingJob = false;
   String selected = 'cloud';
-  Map<String, dynamic> goal = {};
+  Map<String, dynamic> goal = {}, mission = {};
 
   Completer<void>? postGate;
   Map<String, dynamic> get config => {
@@ -56,7 +56,11 @@ class Fixture implements HttpClientAdapter {
         body = o.data is Map ? o.data as Map : {};
     dynamic value = <String, dynamic>{};
     int code = 200;
-    if (path == 'goal')
+    if (path == 'mission')
+      value = mission;
+    else if (path == 'mission/cancel')
+      value = mission = {...mission, 'active': false, 'status': 'cancelled'};
+    else if (path == 'goal')
       value = goal;
     else if (path == 'goal/cancel')
       value = goal = {...goal, 'active': false, 'status': 'cancelled'};
@@ -166,7 +170,18 @@ class Fixture implements HttpClientAdapter {
 void main() {
   test('native API stores no key and goal polling does not invoke inference',
       () async {
-    final f = Fixture()..goal = {'active': true, 'status': 'planned'};
+    final f = Fixture()
+      ..goal = {'active': true, 'status': 'planned'}
+      ..mission = {
+        'id': 'task',
+        'active': true,
+        'kind': 'navigate',
+        'status': 'running',
+        'phase': 'moving',
+        'steps': 2,
+        'calls': 3,
+        'message': 'Approaching the doorway'
+      };
     final c = AssistantClient(f.dio());
     addTearDown(c.dispose);
     await c.load();
@@ -273,7 +288,17 @@ void main() {
     testWidgets('native compact active target fits $example', (t) async {
       final f = Fixture()
         ..finish = false
-        ..goal = {'active': true, 'status': 'planned'};
+        ..goal = {'active': true, 'status': 'planned'}
+        ..mission = {
+          'id': 'task',
+          'active': true,
+          'kind': 'navigate',
+          'status': 'running',
+          'phase': 'moving',
+          'steps': 2,
+          'calls': 3,
+          'message': 'Approaching the doorway'
+        };
       await pump(t, f, size: example.$1, keyboard: example.$2);
       await t.enterText(
           find.byKey(const ValueKey('assistant-input')), 'a question');
@@ -283,6 +308,9 @@ void main() {
         await t.pump(const Duration(milliseconds: 100));
       }
       expect(find.byKey(const ValueKey('assistant-cancel-goal')).hitTestable(),
+          findsOneWidget);
+      expect(
+          find.byKey(const ValueKey('assistant-cancel-mission')).hitTestable(),
           findsOneWidget);
       expect(t.takeException(), isNull);
       await close(t);

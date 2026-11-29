@@ -36,6 +36,7 @@ def until(check, seconds=45):
 
 class Model(BaseHTTPRequestHandler):
     calls = 0
+    task_calls = 0
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -43,12 +44,27 @@ class Model(BaseHTTPRequestHandler):
         text = content if isinstance(content, str) else content[0]["text"]
         obs = json.loads(text.split("\nObservation: ", 1)[1])
         type(self).calls += 1
+        task = "Navigate to the test destination" in text
+        if task:
+            type(self).task_calls += 1
+        complete = task and type(self).task_calls >= 3
         decision = json.dumps(
             {
                 "observation_id": obs["id"],
-                "action": "move",
-                "candidate_id": obs["candidates"][0]["id"],
-                "reply": "Go to the local point.",
+                "action": "wait" if complete else "move",
+                "candidate_id": obs["candidates"][0]["id"]
+                if obs["candidates"]
+                else None,
+                "reply": "Destination visible"
+                if complete
+                else "Go to the local point.",
+                "mission": {
+                    "kind": "navigate" if task else "none",
+                    "complete": complete,
+                    "evidence": "Test destination visible in current synthetic frame"
+                    if complete
+                    else "",
+                },
             }
         )
         data = json.dumps({"choices": [{"message": {"content": decision}}]}).encode()
@@ -195,6 +211,38 @@ def main():
         assert planner.target_pose is None
         time.sleep(0.5)
         assert Model.calls == 2, Model.calls
+        engine.missions.interval = 0.3
+        engine.missions.goal_timeout = 10.0
+        task_job = engine.submit(
+            "assistant",
+            {"text": "Navigate to the test destination", "session_id": "loop"},
+        )
+        until(lambda: engine.get(task_job["id"])["status"] not in ("queued", "running"))
+        assert engine.get(task_job["id"])["status"] == "completed", engine.get(
+            task_job["id"]
+        )
+        seen = set()
+
+        def task_done():
+            task = engine.missions.public()
+            goal = robot.goal()
+            if (
+                goal.get("active")
+                and goal.get("status") == "planned"
+                and goal["id"] not in seen
+            ):
+                seen.add(goal["id"])
+                position[:] = [goal["target"][k] for k in ("x", "y", "z")]
+            if task.get("status") in ("failed", "cancelled"):
+                raise AssertionError(task)
+            return task if task.get("status") == "completed" else None
+
+        task_state = until(task_done)
+        assert task_state["calls"] == 4 and task_state["steps"] == 2, task_state
+        assert len(seen) == 2, seen
+        assert not backend._nav_active and not robot.goal().get("active")
+        time.sleep(0.5)
+        assert Model.calls == 6 and Model.task_calls == 4, Model.calls
         print(
             "NATIVE_SMOKE_PASS="
             + json.dumps(
@@ -204,6 +252,9 @@ def main():
                     "navigation_replaced": True,
                     "nav_on_cancelled_ai": True,
                     "measured_arrival": True,
+                    "task_local_goals": len(seen),
+                    "task_decisions": task_state["calls"],
+                    "two_frame_completion": True,
                     "channels": counts,
                 }
             ),

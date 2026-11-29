@@ -1,0 +1,206 @@
+import threading
+import unittest
+from tinynav.llm.missions import Missions
+
+
+def decision(complete=False, action="wait"):
+    return {
+        "action": action,
+        "candidate_id": "forward",
+        "reply": "Observed the destination",
+        "mission": {
+            "kind": "navigate",
+            "complete": complete,
+            "evidence": "Destination visible in the current image" if complete else "",
+        },
+    }
+
+
+class Robot:
+    def __init__(self):
+        self.state = {"id": "initial", "status": "arrived", "active": False}
+        self.frames = 1
+        self.image = "fixture"
+        self.camera = True
+        self.sent, self.cancelled = [], []
+        self.holds = 0
+
+    def snapshot(self, image=False):
+        self.frames += 1
+        return {
+            "id": str(self.frames),
+            "image_base64": self.image,
+            "image_stamp_ns": self.frames,
+            "execution_available": True,
+        }
+
+    def visual_ready(self):
+        return self.camera
+
+    def goal(self):
+        return dict(self.state)
+
+    def cancel_goal(self, identity=None):
+        self.cancelled.append(identity)
+        if identity is None or identity == self.state["id"]:
+            self.state.update(status="cancelled", active=False)
+        return self.goal()
+
+    def hold(self, cancel):
+        if cancel.is_set():
+            raise ValueError("Cancelled")
+        self.holds += 1
+
+    def plan(self, action, obs, cancel, resume):
+        if cancel.is_set():
+            raise ValueError("Cancelled")
+        identity = str(len(self.sent) + 1)
+        self.sent.append(action)
+        self.state = {"id": identity, "status": "arrived", "active": False}
+        return {"goal_id": identity, "goal_active": False, "status": "arrived"}
+
+
+class MissionTests(unittest.TestCase):
+    def manager(self, replies=None, **kw):
+        self.robot, self.calls, self.finished = Robot(), [], []
+        replies = iter(replies or [decision(True), decision(True)])
+
+        def decide(task, obs, outcome):
+            self.calls.append((obs, outcome))
+            return next(replies)
+
+        self.m = Missions(
+            self.robot,
+            decide,
+            lambda *v: self.finished.append(v),
+            interval=0.01,
+            goal_timeout=0.05,
+            blocked_timeout=0.02,
+            max_calls=kw.get("max_calls", 10),
+            duration=kw.get("duration", 2),
+        )
+        return self.m
+
+    def start(self, first=None, execution=True, goal=True):
+        return self.m.start(
+            "Navigate out of this room",
+            "navigate",
+            {},
+            "session",
+            first or decision(action="move"),
+            {"execution_available": execution, "image_stamp_ns": 1},
+            {"goal_id": "initial"} if goal else None,
+            threading.Event(),
+        )
+
+    def done(self):
+        self.m.thread.join(2)
+        self.assertFalse(self.m.thread.is_alive())
+        return self.m.public()
+
+    def tearDown(self):
+        if hasattr(self, "m"):
+            self.m.close()
+            if self.m.thread:
+                self.m.thread.join(2)
+
+    def test_local_arrivals_trigger_new_steps_then_two_image_completion(self):
+        self.manager([decision(action="move"), decision(True), decision(True)])
+        self.start()
+        state = self.done()
+        self.assertEqual(state["status"], "completed")
+        self.assertEqual(state["calls"], 4)
+        self.assertEqual(state["steps"], 2)
+        self.assertEqual(
+            [o for _, o in self.calls], ["arrived", "arrived", "confirm_completion"]
+        )
+        self.assertEqual(len(self.robot.sent), 1)
+        self.assertEqual(len(self.finished), 1)
+
+    def test_finding_visible_object_stops_and_confirms_with_new_image_without_nav(self):
+        self.manager([decision(True)])
+        self.start(decision(True), execution=False, goal=False)
+        self.assertEqual(self.done()["status"], "completed")
+        self.assertFalse(self.robot.sent)
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(self.robot.holds, 2)
+
+    def test_nav_off_keeps_one_preview_and_makes_no_background_calls(self):
+        self.manager()
+        state = self.start(execution=False)
+        self.assertEqual(state["status"], "waiting_navigation")
+        self.assertFalse(state["active"])
+        self.assertIsNone(self.m.thread)
+        self.assertFalse(self.calls)
+        self.assertFalse(self.robot.cancelled)
+
+    def test_blocked_and_no_progress_stop_after_bounded_attempts(self):
+        self.manager([decision(), decision()])
+        self.robot.state.update(status="blocked", active=True)
+        self.start()
+        state = self.done()
+        self.assertEqual(state["status"], "failed")
+        self.assertIn("No progress", state["message"])
+        self.assertEqual(len(self.calls), 2)
+        self.assertIn("initial", self.robot.cancelled)
+
+    def test_goal_timeout_is_a_redecision_event_and_budget_stops_calls(self):
+        self.manager(max_calls=1)
+        self.robot.state.update(status="planned", active=True)
+        self.start()
+        state = self.done()
+        self.assertEqual(state["status"], "failed")
+        self.assertIn("decision limit", state["message"])
+        self.assertFalse(self.calls)
+        self.assertIn("initial", self.robot.cancelled)
+
+    def test_camera_loss_stops_movement_and_cancels_owned_target(self):
+        self.manager()
+        self.robot.state.update(status="planned", active=True)
+        self.robot.camera = False
+        self.start()
+        self.assertIn("Camera became stale", self.done()["message"])
+        self.assertIn("initial", self.robot.cancelled)
+        self.assertFalse(self.calls)
+
+    def test_same_frame_cannot_confirm_completion_twice(self):
+        self.manager()
+        self.robot.snapshot = lambda _: {"image_base64": "fixture", "image_stamp_ns": 1}
+        self.start(decision(True), goal=False)
+        self.assertIn("did not advance", self.done()["message"])
+        self.assertFalse(self.calls)
+        self.assertFalse(self.finished)
+
+    def test_operator_cancellation_discards_late_decision(self):
+        self.manager()
+        entered, release = threading.Event(), threading.Event()
+
+        def delayed(*_):
+            entered.set()
+            release.wait(1)
+            return decision(action="move")
+
+        self.m.decide = delayed
+        self.start()
+        self.assertTrue(entered.wait(1))
+        self.m.cancel("Manual takeover")
+        release.set()
+        state = self.done()
+        self.assertEqual(state["status"], "cancelled")
+        self.assertFalse(self.robot.sent)
+        self.assertFalse(self.finished)
+
+    def test_deadline_stops_task_without_unbounded_polling(self):
+        self.manager(duration=0.025)
+        self.robot.state.update(status="planned", active=True)
+        self.start()
+        self.assertIn("time limit", self.done()["message"])
+        self.assertFalse(self.calls)
+
+    def test_foreign_goal_ends_task_without_cancelling_new_owner(self):
+        self.manager()
+        self.robot.state["id"] = "manual"
+        self.start()
+        self.assertIn("ownership changed", self.done()["message"])
+        self.assertEqual(self.robot.state["id"], "manual")
+        self.assertEqual(self.robot.state["status"], "arrived")

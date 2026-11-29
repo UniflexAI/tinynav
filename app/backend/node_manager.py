@@ -1205,7 +1205,20 @@ class BackendNode(Ros2NodeManager):
             self._nav_paused = False
         self._pause_pub.publish(Bool(data=False))
 
+    @navigation_command
+    def cmd_teleop(self, vx, vy, wz):
+        robot = getattr(self, 'llm_robot', None)
+        engine = getattr(self, 'llm_engine', None)
+        owned = bool(robot and robot.goal().get('active'))
+        task_active = bool(engine and engine.missions.public().get('active'))
+        if owned or task_active:
+            self.prepare_llm_target()
+        self.cancel_llm_target()
+        self.publish_cmd_vel(vx, vy, wz)
+
+    @navigation_command
     def cmd_action(self, action: str):
+        self.cancel_llm_target()
         self._action_pub.publish(String(data=f'play {action}'))
 
     def publish_cmd_vel(self, linear_x: float, linear_y: float, angular_z: float):
