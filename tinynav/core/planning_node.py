@@ -677,12 +677,16 @@ ARRIVE_TICK_S = 0.1
 CLEARANCE_M = 2.0
 #: Rows this close to the fastest count as equally fast; the least motion among them wins.
 TIE_S = 0.15
-#: `--map-only` (pilot-nav.json's `local_map`: pilot runs it to show the local map while
-#: nav is off): the occupancy grid, the ESDF and the obstacle mask as ever, from at most
-#: one frame every MAP_ONLY_PERIOD_S, and no goal -- no target, stop pose or route is
-#: subscribed, so no trajectory is generated or goes out. The controller is not run beside
-#: it; this is what keeps a map-only planner from ever having a plan for one.
+#: `--map-only` (pilot-nav.json's `local_map`): pilot keeps this planner resident across
+#: nav on and off. It starts map only: the occupancy grid, the ESDF and the obstacle mask
+#: as ever, from at most one frame every MAP_ONLY_PERIOD_S, and no goal -- what comes for
+#: one (target, stop pose, route, POI change) is held, not taken, so no trajectory is
+#: generated or goes out. MAP_ONLY_TOPIC (latched, pilot's nav server) switches it: false
+#: once nav's processes run on top of it -- the controller among them -- and it takes what
+#: it held and plans as ever, grid and ESDF kept; true again once they stopped, and it
+#: drops its goal. Started without it, the topic is not read: the planner is nav's, as before.
 MAP_ONLY_ARG = '--map-only'
+MAP_ONLY_TOPIC = '/planning/map_only'
 MAP_ONLY_PERIOD_S = 0.2
 #: Taken a little early: a 10 Hz camera's every other frame, whose stamps jitter, is 5 Hz.
 MAP_ONLY_SLACK_S = 0.02
@@ -1002,12 +1006,18 @@ class PlanningNode(Node):
 
     def __init__(self, node_name='planning_node', map_only=None):
         super().__init__(node_name)
-        #: MAP_ONLY_ARG: the map without a goal. None reads the command line.
+        #: MAP_ONLY_ARG: the map without a goal, until MAP_ONLY_TOPIC says nav runs. None
+        #: reads the command line. `_resident`: started so, it reads the topic.
         self._map_only = (MAP_ONLY_ARG in sys.argv) if map_only is None else bool(map_only)
+        self._resident = self._map_only
         self._map_only_last = None
+        #: What came for a goal while map only, in order, the latest of each kind:
+        #: taken when nav's processes run (`_on_map_only`).
+        self._held_goal = {}
         if self._map_only:
             self.get_logger().info(f'Map only: no target, stop pose or route; a frame '
-                                   f'every {MAP_ONLY_PERIOD_S:.1f} s at most')
+                                   f'every {MAP_ONLY_PERIOD_S:.1f} s at most, until '
+                                   f'{MAP_ONLY_TOPIC} says nav runs')
         cf, cr, ch = ROBOT_CONFIG.collision_footprint()
         self.get_logger().info(
             f"Robot: {ROBOT_CONFIG.name} (footprint fwd/rear/half-w "
@@ -1133,19 +1143,19 @@ class PlanningNode(Node):
         self._last_yaw = 0.0  # its first step's world yaw rate
         self._turn_heading = None  # world heading the last choice turns to, if a turn row
 
-        if not self._map_only:
-            self.create_subscription(Odometry, '/control/target_pose', self.target_pose_callback, 10)
+        self.create_subscription(Odometry, '/control/target_pose',
+                                 self._goal_gate('target', self.target_pose_callback), 10)
         self.target_pose = None
 
-        self.poi_change_sub = (None if self._map_only else self.create_subscription(
-            Odometry, "/mapping/poi_change", self.poi_change_callback, 10))
+        self.poi_change_sub = self.create_subscription(
+            Odometry, "/mapping/poi_change", self._goal_gate('poi_change', self.poi_change_callback), 10)
 
         # map_node's global plan already avoids static obstacles by construction --
         # DWA scoring below just needs it as two queryable maps (build_route_fields).
         self._tf_buffer = Buffer()
         self._tf_listener = TransformListener(self._tf_buffer, self)
-        self.global_route_sub = None if self._map_only else self.create_subscription(
-            Path, '/mapping/global_plan', self._on_global_route, 1
+        self.global_route_sub = self.create_subscription(
+            Path, '/mapping/global_plan', self._goal_gate('route', self._on_global_route), 1
         )
         self._global_route_map_xy = None
         # The last metres of route, where the target is the goal rather than a carrot.
@@ -1197,8 +1207,13 @@ class PlanningNode(Node):
         # map_node's stop pose: where the strict-follow check ends (route_blocked_ahead).
         self._stop_xy = None
         self._stop_stamp_ns = None
-        if not self._map_only:
-            self.create_subscription(Odometry, '/control/stop_pose', self.stop_pose_callback, 10)
+        self.create_subscription(Odometry, '/control/stop_pose',
+                                 self._goal_gate('stop', self.stop_pose_callback), 10)
+        if self._resident:
+            self.create_subscription(
+                Bool, MAP_ONLY_TOPIC, self._on_map_only,
+                QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL,
+                           reliability=ReliabilityPolicy.RELIABLE))
 
         # The loaded map's footprint_scale, a factor per direction (the pilot plugin
         # `footprint`, which pilot-nav.json's planner.footprint_scale capability gates),
@@ -1327,6 +1342,49 @@ class PlanningNode(Node):
             return float(np.clip(self._speed_cap,
                                  self._vx_min, self._vx_hard_max))
         return self._vx_max
+
+    def _goal_gate(self, kind, callback):
+        """`callback` as it is for nav's planner; for the resident one, what comes while
+        map only is held, the latest of each kind in the order they came."""
+        if not self._resident:
+            return callback
+
+        def gated(msg):
+            if self._map_only:
+                self._held_goal.pop(kind, None)
+                self._held_goal[kind] = (callback, msg)
+                return
+            callback(msg)
+        return gated
+
+    def _on_map_only(self, msg):
+        """MAP_ONLY_TOPIC: nav's processes run on top of this planner (false) or not."""
+        on = bool(msg.data)
+        if on == self._map_only:
+            return
+        self._map_only = on
+        self._map_only_last = None
+        if on:
+            self._held_goal.clear()
+            self._drop_goal()
+            self.get_logger().info('Map only: nav stopped -- the goal dropped, the map kept')
+            return
+        held, self._held_goal = list(self._held_goal.values()), {}
+        for callback, m in held:
+            callback(m)
+        self.get_logger().info(f'Planning: nav runs -- {len(held)} goal message(s) held '
+                               f'while map only taken, the map kept')
+
+    def _drop_goal(self):
+        """Map only again: no target, route or stop pose, and nothing of the last
+        choice -- the next drive starts from rest."""
+        self.target_pose = None
+        self._global_route_map_xy = None
+        self._stop_xy = None
+        self._stop_stamp_ns = None
+        self.last_param = (0.0, 0.0)
+        self._last_yaw = 0.0
+        self._turn_heading = None
 
     def poi_change_callback(self, msg):
         self.target_pose = None
