@@ -3,12 +3,12 @@ import shelve
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
 
 import numpy as np
 
-import pytest
-
-from tinynav.core.map_store import decode_depth, drop_patch_tokens, encode_depth, half_descriptors
+from tinynav.core.build_map_node import TinyNavDB
+from tool.slim_map import half_descriptors
 
 TOOL = os.path.join(os.path.dirname(__file__), '..', 'tool', 'slim_map.py')
 
@@ -29,28 +29,56 @@ def _superpoint(rng, n=32):
 
 def test_depth_on_a_mm_grid_comes_back_bit_identical():
     depth = _looper_depth(np.random.default_rng(0))
-    stored = encode_depth(depth)
+    stored = TinyNavDB.encode_depth(depth)
     assert stored.dtype == np.uint16 and stored.nbytes * 2 == depth.nbytes
-    decoded = decode_depth(stored)
+    decoded = TinyNavDB.decode_depth(stored)
     assert decoded.dtype == np.float32
     assert np.array_equal(decoded, depth)
 
 
 def test_other_depth_within_half_a_millimetre():
     depth = np.random.default_rng(1).uniform(0.2, 30.0, size=(48, 64)).astype(np.float32)
-    assert np.abs(decode_depth(encode_depth(depth)) - depth).max() <= 0.0005 + 1e-6
+    assert np.abs(TinyNavDB.decode_depth(TinyNavDB.encode_depth(depth)) - depth).max() <= 0.0005 + 1e-6
 
 
 def test_unusable_depth_is_stored_as_none():
     depth = np.array([[np.nan, np.inf, -np.inf], [0.0, -1.0, 70.0], [65.535, 65.536, 1.0]], dtype=np.float32)
-    decoded = decode_depth(encode_depth(depth))
+    decoded = TinyNavDB.decode_depth(TinyNavDB.encode_depth(depth))
     expected = np.array([[0, 0, 0], [0, 0, 0], [65.535, 0, 1.0]], dtype=np.float32)
     np.testing.assert_allclose(decoded, expected, atol=1e-6)
 
 
 def test_float32_depth_of_an_older_map_comes_back_as_it_is():
     depth = np.random.default_rng(2).uniform(0.2, 30.0, size=(4, 4)).astype(np.float32)
-    assert decode_depth(depth) is depth
+    with tempfile.TemporaryDirectory() as directory:
+        path = os.path.join(directory, 'depths')
+        with shelve.open(path) as raw:
+            raw['1'] = depth
+        db = TinyNavDB(directory, is_scratch=False)
+        try:
+            db.set_entry(1, embedding=np.ones(1), features={})
+            restored, *_ = db.get_depth_embedding_features_images(1)
+            np.testing.assert_array_equal(restored, depth)
+            db.set_entry(2, depth=depth)
+        finally:
+            db.close()
+        with shelve.open(path, flag='r') as raw:
+            assert raw['2'].dtype == np.uint16
+            np.testing.assert_array_equal(raw['2'], TinyNavDB.encode_depth(depth))
+
+
+def test_db_stores_the_descriptor_dtype_returned_by_the_model():
+    with tempfile.TemporaryDirectory() as directory:
+        db = TinyNavDB(directory, save_rgb=False)
+        values = np.array([0.5, -0.25], dtype=np.float32)
+        for key, dtype in enumerate((np.float32, np.float16)):
+            db.set_entry(key, features={'descps': values.astype(dtype)})
+        db.close()
+        with shelve.open(os.path.join(directory, 'features'), flag='r') as raw:
+            for key, dtype in enumerate((np.float32, np.float16)):
+                descps = raw[str(key)]['descps']
+                assert descps.dtype == dtype
+                np.testing.assert_array_equal(descps, values)
 
 
 def test_descriptors_exact_in_fp16_are_halved():
@@ -104,7 +132,7 @@ def test_slim_map_rewrites_a_map_and_keeps_what_it_holds():
             assert sorted(d.keys()) == sorted(depths)
             for key, depth in depths.items():
                 assert d[key].dtype == np.uint16
-                assert np.array_equal(decode_depth(d[key]), depth)
+                assert np.array_equal(TinyNavDB.decode_depth(d[key]), depth)
         with shelve.open(os.path.join(map_dir, 'features'), flag='r') as f:
             for key, original in features.items():
                 stored = f[key]
@@ -119,20 +147,31 @@ def test_slim_map_rewrites_a_map_and_keeps_what_it_holds():
         assert {f: os.path.getmtime(os.path.join(map_dir, f)) for f in os.listdir(map_dir)} == written
 
 
-def test_drop_patch_tokens_deletes_the_shelf_and_nothing_else():
-    with tempfile.TemporaryDirectory() as map_dir:
-        for name in ('patch_tokens.db', 'patch_tokens', 'patch_tokens.dat', 'patch_tokens.dir',
-                     'features.db', 'patch_tokens_notes.txt'):
-            with open(os.path.join(map_dir, name), 'wb') as f:
-                f.write(b'x' * 10)
-        assert drop_patch_tokens(map_dir) == 40
-        assert sorted(os.listdir(map_dir)) == ['features.db', 'patch_tokens_notes.txt']
-        assert drop_patch_tokens(map_dir) == 0
-
-
-def _db(map_dir, **kwargs):
-    build_map_node = pytest.importorskip('tinynav.core.build_map_node')
-    return build_map_node.TinyNavDB(map_dir, **kwargs)
+def test_discard_patch_tokens_survives_reopening():
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory)
+        tokens = np.ones((2, 4), dtype=np.float32)
+        writer = TinyNavDB(directory)
+        writer.set_entry(1, patch_tokens=tokens)
+        writer.close()
+        reader = TinyNavDB(directory, is_scratch=False)
+        np.testing.assert_array_equal(reader.patch_tokens[1], tokens)
+        unrelated = path / 'patch_tokens.notes'
+        unrelated.touch()
+        assert reader.discard_patch_tokens() > 0
+        assert reader.discard_patch_tokens() == 0
+        reader.close()
+        reopened = TinyNavDB(directory, is_scratch=False)
+        assert 1 not in reopened.patch_tokens
+        assert reopened.patch_tokens.keys() == []
+        reopened.close()
+        assert list(path.glob('patch_tokens*')) == [unrelated]
+        backfill = TinyNavDB(directory, is_scratch=False)
+        backfill.set_entry(2, patch_tokens=tokens)
+        backfill.close()
+        reader = TinyNavDB(directory, is_scratch=False)
+        np.testing.assert_array_equal(reader.patch_tokens[2], tokens)
+        reader.close()
 
 
 def test_a_map_built_without_rgb_has_no_rgb_video():
@@ -140,7 +179,7 @@ def test_a_map_built_without_rgb_has_no_rgb_video():
     with tempfile.TemporaryDirectory() as map_dir:
         stale = os.path.join(map_dir, 'rgb_images_db')
         os.makedirs(stale)
-        db = _db(map_dir, save_rgb=False)
+        db = TinyNavDB(map_dir, save_rgb=False)
         db.set_entry(1, rgb_image=frame, infra1_image=frame[..., 0])
         db.close()
         assert not os.path.exists(stale)
@@ -149,7 +188,7 @@ def test_a_map_built_without_rgb_has_no_rgb_video():
 def test_a_map_built_with_rgb_keeps_it():
     frame = np.zeros((8, 8, 3), dtype=np.uint8)
     with tempfile.TemporaryDirectory() as map_dir:
-        db = _db(map_dir, save_rgb=True)
+        db = TinyNavDB(map_dir, save_rgb=True)
         db.set_entry(1, rgb_image=frame)
         db.close()
         assert os.path.exists(os.path.join(map_dir, 'rgb_images_db', 'video.mp4'))
@@ -157,10 +196,16 @@ def test_a_map_built_with_rgb_keeps_it():
 
 def test_a_map_without_rgb_opens_for_reading():
     with tempfile.TemporaryDirectory() as map_dir:
-        _db(map_dir, save_rgb=False).close()
-        reader = _db(map_dir, is_scratch=False)
-        assert reader.rgb_video_db.ts_to_idx == {}
+        writer = TinyNavDB(map_dir, save_rgb=False)
+        depth = _looper_depth(np.random.default_rng(7))
+        writer.set_entry(1, depth=depth, embedding=np.ones(8), features={})
+        writer.close()
+        reader = TinyNavDB(map_dir, is_scratch=False)
+        stored_depth, _, _, rgb_loader, _ = reader.get_depth_embedding_features_images(1)
+        np.testing.assert_array_equal(stored_depth, depth)
+        assert rgb_loader() is None
         reader.close()
+        assert not os.path.exists(os.path.join(map_dir, "rgb_images_db"))
 
 
 if __name__ == '__main__':
