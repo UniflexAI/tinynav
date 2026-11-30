@@ -12,6 +12,7 @@ import 'package:web_socket_channel/web_socket_channel.dart';
 
 import '../core/models.dart';
 import '../core/providers.dart';
+import '../llm/operate_assistant.dart';
 import 'esdf_colormap_layer.dart';
 import 'local_voxel_painter.dart';
 import 'map_painter.dart';
@@ -135,8 +136,9 @@ class _OperateTabState extends ConsumerState<OperateTab> {
     final isNavigating = status?.rawState == 'navigation';
     final np = isNavigating ? ref.watch(navProgressStreamProvider).valueOrNull : null;
 
-    return Column(
+    return OperateAssistantWorkspace(child: Column(
       children: [
+        const Align(alignment: Alignment.centerRight, child: OperateAssistantToggle(large: true)),
         // ── Camera (1/4) ──────────────────────────────────────────────
         const Expanded(flex: 2, child: _CameraPanel()),
         const Divider(height: 1, thickness: 1, color: Color(0xFFE0E0E0)),
@@ -264,7 +266,7 @@ class _OperateTabState extends ConsumerState<OperateTab> {
           ),
         ),
       ],
-    );
+    ));
   }
 }
 
@@ -1447,7 +1449,9 @@ class _PauseButtonState extends ConsumerState<_PauseButton> {
   Widget build(BuildContext context) {
     final status = widget.statusAsync.valueOrNull;
     final running = status?.navNodesRunning ?? false;
-    if (!running) return const SizedBox.shrink();
+    if (!running && status?.navStatus != 'navigating' && !(status?.navPaused ?? false)) {
+      return const SizedBox.shrink();
+    }
 
     final paused = status?.navPaused ?? false;
     return FilledButton.icon(

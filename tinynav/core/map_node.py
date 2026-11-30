@@ -19,7 +19,7 @@ from message_filters import Subscriber, TimeSynchronizer
 from nav_msgs.msg import Odometry, Path
 from rclpy.node import Node
 from sensor_msgs.msg import CameraInfo, Image
-from std_msgs.msg import Bool, String
+from std_msgs.msg import Bool, String, Empty, Int64
 from tf2_ros import TransformBroadcaster
 
 from tinynav.core.build_map_node import (
@@ -254,6 +254,11 @@ class MapNode(Node):
 
         # pubs
         self.pose_graph_trajectory_pub = self.create_publisher(Path, "/mapping/pose_graph_trajectory", 10)
+        self._localization_boundary_ns=0
+        self._localization_hold=False
+        self._epoch_pub=self.create_publisher(Int64,'/localization/map_epoch',10)
+        self.create_subscription(Empty,'/nav/odom_break',self.reset_localization_epoch,10)
+        self.create_subscription(String,'/localization/recovery/status',self.recovery_status,1)
         self.relocation_pub = self.create_publisher(Odometry, '/map/relocalization', 10)
         self.current_pose_in_map_pub = self.create_publisher(Odometry, "/mapping/current_pose_in_map", 10)
 
@@ -353,6 +358,7 @@ class MapNode(Node):
         self._speed_estimate: float | None = None
         self.cached_nav_path_in_map = None
         self.cached_nav_path_poi_index = -1
+        self.reset_localization_epoch(None)
 
     def pois_callback(self, msg: String):
         self.get_logger().info("Received POIs from planner: " + msg.data)
@@ -395,6 +401,34 @@ class MapNode(Node):
             self.baseline = -Tx / fx
             self.destroy_subscription(self.camera_info_sub)
 
+    def recovery_status(self,msg):
+        try:
+            state=json.loads(msg.data)
+            self._localization_hold=(not (state.get('health') or {}).get('stable')
+                                     or (state.get('active') and state.get('phase')!='restoring') or state.get('phase')=='waiting_localization')
+        except (ValueError,TypeError):
+            self._localization_hold=True
+
+    def reset_localization_epoch(self,_msg):
+        self._localization_boundary_ns=self.get_clock().now().nanoseconds
+        self.T_from_map_to_odom=None
+        self.relocalization_poses.clear()
+        self.relocalization_pose_weights.clear()
+        self.odom.clear()
+        self.pose_graph_used_pose.clear()
+        self.last_keyframe_timestamp=None
+        self.last_keyframe_image=None
+        self.latest_odom_pose=None
+        params=gtsam.ISAM2Params()
+        params.setFactorization('QR')
+        params.setRelinearizeThreshold(.001)
+        params.relinearizeSkip=1
+        params.setOptimizationParams(gtsam.ISAM2DoglegParams())
+        self.isam=gtsam.ISAM2(params)
+        self.cached_nav_path_in_map=None
+        self.cached_nav_path_poi_index=-1
+        self._epoch_pub.publish(Int64(data=self._localization_boundary_ns))
+
     def continuous_odom_callback(self, odom_msg: Odometry):
         self.continuous_odom_recorder.record_odometry_msg(odom_msg)
         self.latest_odom_pose, _ = msg2np(odom_msg)
@@ -420,6 +454,8 @@ class MapNode(Node):
                 self.localization_data_saved_pub.publish(save_finished_msg)
 
     def keyframe_callback(self, keyframe_image_msg:Image, keyframe_odom_msg:Odometry, depth_msg:Image):
+        if keyframe_image_msg.header.stamp.sec*10**9+keyframe_image_msg.header.stamp.nanosec<=self._localization_boundary_ns:
+            return
         self.keyframe_mapping(keyframe_image_msg, keyframe_odom_msg, depth_msg)
         image = self.bridge.imgmsg_to_cv2(keyframe_image_msg, desired_encoding="mono8")
 
@@ -733,6 +769,8 @@ class MapNode(Node):
         return percent, estimated_remaining_s
 
     def nav_target_timer_callback(self):
+        if self._localization_hold:
+            return
         if (
             self.poi_index < 0
             or self.poi_index >= len(self.pois)

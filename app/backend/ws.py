@@ -227,7 +227,8 @@ async def ws_teleop(ws: WebSocket):
         while True:
             data = await ws.receive_text()
             msg = json.loads(data)
-            node.publish_cmd_vel(
+            await asyncio.to_thread(
+                node.cmd_teleop,
                 float(msg.get('linear_x', 0.0)),
                 float(msg.get('linear_y', 0.0)),
                 float(msg.get('angular_z', 0.0)),

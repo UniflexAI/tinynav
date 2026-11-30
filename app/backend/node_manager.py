@@ -5,6 +5,7 @@ mapping progress, plus a NodeRunner that spins it in a background thread.
 from __future__ import annotations
 
 import json
+from functools import wraps
 import math
 import os
 import re
@@ -122,6 +123,17 @@ def _jet_bgr_to_scalar(arr_bgr: np.ndarray) -> np.ndarray:
     return lut[inv].reshape(arr_bgr.shape[:2])
 
 
+def navigation_command(fn):
+    @wraps(fn)
+    def synchronized(self, *args, **kwargs):
+        with self._llm_dispatch_lock:
+            recovery=getattr(self,'localization_recovery',None)
+            if recovery:
+                recovery.operator_changed()
+            return fn(self, *args, **kwargs)
+    return synchronized
+
+
 class BackendNode(Ros2NodeManager):
     """Ros2NodeManager + subscriptions needed by the HTTP/WS layer."""
 
@@ -129,6 +141,7 @@ class BackendNode(Ros2NodeManager):
         super().__init__(tinynav_db_path=tinynav_db_path)
 
         self._lock = threading.Lock()
+        self._llm_dispatch_lock = threading.RLock()
         self.mapping_percent: float = 0.0
         self.current_pose: dict | None = None   # latest pose from SLAM or map
 
@@ -218,7 +231,7 @@ class BackendNode(Ros2NodeManager):
         # Path to the last successfully verified bag (after stop + ros2 bag info check)
         self._last_verified_bag: str | None = None
 
-        # Nav nodes (map_node + cmd_vel_control) managed independently of _stop_all
+        # Map navigation shares cmd_vel_control with independent AI local goals.
         self._nav_nodes_running: bool = False
         self._map_node_proc: subprocess.Popen | None = None
         self._cmd_vel_proc: subprocess.Popen | None = None
@@ -244,11 +257,16 @@ class BackendNode(Ros2NodeManager):
             self._battery = float(msg.data)
 
     def _set_nav_active(self, active: bool):
+        recovery=getattr(self,'localization_recovery',None)
+        if active and recovery and not recovery.translation_allowed():
+            active=False
         with self._lock:
             self._nav_active = bool(active)
         self._nav_active_pub.publish(Bool(data=bool(active)))
 
     def _on_nav_done(self, msg: Bool):
+        if getattr(self,'llm_robot',None) and self.llm_robot.goal().get('active'):
+            return
         if msg.data and self.state == 'navigation':
             self._set_nav_active(False)
             self.state = 'idle'
@@ -630,6 +648,9 @@ class BackendNode(Ros2NodeManager):
         return snapshot
 
     def _start_unitree_if_configured(self):
+        if os.environ.get('TINYNAV_NO_CHASSIS') == '1':
+            self.get_logger().info('Chassis driver disabled for this device')
+            return
         _env = os.environ.copy()
         _env['PYTHONPATH'] = _VENV_SITE + ':' + _env.get('PYTHONPATH', '')
         self._unitree_proc = self._launch_proc(
@@ -684,6 +705,7 @@ class BackendNode(Ros2NodeManager):
         bag_files_exist = self.active_bag_path is not None
         map_files_exist = os.path.exists(os.path.join(self.map_path, 'occupancy_grid.npy'))
         return {
+            'online': True,
             'battery': battery,
             'bagStatus': 'recording' if raw == 'realsense_bag_record' else 'idle',
             'bagFileReady': bag_files_exist,
@@ -787,7 +809,31 @@ class BackendNode(Ros2NodeManager):
     # Nav nodes toggle                                                     #
     # ------------------------------------------------------------------ #
 
+    def ensure_motion_control(self):
+        """Share one controller between map navigation and independent AI goals.
+
+        Called under _llm_dispatch_lock; starting the process never arms motion.
+        """
+        if self._cmd_vel_proc is not None and self._cmd_vel_proc.poll() is None:
+            return
+        self._set_nav_active(False)
+        self._pause_pub.publish(Bool(data=self._nav_paused))
+        env = os.environ.copy()
+        env['PYTHONPATH'] = _VENV_SITE + ':' + env.get('PYTHONPATH', '')
+        self._cmd_vel_proc = self._launch_proc(
+            'cmd_vel_control',
+            ['uv', 'run', 'python', '/tinynav/tinynav/platforms/cmd_vel_control.py'],
+            env=env,
+        )
+
+    @navigation_command
     def cmd_start_nav_nodes(self):
+        if self._nav_nodes_running:
+            return
+        engine = getattr(self, 'llm_engine', None)
+        if engine:
+            engine.cancel_requests()
+        self.cancel_llm_target()
         self._set_nav_active(False)
         _env = os.environ.copy()
         _env['PYTHONPATH'] = _VENV_SITE + ':' + _env.get('PYTHONPATH', '')
@@ -799,16 +845,14 @@ class BackendNode(Ros2NodeManager):
             ],
             env=_env,
         )
-        self._cmd_vel_proc = self._launch_proc(
-            'cmd_vel_control',
-            ['uv', 'run', 'python', '/tinynav/tinynav/platforms/cmd_vel_control.py'],
-            env=_env,
-        )
+        self.ensure_motion_control()
         with self._lock:
             self._nav_nodes_running = True
         self.get_logger().info('Nav nodes started')
 
+    @navigation_command
     def cmd_stop_nav_nodes(self):
+        self.cancel_llm_target()
         self._set_nav_active(False)
         self._kill_proc(self._map_node_proc)
         self._kill_proc(self._cmd_vel_proc)
@@ -823,7 +867,9 @@ class BackendNode(Ros2NodeManager):
             self._nav_paused = False
         self.get_logger().info('Nav nodes stopped')
 
+    @navigation_command
     def cmd_restart_nav_nodes(self):
+        self.cancel_llm_target()
         self._set_nav_active(False)
         self._kill_proc(self._map_node_proc)
         self._kill_proc(self._planning_proc)
@@ -861,7 +907,9 @@ class BackendNode(Ros2NodeManager):
         self._pub_state()
         self.get_logger().info('Nav nodes restarted (emergency stop)')
 
+    @navigation_command
     def cmd_bag_start(self):
+        self.cancel_llm_target()
         if self._sensor_mode == 'looper':
             self._stop_sensor_procs()
         self._stop_all()
@@ -1028,7 +1076,9 @@ class BackendNode(Ros2NodeManager):
         self._restart_sensor_procs()
 
 
+    @navigation_command
     def cmd_map_build(self):
+        self.cancel_llm_target()
         self._stop_sensor_procs()
         self._stop_all()
         self._start('rosbag_build_map')
@@ -1055,12 +1105,33 @@ class BackendNode(Ros2NodeManager):
         self._cmd_pois_pub.publish(String(data=json.dumps(payload)))
         return True
 
+    def prepare_llm_target(self):
+        """Clear the native waypoint queue and disarm before an AI local target."""
+        self._set_nav_active(False)
+        self.publish_cmd_vel(0.,0.,0.)
+        self._cmd_pois_pub.publish(String(data='{}'))
+        with self._lock:
+            self._global_path = []
+            self._nav_target_pose = None
+            self._trajectory = []
+
+    def cancel_llm_target(self):
+        robot = getattr(self,'llm_robot',None)
+        if robot:
+            robot.cancel_goal(operator=True)
+
+    def _start_navigation(self):
+        if not self._nav_nodes_running:
+            self.cmd_start_nav_nodes()
+
+    @navigation_command
     def cmd_manual_target_pose(self, x: float, y: float, z: float):
         """Publish a manually selected local-planner target pose.
 
         planning_node subscribes to /control/target_pose and only reads the
         position vector, so Odometry is used here to match that existing API.
         """
+        self.cancel_llm_target()
         msg = Odometry()
         msg.header.stamp = self.get_clock().now().to_msg()
         msg.header.frame_id = 'odom'
@@ -1072,8 +1143,10 @@ class BackendNode(Ros2NodeManager):
         with self._lock:
             self._nav_target_pose = {'x': float(x), 'y': float(y)}
 
+    @navigation_command
     def cmd_send_pois(self, poi_ids: list[int]):
         """Publish selected POIs to map_node and transition to navigation state."""
+        self.cancel_llm_target()
         if not poi_ids:
             self._cmd_pois_pub.publish(String(data='{}'))
             self._set_nav_active(False)
@@ -1103,7 +1176,9 @@ class BackendNode(Ros2NodeManager):
             self._stop_all()
             self._start('navigation')
 
+    @navigation_command
     def cmd_nav_start(self, poi_id: str | None = None):
+        self.cancel_llm_target()
         if poi_id is not None:
             self._set_nav_active(self._publish_cmd_pois(int(poi_id)))
         else:
@@ -1118,7 +1193,9 @@ class BackendNode(Ros2NodeManager):
             self._stop_all()
             self._start('navigation')
 
+    @navigation_command
     def cmd_nav_cancel(self):
+        self.cancel_llm_target()
         if self.state != 'navigation':
             return
         with self._lock:
@@ -1132,17 +1209,35 @@ class BackendNode(Ros2NodeManager):
         else:
             self._stop_all()
 
+    @navigation_command
     def cmd_nav_pause(self):
+        engine = getattr(self, 'llm_engine', None)
+        if engine:
+            engine.invalidate_navigation()
         with self._lock:
             self._nav_paused = True
         self._pause_pub.publish(Bool(data=True))
 
+    @navigation_command
     def cmd_nav_resume(self):
         with self._lock:
             self._nav_paused = False
         self._pause_pub.publish(Bool(data=False))
 
+    @navigation_command
+    def cmd_teleop(self, vx, vy, wz):
+        robot = getattr(self, 'llm_robot', None)
+        engine = getattr(self, 'llm_engine', None)
+        owned = bool(robot and robot.goal().get('active'))
+        task_active = bool(engine and engine.missions.public().get('active'))
+        if owned or task_active:
+            self.prepare_llm_target()
+        self.cancel_llm_target()
+        self.publish_cmd_vel(vx, vy, wz)
+
+    @navigation_command
     def cmd_action(self, action: str):
+        self.cancel_llm_target()
         self._action_pub.publish(String(data=f'play {action}'))
 
     def publish_cmd_vel(self, linear_x: float, linear_y: float, angular_z: float):

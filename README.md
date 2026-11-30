@@ -392,3 +392,30 @@ Thanks to our sponsor(s) for supporting the development of this project:
 
 **Looper Robotics** - https://looper-robotics.com/
 
+
+Visual tasks keep a task-start pose/heading, the last 12 measured action outcomes,
+and up to two labeled historical keyframes alongside each mandatory current view.
+"Left" in the objective stays relative to the task's starting heading. Repeated
+lateral goals, closed circuits and sustained rotation trigger an exploration guard;
+only unvisited forward/diagonal candidates may recover, otherwise the task stops
+without claiming success. This is local exploration memory, not a global map.
+Frames remain in bounded task-local RAM and are never written to chat history.
+Custom HTTP templates can consume `{{history_images}}` or `{{images}}` (typed lists
+of `label`/`image_base64` entries); existing current-image templates remain valid.
+
+A running visual task now holds and waits up to 10 seconds when its planner
+reports `depth/odometry stopped`. Two advancing, fresh camera/odometry samples and
+fresh planning data are required before a new model decision continues the same
+objective. The failed target is never replayed. Recovery is bounded to three
+interruptions; operator takeover, ownership/frame changes and persistent sensor
+loss still stop the task. Operate shows **Waiting for sensors** during the hold.
+
+When a visual task runs out of ordinary local candidates, it may propose up to
+two backtracks (0.35–1.2 m) to measured positions from its own completed actions.
+The entire chord must stay within 0.2 m of task odometry breadcrumbs, use fresh
+same-frame grid/pose data, and avoid unknown cells. Recovery alone may leave an
+existing inflated margin while nearest-obstacle clearance never decreases; its
+endpoint must regain the full margin. The SDK planner still validates physical
+trajectories and control ownership. The task remembers the dead end and avoids
+immediately targeting it again. Without a verified exit, it shows **Task paused**
+and requests repositioning instead of repeatedly waiting on a fresh wall image.
