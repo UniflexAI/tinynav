@@ -406,7 +406,7 @@ def reverse_armed(front_clearance, resolution, engaged=False):
 
 
 @njit(cache=True)
-def footprint_lattice(front_len, rear_len, half_w, safety_radius):
+def footprint_lattice(front_len, rear_len, half_w, radius):
     """Body-frame (forward, left) offsets covering the footprint, centre first.
 
     **Five points -- centre plus corners -- left a hole where it hurts most.** On a
@@ -417,11 +417,11 @@ def footprint_lattice(front_len, rear_len, half_w, safety_radius):
     construction.
 
     A lattice of pitch (dx, dy) leaves every footprint point within
-    sqrt((dx/2)^2 + (dy/2)^2) of a sample, so pitch <= safety_radius*sqrt(2) makes
-    "every sample clears safety_radius" a proof that the whole footprint does. The
-    pitch follows from safety_radius; it is not a knob.
+    sqrt((dx/2)^2 + (dy/2)^2) of a sample, so pitch <= radius*sqrt(2) makes "every
+    sample clears radius" a proof that the whole footprint does. `radius` is
+    RobotConfig.sample_radius, at most safety_radius.
     """
-    pitch = safety_radius * np.sqrt(2.0)
+    pitch = radius * np.sqrt(2.0)
     n_long = int(np.ceil((front_len + rear_len) / pitch)) + 1
     n_lat = int(np.ceil((2.0 * half_w) / pitch)) + 1
     if n_long < 2:
@@ -452,7 +452,7 @@ def score_trajectories_by_ESDF(trajectories, ESDF_map, path_dist_map, remaining_
                                 front_len=0.35, rear_len=0.35, half_w=0.15,
                                 target_x=0.0, target_y=0.0, cam_x=0.0, cam_y=0.0, cam_z=0.0,
                                 arrive_m=0.0, arrive_ticks=2, tick_steps=5, band=0.5,
-                                has_route=True, dt=0.1):
+                                has_route=True, dt=0.1, sample_radius=0.0):
     """
     Score trajectories by ESDF clearance over the footprint, sampled on a lattice fine
     enough that no obstacle can hide between the samples (see below), plus two lookups
@@ -480,7 +480,8 @@ def score_trajectories_by_ESDF(trajectories, ESDF_map, path_dist_map, remaining_
     end_goal_dxys = []
     ESDF_rows, ESDF_cols = ESDF_map.shape
 
-    off_fwd, off_lat = footprint_lattice(front_len, rear_len, half_w, safety_radius)
+    off_fwd, off_lat = footprint_lattice(front_len, rear_len, half_w,
+                                         sample_radius if sample_radius > 0.0 else safety_radius)
     n_samp = len(off_fwd)
 
     for t in range(len(trajectories)):
@@ -1408,7 +1409,7 @@ class PlanningNode(Node):
         fx, fy = (fwd[0] / n, fwd[1] / n) if n > 1e-6 else (1.0, 0.0)
         lx, ly = -fy, fx
         fl, rl, hw = self._collision_fp
-        off_fwd, off_lat = footprint_lattice(fl, rl, hw, ROBOT_CONFIG.safety_radius)
+        off_fwd, off_lat = footprint_lattice(fl, rl, hw, ROBOT_CONFIG.sample_radius)
         rows, cols = obstacle_mask.shape
         hits = []
         for k in range(len(off_fwd)):
@@ -1550,7 +1551,7 @@ class PlanningNode(Node):
                 front_len, rear_len, half_w, float(target[0]), float(target[1]),
                 float(cam[0]), float(cam[1]), float(cam[2]), ARRIVE_M, ARRIVE_TICKS,
                 int(round(ARRIVE_TICK_S / self._traj_dt)), self.route_terminal_band,
-                bool(has_route), self._traj_dt,
+                bool(has_route), self._traj_dt, ROBOT_CONFIG.sample_radius,
             )
 
         cols = [np.array(c, dtype=float) for c in score(trajectories)]

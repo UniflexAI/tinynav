@@ -657,7 +657,7 @@ def test_a_cell_under_the_body_is_reported_as_a_body_hit():
     # The model's own footprint, which `_footprint_hits` samples: a hard-coded one
     # stops landing on a sample when the model's numbers change.
     off_fwd, off_lat = footprint_lattice(*ROBOT_CONFIG.collision_footprint(),
-                                         ROBOT_CONFIG.safety_radius)
+                                         ROBOT_CONFIG.sample_radius)
     on_sample = (float(off_fwd[3]), float(off_lat[3]))
     hits, n = _hits_at(on_sample)
     assert hits, f'a cell on sample {on_sample} was not seen'
@@ -676,7 +676,7 @@ def test_the_report_names_where_the_hits_are():
     The offsets are the only way to tell, so they have to be in the line."""
     from planning_node import PlanningNode
     off_fwd, off_lat = footprint_lattice(*ROBOT_CONFIG.collision_footprint(),
-                                         ROBOT_CONFIG.safety_radius)
+                                         ROBOT_CONFIG.sample_radius)
     hits, n = _hits_at((float(off_fwd[3]), float(off_lat[3])))
     line = PlanningNode._hits_report(hits, n)
     assert 'body_hits=%d/%d' % (len(hits), n) in line
@@ -752,7 +752,7 @@ def _score_rows(obst_xy, back_step):
 def _edge_samples():
     """The frontmost and rearmost footprint samples, on one side."""
     fl, rl, hw = ROBOT_CONFIG.collision_footprint()
-    off_fwd, _ = footprint_lattice(fl, rl, hw, ROBOT_CONFIG.safety_radius)
+    off_fwd, _ = footprint_lattice(fl, rl, hw, ROBOT_CONFIG.sample_radius)
     return (float(max(off_fwd)), -hw), (float(min(off_fwd)), -hw)
 
 
@@ -1125,9 +1125,9 @@ def _planning_sees(monkeypatch, scale):
 
 def test_at_scale_one_the_lattice_is_the_bodys():
     """The default changes nothing: the same samples, bit for bit, as before the scale."""
-    a = footprint_lattice(*ROBOT_CONFIG.footprint_from_control(), ROBOT_CONFIG.safety_radius)
+    a = footprint_lattice(*ROBOT_CONFIG.footprint_from_control(), ROBOT_CONFIG.sample_radius)
     b = footprint_lattice(*replace(ROBOT_CONFIG, footprint_scale=(1.0, 1.0, 1.0)).collision_footprint(),
-                          ROBOT_CONFIG.safety_radius)
+                          ROBOT_CONFIG.sample_radius)
     assert all(np.array_equal(x, y) for x, y in zip(a, b))
 
 
