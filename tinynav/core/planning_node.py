@@ -510,6 +510,12 @@ SCAN_START_MAX_OFF_RAD = np.deg2rad(90.0)
 SCAN_START_MIN_M = 0.6
 SCAN_START_ACC_SHARE = 0.8
 SCAN_START_BUDGET_SHARE = 0.5
+#: A trajectory not planned on for this long (s) is no plan under way: the frames stop with a
+#: leg pilot ends on its own arrival radius, before the planner's (`stand (arrived)`), and the
+#: next leg sets off from rest -- along the nose (_scan_start_state), not "under way" from the
+#: last leg's trajectory, which left its start to SCAN: 150 deg off the nose on 8038
+#: (2026-11-30, step 18), turned to in place and back. Frames come every ~0.1 s while driving.
+SCAN_STALE_S = 1.0
 #: The escape (tinynav_scan_bind.escape, _escape_step): ESCAPE_AFTER_S (s) into a standstill
 #: -- one lasting while the robot stays within ESCAPE_EPISODE_M (m) of where it first stood and
 #: no plan is driven; step 1's moves (_scan_escape) inside it do not end it, and stop being
@@ -2072,6 +2078,8 @@ class PlanningNode(Node):
         SCAN_FOOT_CLEARANCE_M."""
         n = num_steps
         self._scan_target = target
+        if self._scan_traj is not None and now - self._scan_traj['now'] > SCAN_STALE_S:
+            self._scan_traj = None
         e = self._escape
         if e is not None and np.hypot(*(np.asarray(target[:2], float) - e['target'])) > SCAN_TARGET_MOVED_M:
             if self._scan_back is not None and self._scan_back[2].startswith(('escape', 'look')):

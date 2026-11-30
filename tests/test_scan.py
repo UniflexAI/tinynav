@@ -1164,6 +1164,39 @@ class NodeTest(unittest.TestCase):
         self.assertNotIn(', along', off)
         np.testing.assert_allclose(self.n._scan_traj['ctrl'], ctrl_off)
 
+    def test_the_last_legs_trajectory_left_standing_does_not_stop_the_next_setting_off_along_the_nose(self):
+        """Pilot ends a leg on its own arrival radius, before the planner's, and the frames stop
+        there with the leg's trajectory kept: the next leg, from rest, was planned "under way"
+        from it, its start left to SCAN -- 150 deg off the nose on 8038 (2026-11-30, step 18),
+        turned to in place and back. Not planned on for SCAN_STALE_S, it is no plan under way."""
+        self._from_rest_on([[0.0, 0.0], [0.0, -4.0]], speed=0.2)         # the last leg's
+        self.assertIsNotNone(self.n._scan_traj)
+        route = [[0.0, 0.0], [2.0, 0.0], [2.0 + 3.0 * np.cos(-np.pi / 4), 3.0 * np.sin(-np.pi / 4)]]
+        self.n._route_in_world = lambda: np.asarray(route, float)
+        cfg = dataclasses.replace(pn.ROBOT_CONFIG, scan_start_along_heading=True, scan_start_speed=0.2)
+        with mock.patch.object(pn, 'ROBOT_CONFIG', cfg):
+            _, _, said, stopped = self._frame(np.zeros(SHAPE, bool), [0.0, 0.0], 0.0, list(route[-1]),
+                                              100.0 + 60.0)
+        self.assertFalse(stopped, said)
+        self.assertIn(', along', said)
+        heading, speed = self._start()
+        self.assertLess(abs(heading), 10.0)
+        self.assertAlmostEqual(speed, 0.2, places=3)
+
+    def test_a_trajectory_planned_on_within_the_stale_time_is_still_under_way(self):
+        """A frame under SCAN_STALE_S after the last, the robot where the trajectory has it:
+        driven on, as before."""
+        route = [[0.0, 0.0], [4.0, 0.0]]
+        self._from_rest_on(route, speed=0.2)
+        traj = self.n._scan_traj
+        dt = 0.9 * pn.SCAN_STALE_S
+        here = sb.evaluate(traj['ctrl'], traj['ts'], np.array([dt]))[0][0]
+        cfg = dataclasses.replace(pn.ROBOT_CONFIG, scan_start_along_heading=True, scan_start_speed=0.2)
+        with mock.patch.object(pn, 'ROBOT_CONFIG', cfg):
+            _, _, said, _ = self._frame(np.zeros(SHAPE, bool), here, 0.0, [4.0, 0.0], 100.0 + dt)
+        self.assertEqual(said, 'commit')
+        self.assertIs(self.n._scan_traj, traj)
+
     def test_a_plan_while_driving_starts_from_the_driven_one_not_the_nose(self):
         """Only a plan from rest is set off along the nose: one planned again under way starts
         at the driven trajectory's velocity, as SCAN does."""
