@@ -63,6 +63,54 @@ class SpeedTest(unittest.TestCase):
         self.assertEqual(br.closing, 0.0)
 
 
+class CautionTest(unittest.TestCase):
+    def test_someone_coming_at_it_beside_the_way_slows_it(self):
+        side = HALF_W + 0.4                            # beside the trajectory, in the band
+        pts = lambda x: wall(x, side, side + 0.2)
+        self.assertEqual(b.path_gap(pts(2.0), STRAIGHT, HALF_W, FRONT), math.inf)
+        gap = lambda x: b.path_gap(pts(x), STRAIGHT, HALF_W, FRONT, b.BRAKE_CAUTION_SIDE_M)
+        c = b.Caution()
+        caps = [c.update(0.1 * k, gap(3.0 - 0.15 * k), 0.7) for k in range(6)]   # closing 1.5
+        self.assertEqual(caps[0], math.inf)
+        self.assertEqual(caps[-1], b.BRAKE_CAUTION_MPS)
+
+    def test_a_wall_alongside_does_not(self):
+        c = b.Caution()
+        wall_gap = b.path_gap(wall(0.6, HALF_W + 0.3, HALF_W + 0.5), STRAIGHT, HALF_W, FRONT,
+                              b.BRAKE_CAUTION_SIDE_M)
+        caps = [c.update(0.1 * k, wall_gap, 0.7) for k in range(10)]
+        self.assertTrue(all(v == math.inf for v in caps))
+
+    def test_what_it_drives_up_to_does_not_either(self):
+        c = b.Caution()
+        caps = [c.update(0.1 * k, 2.5 - 0.07 * k, 0.7) for k in range(10)]   # closing 0.7
+        self.assertTrue(all(v == math.inf for v in caps))
+
+    def test_a_gap_that_jumps_is_not_someone_coming(self):
+        # A wall coming into the band as the trajectory bends: one jump, then nothing moves.
+        c = b.Caution()
+        caps = [c.update(0.1 * k, g, 0.5) for k, g in enumerate([1.6, 1.0, 0.95, 0.9, 0.85, 0.8])]
+        self.assertTrue(all(v == math.inf for v in caps), caps)
+
+    def test_one_frame_oncoming_is_not_enough(self):
+        c = b.Caution()
+        caps = [c.update(0.1 * k, g, 0.5) for k, g in enumerate([2.0, 1.8, 1.75, 1.70, 1.65])]
+        self.assertTrue(all(v == math.inf for v in caps), caps)
+
+    def test_it_holds_then_lets_go(self):
+        c = b.Caution()
+        for k in range(4):
+            c.update(0.1 * k, 2.5 - 0.2 * k, 0.5)
+        self.assertEqual(c.update(0.4 + b.BRAKE_CAUTION_HOLD_S - 0.2, math.inf, 0.5), b.BRAKE_CAUTION_MPS)
+        self.assertEqual(c.update(0.4 + b.BRAKE_CAUTION_HOLD_S + 0.1, math.inf, 0.5), math.inf)
+
+    def test_both_widths_come_from_one_pass(self):
+        pts = np.r_[wall(1.15), wall(0.8, HALF_W + 0.3, HALF_W + 0.4)]
+        narrow, wide = b.path_gaps(pts, STRAIGHT, HALF_W, FRONT, (b.BRAKE_SIDE_M, b.BRAKE_CAUTION_SIDE_M))
+        self.assertAlmostEqual(narrow, 1.0, places=6)
+        self.assertAlmostEqual(wide, 0.8 - FRONT, places=6)
+
+
 class PointsTest(unittest.TestCase):
     def test_only_the_band_is_kept(self):
         K = np.array([[100.0, 0, 50], [0, 100.0, 50], [0, 0, 1]])

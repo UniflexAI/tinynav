@@ -382,6 +382,11 @@ G1_CONFIG = RobotConfig(
     # 10 deg down.
     camera_fwd=0.064, camera_left=0.035,
     safety_radius=0.15,
+    # b2's: 3.5 m ahead of the camera and 2.0 m behind. The default 5 m centred on the
+    # camera saw 2.3 m ahead, and a person walking at it reached the grid 1.7 m off at
+    # 0.7 m/s (yishang-G1, 2026-11-30 17:55:15).
+    local_grid_m=5.5,
+    local_grid_ahead_m=0.75,
     min_linear_vel=0.2, min_angular_vel=0.3,
     # Half the default ramp speeding up, against falls (8038 has run 0.3 since
     # 2026-10-21); SCAN plans at the same acceleration, so it plans no ramp the

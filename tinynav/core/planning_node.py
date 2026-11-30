@@ -46,7 +46,7 @@ from tinynav.core.mover_tracker import forecast
 from tinynav.core.movers_msg import MOVERS_TOPIC, decode as decode_movers
 from tinynav.core.occupancy_layers import (DETECTOR_SILENT_NS, FLOOR_SLAB_M, LOST_HOLD_S, MASK_WAIT_NS,
                                            DetectionMasks)
-from tinynav.core.brake import Brake, depth_points, path_gap
+from tinynav.core.brake import BRAKE_CAUTION_SIDE_M, BRAKE_SIDE_M, Brake, Caution, depth_points, path_gaps
 from tinynav.core.scan_grid import ScanGrid
 from tinynav.core.robot_specs import (ROBOT_CONFIG, ObstacleConfig, FLOOR_CLEARANCE_M,
                                       circles_over, footprint_scale_label, footprint_scale_valid,
@@ -1004,6 +1004,7 @@ class PlanningNode(Node):
         # depth frame with a goal.
         self.brake_pub = self.create_publisher(Float32, '/planning/brake_speed', 10)
         self._brake = Brake(ROBOT_CONFIG.max_linear_decel)
+        self._caution = Caution()
         self._brake_last = None     # (t, control centre xy) of the last frame braked on
         # The lane (lane_mask) this frame, and the yield: the side of the route the plan was
         # last on (+1 left, -1 right), when it flipped, and until when the robot stands.
@@ -2746,9 +2747,10 @@ class PlanningNode(Node):
         self._lane_side = side
 
     def _publish_brake(self, depth, T, init_p, now):
-        """/planning/brake_speed for this frame: the depth brake (brake.py) along the dense
-        trajectory just published, from the control centre; +inf without one. Points count
-        from the step height up (BRAKE ignores what the robot steps over), to the band's top."""
+        """/planning/brake_speed for this frame: the depth brake and its slow-down band
+        (brake.py) along the dense trajectory just published, from the control centre, the
+        lower of the two; +inf without one. Points count from the step height up (the brake
+        ignores what the robot steps over), to the band's top."""
         dense = self._scan_dense
         speed = float('inf')
         last, self._brake_last = self._brake_last, (now, init_p[:2].copy())
@@ -2758,14 +2760,18 @@ class PlanningNode(Node):
             pts = depth_points(depth, T, self.K, self.step,
                                floor + max(cfg.step_height_m, BRAKE_FLOOR_M), cfg.robot_z_top)
             front, _, half_w = self._collision_fp
-            gap = path_gap(pts[:, :2], np.vstack([init_p[None, :2], dense[0][:, :2]]), half_w, front)
+            gap, wide = path_gaps(pts[:, :2], np.vstack([init_p[None, :2], dense[0][:, :2]]), half_w, front,
+                                  (BRAKE_SIDE_M, BRAKE_CAUTION_SIDE_M))
             moved = 0.0
             if last is not None and 0.0 < now - last[0] < 0.5:
                 moved = float(np.hypot(*(init_p[:2] - last[1]))) / (now - last[0])
             speed = self._brake.update(now, gap, moved)
-            if speed < ROBOT_CONFIG.traj_max_vel:
+            caution = self._caution.update(now, wide, moved)
+            if min(speed, caution) < ROBOT_CONFIG.traj_max_vel:
                 frame_log('INFO', f'brake gap={gap:.2f} closing={self._brake.closing:.2f} '
-                                  f'driven={moved:.2f} allow={speed:.2f}')
+                                  f'wide={wide:.2f} closing={self._caution.closing:.2f} '
+                                  f'driven={moved:.2f} allow={min(speed, caution):.2f}')
+            speed = min(speed, caution)
         self.brake_pub.publish(Float32(data=speed))
 
 

@@ -209,3 +209,8 @@ def test_a_start_setting_that_is_not_one_is_refused(tmp_path, capsys, bad):
     path.write_text(bad)
     assert with_measured_camera(GO2_CONFIG, path) is GO2_CONFIG
     assert str(path) in capsys.readouterr().err
+
+
+def test_the_g1_sees_as_far_ahead_as_the_b2():
+    g1, b2 = TYPES['G1_CONFIG'], TYPES['B2_CONFIG']
+    assert (g1.local_grid_m, g1.local_grid_ahead_m) == (b2.local_grid_m, b2.local_grid_ahead_m) == (5.5, 0.75)
