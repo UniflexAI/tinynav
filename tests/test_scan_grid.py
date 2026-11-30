@@ -6,8 +6,8 @@ import unittest
 import numpy as np
 
 from tinynav.core import occupancy_layers as ol
-from tinynav.core.scan_grid import (DYNAMIC_TTL_S, GRID_CAP, L_HIT, L_MAX, L_MIN, L_OCC, SETTLE_S,
-                                    STATIC_KEEP_M, ScanGrid, Touched)
+from tinynav.core.scan_grid import (DYNAMIC_TTL_S, GRID_CAP, L_HIT, L_MAX, L_MIN, L_OCC, OCC_FORGET_S,
+                                    SETTLE_S, STATIC_KEEP_M, ScanGrid, Touched)
 
 #: 64 x 48 pixels, 60 px focal length: ~56 deg wide, ~44 deg tall.
 _F, _W, _H = 60.0, 64, 48
@@ -120,11 +120,52 @@ class StaticTest(unittest.TestCase):
         self.assertEqual(self.G.log_odds()[a], L_MIN)
         self.assertAlmostEqual(self.G.log_odds()[b], L_MIN + L_HIT)
 
-    def test_out_of_view_is_never_forgotten(self):
+    def test_what_no_ray_hits_is_forgotten_as_the_old_grid_forgot(self):
+        """Out of view, an occupied voxel is unknown OCC_FORGET_S after its last hit -- what a
+        person who stood beside the robot leaves behind its head camera."""
         v = self.vox(1.0, 0.0)
         self.frame(hit=[v], n=4)
-        self.frame(n=600)
+        self.frame(n=int(OCC_FORGET_S * 10) - 5)
         self.assertEqual(self.fused(v), GRID_CAP)
+        self.frame(n=10)
+        self.assertEqual(self.fused(v), 0.0)
+        self.assertTrue(np.isnan(self.G.log_odds()[v]))
+
+    def test_a_forgotten_voxel_leaves_its_column_unseen_not_floor(self):
+        """A wall beside the body the head camera cannot see: once forgotten, the free seen
+        over and under it must not make its column read as seen floor."""
+        wall, over = self.vox(1.0, 0.0, 0.5), self.vox(1.0, 0.0, 0.9)
+        self.frame(hit=[wall], free=[over], n=4)
+        self.frame(n=int(OCC_FORGET_S * 10) + 5)
+        self.assertEqual(self.fused(wall), 0.0)
+        self.assertEqual(self.fused(over), 0.0)
+        cols = self.G.columns(0, self.SHAPE[2], 0.05)
+        self.assertFalse(cols.known[wall[:2]])
+
+    def test_what_is_still_hit_in_a_column_stays(self):
+        low, high = self.vox(1.0, 0.0, 0.3), self.vox(1.0, 0.0, 0.8)
+        self.frame(hit=[low, high], n=4)
+        for _ in range(int(OCC_FORGET_S) + 2):
+            self.frame(hit=[high], n=10)
+        self.assertEqual(self.fused(low), 0.0)
+        self.assertEqual(self.fused(high), GRID_CAP)
+
+    def test_the_forgetting_is_the_old_grids_decay(self):
+        """x0.99 a depth frame at 10.6 Hz, from the cap 0.2 to the 0.05 it was occupied above."""
+        self.assertAlmostEqual(OCC_FORGET_S, np.log(0.05 / 0.2) / np.log(0.99) / 10.6, delta=0.1)
+
+    def test_a_voxel_hit_again_is_kept(self):
+        v = self.vox(1.0, 0.0)
+        for _ in range(3):
+            self.frame(hit=[v], n=4)
+            self.frame(n=int(OCC_FORGET_S * 10) - 10)
+        self.assertEqual(self.fused(v), GRID_CAP)
+
+    def test_known_free_is_not_forgotten(self):
+        v = self.vox(1.0, 0.0)
+        self.frame(free=[v])
+        self.frame(n=int(OCC_FORGET_S * 10) * 2)
+        self.assertEqual(self.fused(v), -GRID_CAP)
 
     def test_the_backstop_drops_what_travel_left_behind(self):
         v = self.vox(1.0, 0.0)

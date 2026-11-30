@@ -10,6 +10,7 @@ import numpy as np
 import rclpy
 
 from tinynav.core import planning_node as pn
+from tinynav.core.scan_grid import OCC_FORGET_S
 
 _FX, _CX = 100.0, 4.0
 _WALL_M = 1.5
@@ -39,7 +40,7 @@ class LayersNodeTest(unittest.TestCase):
     def tearDown(self):
         self.n.destroy_node()
 
-    def test_a_wall_turned_away_from_is_kept(self):
+    def test_a_wall_turned_away_from_is_kept_until_the_grid_forgets_it(self):
         ahead, behind = _camera_facing(1.0), _camera_facing(-1.0)
         wall = np.full((8, 8), _WALL_M, np.float32)
         t = 100.0
@@ -50,10 +51,14 @@ class LayersNodeTest(unittest.TestCase):
                            / self.n.resolution).astype(int))
         self.assertGreater(self.n.occupancy_grid[v], self.n.obstacle_config.occ_threshold)
         nothing = np.full((8, 8), np.nan, np.float32)
-        for _ in range(600):                   # a minute looking the other way
+        for _ in range(int(OCC_FORGET_S * 10) - 5):          # looking the other way
             t += 0.1
             self.n.update_occupancy_grid(nothing, behind, _FX, _FX, _CX, _CX, t)
         self.assertGreater(self.n.occupancy_grid[v], self.n.obstacle_config.occ_threshold)
+        for _ in range(10):
+            t += 0.1
+            self.n.update_occupancy_grid(nothing, behind, _FX, _FX, _CX, _CX, t)
+        self.assertEqual(self.n.occupancy_grid[v], 0.0)
 
     def test_a_non_finite_pose_does_not_poison_the_travel_odometer(self):
         wall = np.full((8, 8), _WALL_M, np.float32)

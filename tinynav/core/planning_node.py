@@ -528,9 +528,10 @@ SCAN_STALE_S = 1.0
 #: fails. A round fails too when the search finds nothing, nothing it finds passes the checks,
 #: or the moves under way are refused more than ESCAPE_RESEARCHES times; stood again within
 #: ESCAPE_AGAIN_M (m) of the last escape's start or end, that one failed too. ESCAPE_ROUNDS
-#: failed, it gives up until the target moves SCAN_TARGET_MOVED_M or the robot gets
-#: ESCAPE_RESET_M (m) from where it did; that far from both ends of the last escape, the
-#: rounds start over. Blocked by unseen cells, it first turns toward them where it can and
+#: failed, it gives up until the target moves SCAN_TARGET_MOVED_M, the robot gets
+#: ESCAPE_RESET_M (m) from where it did, or ESCAPE_RETRY_S (s) pass -- the grid forgets
+#: (scan_grid.OCC_FORGET_S), so what hemmed it in may be gone; that far from both ends of
+#: the last escape, the rounds start over. Blocked by unseen cells, it first turns toward them where it can and
 #: looks ESCAPE_LOOK_S (s), once a round. A search stops at ESCAPE_BUDGET_MS, at
 #: ESCAPE_MAX_EXPAND poses, or after ESCAPE_GOAL_CHECKS ways to the target looked for.
 ESCAPE_AFTER_S = 2.0
@@ -538,6 +539,7 @@ ESCAPE_EPISODE_M = 0.3
 ESCAPE_RESET_M = 1.0
 ESCAPE_AGAIN_M = 0.5
 ESCAPE_ROUNDS = 3
+ESCAPE_RETRY_S = 5.0
 ESCAPE_RESEARCHES = 2
 ESCAPE_LOOK_S = 1.0
 ESCAPE_GOAL_CHECKS = 12
@@ -999,7 +1001,8 @@ class PlanningNode(Node):
                 raise ValueError(f'{name} {self.get_parameter(name).value!r}: only {only!r}')
 
         # The grid: scan_grid's per-voxel vote (SCAN-Planner's log-odds, a voxel unknown until
-        # a ray touches it) plus a dynamic layer fed by the segmentation masks; no global decay.
+        # a ray touches it) plus a dynamic layer fed by the segmentation masks; an occupied voxel
+        # no ray hits for scan_grid.OCC_FORGET_S is forgotten.
         self._occupancy_grid = None
         self._layers = ScanGrid(self.grid_shape, self.resolution)
         self._cols = None       # the layers' grid by column since the last update (_layer_columns)
@@ -1342,8 +1345,8 @@ class PlanningNode(Node):
         """Fold one depth frame into the grid: the grid recentred, the frame cast into the
         ScanGrid and voted, the body's cells cleared, and the grid reduced to the columns
         everything downstream reads, about this frame's camera height. That reduction is
-        also what applies the travel backstop each frame. `now` (s) is the frame's stamp,
-        which times the dynamic voxels; the node clock when None."""
+        also what applies the grid's backstops each frame. `now` (s) is the frame's stamp,
+        which times the dynamic voxels and the forgetting; the node clock when None."""
         if now is None:
             now = self.get_clock().now().nanoseconds / 1e9
         center = self.origin + np.array(self.grid_shape) * self.resolution / 2
@@ -1689,10 +1692,10 @@ class PlanningNode(Node):
         if e is None:
             e = self._escape = dict(target=np.asarray(self._scan_target[:2], float), round=1, state=None,
                                     researches=0, looked=False, start=None, end=None, after=-np.inf,
-                                    refused=False, last=None, gave_up=None)
+                                    refused=False, last=None, gave_up=None, gave_up_at=None)
         here = np.asarray(init_p[:2], float)
         if e['state'] == 'give_up':
-            if np.hypot(*(here - e['gave_up'])) <= ESCAPE_RESET_M:
+            if np.hypot(*(here - e['gave_up'])) <= ESCAPE_RESET_M and now - e['gave_up_at'] < ESCAPE_RETRY_S:
                 return None, 'give up'
             e.update(state=None, round=1, start=None, end=None)
         if goal is None:
@@ -1715,7 +1718,7 @@ class PlanningNode(Node):
                      after=now + SCAN_ESCAPE_WAIT_S)
             if e['round'] <= ESCAPE_ROUNDS:
                 return None, f'escape {how}'
-            e.update(state='give_up', gave_up=here)
+            e.update(state='give_up', gave_up=here, gave_up_at=now)
             self._escape_said = 'give_up'
             return None, f'escape {how}; give up'
 

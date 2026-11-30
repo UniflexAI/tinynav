@@ -12,10 +12,13 @@ Each touched voxel then casts one vote, and only touched voxels are visited:
            stood in its column is gone: every occupied voxel of that column that no ray
            touched this frame becomes unknown, unless some voxel of the column voted hit.
            A person walking away leaves no ghost behind their legs.
-  memory   nothing decays with time. A robot that waits beside a box still has it when it
-           turns. The backstop is travel: an occupied voxel no ray has hit while the
-           camera travelled STATIC_KEEP_M becomes unknown, because odometry drift grows
-           with distance, not with minutes.
+  memory   an occupied voxel no ray has hit for OCC_FORGET_S becomes unknown, with the known
+           free of its column (it reads unseen, not floor): the decay the grid had before
+           it, so what stood beside or behind the camera -- people round a robot that
+           stopped for them -- does not hold it there for good. A robot that waits beside a
+           box has it for that long when it turns. The other backstop is travel: an occupied voxel no ray has hit while the camera
+           travelled STATIC_KEEP_M becomes unknown, because odometry drift grows with
+           distance.
 
   cast     ScanGrid.cast turns a depth frame into the rows above, in SCAN's order: a ray's
            hit is counted at its end voxel, then it is walked end to camera counting a
@@ -83,6 +86,10 @@ SETTLE_S = 5.0
 #: behind has long rolled off the grid, so in practice it only drops what a robot
 #: circling on the spot has not looked at.
 STATIC_KEEP_M = 20.0
+#: An occupied voxel no ray has hit for this long (s) becomes unknown: the grid before
+#: ScanGrid decayed x0.99 a depth frame, which at 10.6 Hz took a cell from its cap 0.2 to
+#: the 0.05 it was occupied above in 13 s.
+OCC_FORGET_S = 13.0
 
 
 class Touched(NamedTuple):
@@ -268,8 +275,8 @@ def _detect(idx, hits, movers, parkables, floor_slab, have_mask, off, shape, col
 
 @njit(cache=True, nogil=True)
 def _vote(idx, hits, passes, dyn, off, shape, vox_stamp, col_hit, col_vacate, L, known,
-          hit_travel, dyn_until, dyn_since, dyn_stamp, settled, frame, travel, now, vacated,
-          born):
+          hit_travel, hit_time, dyn_until, dyn_since, dyn_stamp, settled, frame, travel, now,
+          vacated, born):
     """One vote per touched voxel, and the dynamic layer's refresh. A dynamic hit casts
     no hit vote (a pass vote when a ray went through) and holds the voxel for
     DYNAMIC_TTL_S; a ray through a live dynamic voxel no ray ended in drops it. Columns
@@ -287,6 +294,7 @@ def _vote(idx, hits, passes, dyn, off, shape, vox_stamp, col_hit, col_vacate, L,
         was_occupied = known[sx, sy, sz] != 0 and L[sx, sy, sz] > L_OCC
         if h > 0:
             hit_travel[sx, sy, sz] = travel
+            hit_time[sx, sy, sz] = now
         if dyn[i]:
             if p > 0:
                 L[sx, sy, sz] = min(max(L[sx, sy, sz] + L_MISS, L_MIN), L_MAX)
@@ -405,6 +413,29 @@ def _columns(L, known, hit_travel, dyn_until, settled, off, travel, now, z_lo, z
 
 
 @njit(cache=True, nogil=True)
+def _forget(L, known, hit_time, settled, now):
+    """OCC_FORGET_S: an occupied voxel no ray has hit for that long becomes unknown, and so
+    does the known free of its column: unknown_cells reads a column as seen if any voxel in
+    it is, so a wall beside the body that the camera cannot see would otherwise read as seen
+    floor. What else in the column is still occupied stays."""
+    nx, ny, nz = L.shape
+    for sx in range(nx):
+        for sy in range(ny):
+            gone = False
+            for sz in range(nz):
+                if known[sx, sy, sz] != 0 and L[sx, sy, sz] > L_OCC and now - hit_time[sx, sy, sz] > OCC_FORGET_S:
+                    known[sx, sy, sz] = 0
+                    settled[sx, sy, sz] = 0
+                    L[sx, sy, sz] = L_MIN
+                    gone = True
+            if gone:
+                for sz in range(nz):
+                    if known[sx, sy, sz] != 0 and L[sx, sy, sz] <= L_OCC:
+                        known[sx, sy, sz] = 0
+                        L[sx, sy, sz] = L_MIN
+
+
+@njit(cache=True, nogil=True)
 def _settle_and_expire(alive, n, L, known, settled, dyn_until, dyn_since, dyn_class, now):
     """The dynamic voxels listed in `alive[:n]` (storage addresses). One hit in view for
     SETTLE_S moves to the static layer, and is marked settled, unless it is a MOVER. A
@@ -486,6 +517,7 @@ class ScanGrid:
         self.L = np.full(self.shape, L_MIN)             # L_MIN while unknown
         self.known = np.zeros(self.shape, np.uint8)
         self.hit_travel = np.zeros(self.shape)          # the camera's travel (m) at the last hit
+        self.hit_time = np.zeros(self.shape)            # the frame stamp (s) of the last hit
         self.dyn_until = np.zeros(self.shape)           # 0: not dynamic
         self.dyn_since = np.zeros(self.shape)           # 0: not seen continuously
         self.dyn_class = np.zeros(self.shape, np.uint8)
@@ -514,7 +546,7 @@ class ScanGrid:
                                                               for _ in range(4))
         self.now = 0.0
         self.travel = 0.0
-        self._reset_values = {'L': L_MIN, 'known': 0, 'hit_travel': 0.0, 'dyn_until': 0.0,
+        self._reset_values = {'L': L_MIN, 'known': 0, 'hit_travel': 0.0, 'hit_time': 0.0, 'dyn_until': 0.0,
                               'dyn_since': 0.0, 'dyn_class': 0, 'settled': 0}
 
     def roll(self, shift_voxels):
@@ -585,11 +617,12 @@ class ScanGrid:
         born = np.empty((n, 3), np.int32)
         nvac, nborn = _vote(touched.idx, touched.hits, touched.passes, dyn, self.off,
                             self.shape, self.vox_stamp, self.col_hit, self.col_vacate,
-                            self.L, self.known, self.hit_travel, self.dyn_until,
+                            self.L, self.known, self.hit_travel, self.hit_time, self.dyn_until,
                             self.dyn_since, self.dyn_stamp, self.settled, self.frame, travel,
                             now, vacated, born)
         _drop_vacated(vacated, nvac, self.col_hit, self.vox_stamp, self.L, self.known,
                       self.settled, self.frame)
+        _forget(self.L, self.known, self.hit_time, self.settled, now)
         self._judge_unseen(depth, T, K, origin)
         alive = np.concatenate([self._alive, born[:nborn]])
         self._alive = alive[:_settle_and_expire(alive, len(alive), self.L, self.known,

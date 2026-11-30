@@ -1520,7 +1520,8 @@ class NodeTest(unittest.TestCase):
 
     def test_room_made_for_the_turn_to_the_target_ends_with_the_escapes_rounds(self):
         # The rig's 15:15 scene, the robot not getting anywhere (the frames keep its pose): each
-        # standstill makes such moves for ESCAPE_AFTER_S at most, and none once it has given up.
+        # standstill makes such moves for ESCAPE_AFTER_S at most, and none once it has given up
+        # until ESCAPE_RETRY_S starts the rounds over.
         mask, c, th, target = self._rig_1515()
         self._stub(None, plan=lambda *a, **k: dict(ok=False, reason='no'))
         starts, prev, gave_up = [], '', None
@@ -1535,7 +1536,8 @@ class NodeTest(unittest.TestCase):
         self.assertTrue(starts)
         self.assertIsNotNone(gave_up)
         self.assertLess(gave_up, 400)
-        self.assertLess(starts[-1], gave_up, starts)
+        retry = gave_up + int(pn.ESCAPE_RETRY_S / 0.1)
+        self.assertFalse([k for k in starts if gave_up < k < retry], starts)
 
     def test_stood_2s_with_no_plan_it_escapes_and_drives_the_moves(self):
         mask, c, th, target = self._rig_1515()
@@ -1624,9 +1626,13 @@ class NodeTest(unittest.TestCase):
         # is a round, searched ESCAPE_AFTER_S into the standstill after the last turn, and the
         # third is the last.
         self._no_plan(lambda *a, **k: dict(kind='start', way_yaw=1.2, expanded=0, checks=1, budget=False))
-        saids = self._run(np.zeros(SHAPE, bool), [3.0, 0.0], 100.0, 130.0)
-        k = next(k for k, s in enumerate(saids) if 'give up' in s)
-        self.assertEqual([s for s in saids[:k] if not s.startswith('stop')][-1], 'escape (turn +69)')
+        saids = []
+        for k in range(300):
+            saids.append(self._frame(np.zeros(SHAPE, bool), [0.0, 0.0], 0.0, [3.0, 0.0], 100.0 + 0.1 * k)[2])
+            if 'give up' in saids[-1]:
+                break
+        self.assertIn('give up', saids[-1])
+        self.assertEqual([s for s in saids[:-1] if not s.startswith('stop')][-1], 'escape (turn +69)')
         self.assertEqual(len(self.radii), pn.ESCAPE_ROUNDS)
 
     def test_the_escape_rows_pass_the_refusal_before_driving(self):
@@ -1836,12 +1842,22 @@ class NodeTest(unittest.TestCase):
         self.assertIn('give up', saids[-1])
         self.assertEqual(self.radii, [self._radius(False)] + [self._radius(True)] * (pn.ESCAPE_ROUNDS - 1))
         self.assertEqual(self.n._escape_said, 'give_up')
-        self._run(np.zeros(SHAPE, bool), [3.0, 0.0], 106.0, 110.0)
-        self.assertEqual(len(self.radii), pn.ESCAPE_ROUNDS)          # no timer
+        gave_up_at = self.n._escape['gave_up_at']
+        self._run(np.zeros(SHAPE, bool), [3.0, 0.0], 106.0, gave_up_at + pn.ESCAPE_RETRY_S - 0.3)
+        self.assertEqual(len(self.radii), pn.ESCAPE_ROUNDS)
         self.n._scan = _bind()
         _, _, said, _ = self._frame(np.zeros(SHAPE, bool), [0.0, 0.0], 0.0, [3.0, 2.0], 110.0)
         self.assertTrue(said.startswith('plan'), said)
         self.assertIsNone(self.n._escape_said)
+
+    def test_given_up_it_searches_again_after_ESCAPE_RETRY_S(self):
+        """Stood where people hemmed it in, the grid forgets them (OCC_FORGET_S): the rounds
+        start over rather than standing for good (G1, 2026-11-30 11:59, 325 s)."""
+        self._no_plan(lambda *a, **k: dict(kind='none', expanded=0, checks=0, budget=False))
+        self._run(np.zeros(SHAPE, bool), [3.0, 0.0], 100.0, 106.0)
+        gave_up_at = self.n._escape['gave_up_at']
+        self._run(np.zeros(SHAPE, bool), [3.0, 0.0], 106.0, gave_up_at + pn.ESCAPE_RETRY_S + 1.0)
+        self.assertEqual(self.radii[pn.ESCAPE_ROUNDS], self._radius(False))
 
     def test_stuck_again_at_the_escape_end_grows_the_radius(self):
         self._no_plan(lambda *a, **k: _escape_way(['back'] * 2))
