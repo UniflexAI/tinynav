@@ -989,3 +989,72 @@ def test_a_g1_turns_to_a_heading_led_by_its_own_carry_and_no_bursts():
 def test_the_depth_brake_brakes_nothing_scan_plans_past():
     from tinynav.core import brake, planning_node
     assert brake.BRAKE_SIDE_M < planning_node.SCAN_MARGIN_M
+
+
+class TestLane:
+    """lane_mask / route_offset / PlanningNode._lane_yield: how far aside a detour may go."""
+    from tinynav.core import planning_node as _pn
+    SHAPE, ORIGIN, RES = (100, 100), np.array([-2.5, -2.5, 0.0]), 0.05
+    ROUTE = np.c_[np.linspace(-3.0, 3.0, 61), np.zeros(61)]          # along x through the grid
+
+    def cell(self, x, y):
+        return tuple(((np.array([x, y]) - self.ORIGIN[:2]) / self.RES).astype(int))
+
+    def test_outside_the_lane_is_walled(self):
+        m = self._pn.lane_mask(self.ROUTE, self.SHAPE, self.ORIGIN, self.RES, (0.0, 0.0))
+        assert not m[self.cell(0.0, self._pn.LANE_HALF_M - 0.1)]
+        assert m[self.cell(0.0, self._pn.LANE_HALF_M + 0.1)]
+        assert m[self.cell(0.0, -self._pn.LANE_HALF_M - 0.1)]
+
+    def test_a_robot_already_aside_is_not_walled_out(self):
+        off = self._pn.LANE_HALF_M + 0.3
+        m = self._pn.lane_mask(self.ROUTE, self.SHAPE, self.ORIGIN, self.RES, (0.0, off))
+        assert not m[self.cell(0.0, off + self._pn.LANE_SLACK_M - 0.1)]
+
+    def test_the_lane_follows_a_route_that_leaves_the_grid(self):
+        # The route runs just off the grid's edge, dipping in once: a cell by the edge is
+        # measured to the part outside, not to the dip.
+        route = np.array([[-3.0, -2.8], [0.0, -2.8], [0.0, -2.0], [0.0, -2.8], [3.0, -2.8]])
+        m = self._pn.lane_mask(route, self.SHAPE, self.ORIGIN, self.RES, (0.0, -2.2))
+        assert not m[self.cell(2.0, -2.45)]
+        assert m[self.cell(2.0, -2.8 + self._pn.LANE_HALF_M + 0.1)]
+
+    def test_no_route_on_the_grid_is_no_lane(self):
+        far = self.ROUTE + [0.0, 10.0]
+        assert self._pn.lane_mask(far, self.SHAPE, self.ORIGIN, self.RES, (0.0, 0.0)) is None
+        assert self._pn.lane_mask(None, self.SHAPE, self.ORIGIN, self.RES, (0.0, 0.0)) is None
+
+    def test_left_of_the_route_is_positive(self):
+        assert self._pn.route_offset(self.ROUTE, (1.0, 0.4)) == pytest.approx(0.4)
+        assert self._pn.route_offset(self.ROUTE, (1.0, -0.4)) == pytest.approx(-0.4)
+
+    def _yielder(self):
+        return types.SimpleNamespace(_scan_dense=None, _lane_side=0, _lane_flips=[], _yield_until=-np.inf)
+
+    def _plan_to(self, n, side, now):
+        xy = np.c_[np.linspace(0, 1.5, 16), np.linspace(0, side * 0.6, 16)]
+        n._scan_dense = np.c_[xy, np.zeros((16, 5))][None]
+        self._pn.PlanningNode._lane_yield(n, self.ROUTE, now)
+
+    def test_a_plan_that_changes_sides_twice_yields(self):
+        n = self._yielder()
+        self._plan_to(n, 1, 0.0)
+        self._plan_to(n, -1, 1.0)
+        assert n._yield_until == -np.inf
+        self._plan_to(n, 1, 2.0)
+        assert n._yield_until == pytest.approx(2.0 + self._pn.LANE_YIELD_S)
+
+    def test_sides_changed_slowly_do_not_yield(self):
+        n = self._yielder()
+        for k, side in enumerate((1, -1, 1)):
+            self._plan_to(n, side, k * self._pn.LANE_FLIP_S)
+        assert n._yield_until == -np.inf
+
+    def test_a_plan_along_the_route_has_no_side(self):
+        n = self._yielder()
+        for k, side in enumerate((1, 0, -1, 0, 1)):
+            self._plan_to(n, side, 0.5 * k)
+        assert n._yield_until > 0          # the flips counted across plans on the route
+        n = self._yielder()
+        self._plan_to(n, 0, 0.0)
+        assert n._lane_side == 0

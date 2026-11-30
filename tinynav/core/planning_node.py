@@ -776,6 +776,72 @@ def route_on_grid(route_xy, shape, origin, resolution):
     return bool(((rc >= 0) & (rc < np.asarray(shape[:2]))).all(axis=1).any())
 
 
+#: The lane: a cell further than LANE_HALF_M (m) from the global route is an obstacle to the
+#: planner, so a detour round people or a blocked stretch goes no further aside than that,
+#: and with no way within it the robot stands. Where the robot already stands further off,
+#: the lane is LANE_SLACK_M wider than that, so it is never walled out of where it is.
+LANE_HALF_M = 1.5
+LANE_SLACK_M = 0.5
+#: Yield: the side of the route the plan is on -- its point LANE_SIDE_AHEAD_M along, at least
+#: LANE_SIDE_M off the route -- flipping LANE_FLIPS times within LANE_FLIP_S stands the robot
+#: LANE_YIELD_S: two walkers stepping the same way in turn go on until one stands, and a
+#: robot that stands is walked round.
+LANE_SIDE_AHEAD_M = 1.0
+LANE_SIDE_M = 0.2
+LANE_FLIPS = 2
+LANE_FLIP_S = 4.0
+LANE_YIELD_S = 1.5
+
+
+def route_offset(route_xy, xy):
+    """The signed distance (m) of `xy` from the polyline `route_xy` (N, 2): left of it
+    (as it runs) positive."""
+    r = np.asarray(route_xy, float)
+    a, seg = r[:-1], np.diff(r, axis=0)
+    ll = (seg ** 2).sum(1)
+    ok = ll > 1e-12
+    if not ok.any():
+        return float(np.hypot(*(np.asarray(xy, float) - r[0])))
+    a, seg, ll = a[ok], seg[ok], ll[ok]
+    p = np.asarray(xy, float)
+    t = np.clip(((p - a) * seg).sum(1) / ll, 0.0, 1.0)
+    d = p - (a + t[:, None] * seg)
+    k = int(np.argmin(np.hypot(d[:, 0], d[:, 1])))
+    cross = seg[k, 0] * d[k, 1] - seg[k, 1] * d[k, 0]
+    return float(np.copysign(np.hypot(*d[k]), cross))
+
+
+def lane_mask(route_xy, shape, origin, resolution, robot_xy, half_m=LANE_HALF_M):
+    """The cells (bool, `shape` (nx, ny)) outside the lane round `route_xy` (N, 2, world),
+    half_m wide each side or LANE_SLACK_M wider than `robot_xy` stands off it; None when the
+    route has no stretch on the grid. The route is rasterised on the grid grown by the half
+    width, so a cell's nearest route point may lie off the grid."""
+    if not route_on_grid(route_xy, shape, origin, resolution):
+        return None
+    half = max(half_m, abs(route_offset(route_xy, robot_xy)) + LANE_SLACK_M)
+    pad = int(np.ceil(half / resolution)) + 2
+    route = np.asarray(route_xy, float)
+    a, d = route[:-1], np.diff(route, axis=0)
+    # Only the segments whose box meets the grown grid, each sampled at half a cell.
+    lo = np.asarray(origin[:2]) - pad * resolution
+    hi = lo + (np.asarray(shape[:2]) + 2 * pad) * resolution
+    near = ((np.minimum(a, a + d) <= hi) & (np.maximum(a, a + d) >= lo)).all(1)
+    a, d = a[near], d[near]
+    n = np.maximum(np.ceil(np.hypot(d[:, 0], d[:, 1]) / (resolution / 2)).astype(int), 1)
+    k = np.repeat(np.arange(len(n)), n)
+    t = np.arange(len(k)) - np.repeat(np.cumsum(n) - n, n)
+    pts = np.concatenate([a[k] + (t / n[k])[:, None] * d[k], route[-1:]])
+    big = (shape[0] + 2 * pad, shape[1] + 2 * pad)
+    rc = np.floor((pts - np.asarray(origin[:2])) / resolution).astype(np.int64) + pad
+    rc = rc[((rc >= 0) & (rc < np.asarray(big))).all(1)]
+    on = np.zeros(big, bool)
+    on[rc[:, 0], rc[:, 1]] = True
+    if not on.any():
+        return None
+    dist = edt(~on)[pad:pad + shape[0], pad:pad + shape[1]] * resolution
+    return dist > half
+
+
 def route_left_at(route_xy, xy):
     """Route arc length left from the route point nearest `xy` to the route's end."""
     route_xy = np.asarray(route_xy, dtype=float)
@@ -939,6 +1005,12 @@ class PlanningNode(Node):
         self.brake_pub = self.create_publisher(Float32, '/planning/brake_speed', 10)
         self._brake = Brake(ROBOT_CONFIG.max_linear_decel)
         self._brake_last = None     # (t, control centre xy) of the last frame braked on
+        # The lane (lane_mask) this frame, and the yield: the side of the route the plan was
+        # last on (+1 left, -1 right), when it flipped, and until when the robot stands.
+        self._lane = None
+        self._lane_side = 0
+        self._lane_flips = []
+        self._yield_until = -np.inf
         # **The newest ready depth frame, never a queue of them** (_take_ready). A frame
         # that waited while the one before it was planned is planned on a world that has
         # moved on, and once the loop runs near the frame period a FIFO keeps every frame
@@ -1420,7 +1492,8 @@ class PlanningNode(Node):
         self._escape_said = None
         if route_blocked or here_arrived:
             row = np.repeat(pose7_from(init_p[None, :2], [theta0], init_p[2])[None], n, axis=1)
-            p, said = np.zeros((1, 3)), 'scan=stand (' + ('blocked' if route_blocked else 'arrived') + ')'
+            why = ('yield' if now < self._yield_until else 'blocked') if route_blocked else 'arrived'
+            p, said = np.zeros((1, 3)), f'scan=stand ({why})'
             self._scan_traj = self._scan_back = None
             # Standing is what the controller tracks too: the last frame's dense trajectory
             # sent again would keep it driving that one.
@@ -2432,7 +2505,11 @@ class PlanningNode(Node):
         obstacle_mask = self._obstacles_undilated
         if self.obstacle_config.dilation_cells > 0 and np.any(obstacle_mask):
             obstacle_mask = dilate_cross(obstacle_mask, self.obstacle_config.dilation_cells)
-        ESDF_map = edt(~self._plan_mask(obstacle_mask)) * self.resolution
+        # The lane (lane_mask) walls what the planner plans on, not what it shows.
+        self._lane = lane_mask(self._route_in_world(), low.shape, self.origin, self.resolution,
+                               self.camera_to_robot_center(T)[:2])
+        plan = self._plan_mask(obstacle_mask)
+        ESDF_map = edt(~(plan if self._lane is None else plan | self._lane)) * self.resolution
         return climb_region, obstacle_mask, ESDF_map
 
     def _plan_mask(self, obstacle_mask):
@@ -2618,6 +2695,9 @@ class PlanningNode(Node):
                 route_blocked = stands and route_blocked_ahead(
                     route_esdf, path_dist_map, remaining_map, rem_here, stop_rem, half_w)
                 target = np.array([self._stop_xy[0], self._stop_xy[1], target[2]])
+            # Yielding (_lane_yield) stands as a blocked route does.
+            if now < self._yield_until:
+                route_blocked = True
             # One value for the log and the gate topic: 0 the carrot, 1 the stop pose,
             # 2 standing.
             follow = 2 if route_blocked else int(aim_stop)
@@ -2630,12 +2710,40 @@ class PlanningNode(Node):
             # SCAN_UNDILATED plans on the undilated obstacles, the footprint held
             # SCAN_FOOT_CLEARANCE_M off them: the distance less that (_plan_scan).
             plan_mask = self._plan_mask(obstacle_mask)
+            if self._lane is not None:
+                plan_mask = plan_mask | self._lane
             esdf = esdf_off_the_body(plan_mask, ESDF_map, *body) - SCAN_FOOT_CLEARANCE_M
             self._scan_frame(depth_msg.header, T, init_p, plan_mask, body, target, route_blocked, rem_here,
                              has_route, follow, esdf)
 
         with Timer(text="[brake] Elapsed time: {milliseconds:.0f} ms"):
             self._publish_brake(depth, T, init_p, now)
+        if not route_blocked:
+            self._lane_yield(route_xy, now)
+
+    def _lane_yield(self, route_xy, now):
+        """After a frame that planned: note which side of the route the dense trajectory
+        is on (LANE_SIDE_AHEAD_M along it, LANE_SIDE_M off the route at least), and set the
+        robot standing LANE_YIELD_S when that flipped LANE_FLIPS times within LANE_FLIP_S."""
+        dense = self._scan_dense
+        if dense is None or route_xy is None or len(route_xy) < 2:
+            return
+        xy = dense[0][:, :2]
+        s = np.concatenate([[0.0], np.cumsum(np.hypot(*np.diff(xy, axis=0).T))])
+        if s[-1] < LANE_SIDE_M:
+            return
+        off = route_offset(route_xy, xy[min(int(np.searchsorted(s, LANE_SIDE_AHEAD_M)), len(xy) - 1)])
+        if abs(off) < LANE_SIDE_M:
+            return
+        side = 1 if off > 0 else -1
+        if self._lane_side and side != self._lane_side:
+            self._lane_flips = [t for t in self._lane_flips if now - t < LANE_FLIP_S] + [now]
+            if len(self._lane_flips) >= LANE_FLIPS:
+                self._yield_until = now + LANE_YIELD_S
+                self._lane_flips, side = [], 0
+                frame_log('INFO', f'lane: the plan changed sides {LANE_FLIPS} times in '
+                                  f'{LANE_FLIP_S:.0f} s; yield {LANE_YIELD_S:.1f} s')
+        self._lane_side = side
 
     def _publish_brake(self, depth, T, init_p, now):
         """/planning/brake_speed for this frame: the depth brake (brake.py) along the dense
