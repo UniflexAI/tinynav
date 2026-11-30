@@ -181,6 +181,23 @@ def solve_pose_graph(pose_graph_used_pose:dict, relative_pose_constraint:list, m
     optimized_camera_poses = pose_graph_solve(pose_graph_used_pose, relative_pose_constraint, constant_pose_index_dict, max_iteration_num)
     return {t: optimized_camera_poses[t] for t in sorted(optimized_camera_poses.keys())}
 
+def load_vlad_descriptors(descriptors, timestamps):
+    """Load a uniformly shaped VLAD index without retaining a list of rows."""
+    if not timestamps:
+        return np.stack([])
+    first = descriptors[timestamps[0]]
+    result = np.empty((len(timestamps), *first.shape), dtype=first.dtype)
+    result[0] = first
+    for index, timestamp in enumerate(timestamps[1:], 1):
+        row = descriptors[timestamp]
+        if row.shape != first.shape or row.dtype != first.dtype:
+            # Preserve NumPy's shape errors and dtype promotion for older maps.
+            del result
+            return np.stack([descriptors[key] for key in timestamps])
+        result[index] = row
+    return result
+
+
 def find_loop(target_embedding:np.ndarray, embeddings:np.ndarray, loop_similarity_threshold:float, loop_top_k:int) -> list[tuple[int, float]]:
     if len(embeddings) == 0:
         return []

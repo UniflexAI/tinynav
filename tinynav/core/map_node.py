@@ -24,7 +24,7 @@ import logging
 import asyncio
 import threading
 from tf2_ros import TransformBroadcaster
-from tinynav.core.build_map_node import TinyNavDB
+from tinynav.core.build_map_node import TinyNavDB, load_vlad_descriptors
 from tinynav.core.build_map_node import find_loop
 from tinynav.core.vlad import compute_vlad
 from tinynav.core.robot_specs import ROBOT_CONFIG
@@ -362,10 +362,7 @@ class MapNode(Node):
         self.vlad_timestamps = list(self.map_poses.keys())
         try:
             self.vlad_centres = self.db.metadata["vlad_centres"]
-            self.map_vlad_descriptors = np.stack([
-                self.db.vlad_descriptors[timestamp]
-                for timestamp in self.vlad_timestamps
-            ])
+            self.map_vlad_descriptors = load_vlad_descriptors(self.db.vlad_descriptors, self.vlad_timestamps)
         except KeyError as exc:
             raise RuntimeError(
                 "This map does not contain a complete DINOv2 patch VLAD "
