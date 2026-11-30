@@ -20,6 +20,11 @@ Each touched voxel then casts one vote, and only touched voxels are visited:
            travelled STATIC_KEEP_M becomes unknown, because odometry drift grows with
            distance.
 
+  near     a voxel within FAST_RANGE_M of the camera that FAST_MIN_HITS rays of one frame end
+           in is occupied for FAST_HOLD_S, whatever its vote: a person walking at the robot
+           lands in new voxels every frame and the two-frame rule would never occupy one (a
+           box at 0.8 m/s toward the camera, never). A ray through it drops it at once.
+
   cast     ScanGrid.cast turns a depth frame into the rows above, in SCAN's order: a ray's
            hit is counted at its end voxel, then it is walked end to camera counting a
            pass in each voxel, and stops at a voxel an earlier ray already walked.
@@ -86,6 +91,12 @@ SETTLE_S = 5.0
 #: behind has long rolled off the grid, so in practice it only drops what a robot
 #: circling on the spot has not looked at.
 STATIC_KEEP_M = 20.0
+#: The near layer: how far from the camera (m), how many of one frame's rays must end in a
+#: voxel, and how long (s) it then holds it occupied unless a ray goes through it. Rays are
+#: every 4th pixel: at 312 px focal length a 5 cm voxel takes ~2 of them at 3 m.
+FAST_RANGE_M = 3.0
+FAST_MIN_HITS = 2
+FAST_HOLD_S = 0.5
 #: An occupied voxel no ray has hit for this long (s) becomes unknown: the grid before
 #: ScanGrid decayed x0.99 a depth frame, which at 10.6 Hz took a cell from its cap 0.2 to
 #: the 0.05 it was occupied above in 13 s.
@@ -276,7 +287,7 @@ def _detect(idx, hits, movers, parkables, floor_slab, have_mask, off, shape, col
 @njit(cache=True, nogil=True)
 def _vote(idx, hits, passes, dyn, off, shape, vox_stamp, col_hit, col_vacate, L, known,
           hit_travel, hit_time, dyn_until, dyn_since, dyn_stamp, settled, frame, travel, now,
-          vacated, born):
+          vacated, born, fast_until, cam, res):
     """One vote per touched voxel, and the dynamic layer's refresh. A dynamic hit casts
     no hit vote (a pass vote when a ray went through) and holds the voxel for
     DYNAMIC_TTL_S; a ray through a live dynamic voxel no ray ended in drops it. Columns
@@ -312,7 +323,15 @@ def _vote(idx, hits, passes, dyn, off, shape, vox_stamp, col_hit, col_vacate, L,
             if h > 0 and h >= p:
                 v = L[sx, sy, sz] + L_HIT
                 col_hit[sx, sy] = frame
+                if h >= FAST_MIN_HITS:
+                    dx = (idx[i, 0] + 0.5) * res - cam[0]
+                    dy = (idx[i, 1] + 0.5) * res - cam[1]
+                    dz = (idx[i, 2] + 0.5) * res - cam[2]
+                    if dx * dx + dy * dy + dz * dz <= FAST_RANGE_M * FAST_RANGE_M:
+                        fast_until[sx, sy, sz] = now + FAST_HOLD_S
             else:
+                if h == 0:
+                    fast_until[sx, sy, sz] = 0.0
                 v = L[sx, sy, sz] + L_MISS
                 if was_occupied and col_vacate[sx, sy] != frame:
                     col_vacate[sx, sy] = frame
@@ -346,11 +365,11 @@ def _drop_vacated(vacated, nvac, col_hit, vox_stamp, L, known, settled, frame):
 
 
 @njit(cache=True, nogil=True)
-def _fused_at(L, known, hit_travel, dyn_until, settled, sx, sy, sz, travel, now):
+def _fused_at(L, known, hit_travel, dyn_until, settled, fast_until, sx, sy, sz, travel, now):
     """The fused value of the voxel at storage address (sx, sy, sz). Applies the travel
     backstop to it first: an occupied voxel no ray has hit for STATIC_KEEP_M of travel
     is made unknown in the stored state, and reads 0.0."""
-    if dyn_until[sx, sy, sz] > now:
+    if dyn_until[sx, sy, sz] > now or fast_until[sx, sy, sz] > now:
         return GRID_CAP
     if known[sx, sy, sz] == 0:
         return 0.0
@@ -365,7 +384,7 @@ def _fused_at(L, known, hit_travel, dyn_until, settled, sx, sy, sz, travel, now)
 
 
 @njit(cache=True, nogil=True)
-def _fuse(L, known, hit_travel, dyn_until, settled, off, travel, now):
+def _fuse(L, known, hit_travel, dyn_until, settled, fast_until, off, travel, now):
     """fused(): one pass over the whole grid, so the travel backstop visits every voxel."""
     nx, ny, nz = L.shape
     out = np.zeros((nx, ny, nz))
@@ -374,13 +393,13 @@ def _fuse(L, known, hit_travel, dyn_until, settled, off, travel, now):
         for gy in range(ny):
             sy = (gy + off[1]) % ny
             for gz in range(nz):
-                out[gx, gy, gz] = _fused_at(L, known, hit_travel, dyn_until, settled, sx, sy,
-                                            (gz + off[2]) % nz, travel, now)
+                out[gx, gy, gz] = _fused_at(L, known, hit_travel, dyn_until, settled, fast_until,
+                                            sx, sy, (gz + off[2]) % nz, travel, now)
     return out
 
 
 @njit(cache=True, nogil=True)
-def _columns(L, known, hit_travel, dyn_until, settled, off, travel, now, z_lo, z_hi,
+def _columns(L, known, hit_travel, dyn_until, settled, fast_until, off, travel, now, z_lo, z_hi,
              occ_threshold):
     """columns(): the same pass as _fuse, each voxel's value folded into its column's
     summary instead of stored."""
@@ -401,7 +420,8 @@ def _columns(L, known, hit_travel, dyn_until, settled, off, travel, now, z_lo, z
                 sz = zs[gz]
                 if dyn_until[sx, sy, sz] > now:
                     d = True
-                v = _fused_at(L, known, hit_travel, dyn_until, settled, sx, sy, sz, travel, now)
+                v = _fused_at(L, known, hit_travel, dyn_until, settled, fast_until, sx, sy, sz,
+                              travel, now)
                 if v != 0.0:
                     s = True
                 if v > occ_threshold and z_lo <= gz < z_hi:
@@ -474,7 +494,7 @@ def _settle_and_expire(alive, n, L, known, settled, dyn_until, dyn_since, dyn_cl
 
 
 @njit(cache=True, nogil=True)
-def _clear_columns(mask_xy, off, L, known, settled, dyn_until, dyn_since, dyn_class):
+def _clear_columns(mask_xy, off, L, known, settled, dyn_until, dyn_since, dyn_class, fast_until):
     nx, ny, nz = L.shape
     for gx in range(nx):
         for gy in range(ny):
@@ -488,6 +508,7 @@ def _clear_columns(mask_xy, off, L, known, settled, dyn_until, dyn_since, dyn_cl
                 dyn_until[sx, sy, sz] = 0.0
                 dyn_since[sx, sy, sz] = 0.0
                 dyn_class[sx, sy, sz] = 0
+                fast_until[sx, sy, sz] = 0.0
 
 
 class Columns(NamedTuple):
@@ -518,6 +539,7 @@ class ScanGrid:
         self.known = np.zeros(self.shape, np.uint8)
         self.hit_travel = np.zeros(self.shape)          # the camera's travel (m) at the last hit
         self.hit_time = np.zeros(self.shape)            # the frame stamp (s) of the last hit
+        self.fast_until = np.zeros(self.shape)          # the near layer holds it until (s)
         self.dyn_until = np.zeros(self.shape)           # 0: not dynamic
         self.dyn_since = np.zeros(self.shape)           # 0: not seen continuously
         self.dyn_class = np.zeros(self.shape, np.uint8)
@@ -546,7 +568,7 @@ class ScanGrid:
                                                               for _ in range(4))
         self.now = 0.0
         self.travel = 0.0
-        self._reset_values = {'L': L_MIN, 'known': 0, 'hit_travel': 0.0, 'hit_time': 0.0, 'dyn_until': 0.0,
+        self._reset_values = {'L': L_MIN, 'known': 0, 'hit_travel': 0.0, 'hit_time': 0.0, 'fast_until': 0.0, 'dyn_until': 0.0,
                               'dyn_since': 0.0, 'dyn_class': 0, 'settled': 0}
 
     def roll(self, shift_voxels):
@@ -619,7 +641,9 @@ class ScanGrid:
                             self.shape, self.vox_stamp, self.col_hit, self.col_vacate,
                             self.L, self.known, self.hit_travel, self.hit_time, self.dyn_until,
                             self.dyn_since, self.dyn_stamp, self.settled, self.frame, travel,
-                            now, vacated, born)
+                            now, vacated, born, self.fast_until,
+                            np.asarray(T, np.float64)[:3, 3] - np.asarray(origin, np.float64),
+                            float(self.resolution))
         _drop_vacated(vacated, nvac, self.col_hit, self.vox_stamp, self.L, self.known,
                       self.settled, self.frame)
         _forget(self.L, self.known, self.hit_time, self.settled, now)
@@ -650,14 +674,14 @@ class ScanGrid:
         and no dynamic voxel there: under the body nothing is, or moves."""
         _clear_columns(np.ascontiguousarray(mask_xy, dtype=np.bool_), self.off, self.L,
                        self.known, self.settled, self.dyn_until, self.dyn_since,
-                       self.dyn_class)
+                       self.dyn_class, self.fast_until)
 
     def fused(self):
         """The grid the planner reads, float64 in grid order: +GRID_CAP occupied,
         -GRID_CAP known free, 0.0 unknown. Also applies the STATIC_KEEP_M backstop, at
         the travel of the last update."""
         return _fuse(self.L, self.known, self.hit_travel, self.dyn_until, self.settled,
-                     self.off, self.travel, self.now)
+                     self.fast_until, self.off, self.travel, self.now)
 
     def columns(self, z_lo, z_hi, occ_threshold):
         """fused() reduced per column, as Columns, without building the 3D grid: the band
@@ -666,8 +690,8 @@ class ScanGrid:
         STATIC_KEEP_M backstop as fused() does."""
         z_lo, z_hi = int(z_lo), int(z_hi)
         return Columns(*_columns(self.L, self.known, self.hit_travel, self.dyn_until,
-                                 self.settled, self.off, self.travel, self.now, z_lo, z_hi,
-                                 float(occ_threshold)), z_lo, z_hi)
+                                 self.settled, self.fast_until, self.off, self.travel, self.now,
+                                 z_lo, z_hi, float(occ_threshold)), z_lo, z_hi)
 
     def log_odds(self):
         """The static layer's log-odds in grid order, NaN where unknown."""

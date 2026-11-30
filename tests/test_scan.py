@@ -2296,6 +2296,22 @@ class TrackTest(unittest.TestCase):
         self.assertIn('e_left=+0.100', lines[0])
         self.assertIn(f'vy={sent[-1].linear.y:+.3f}', lines[0])
 
+    def test_the_depth_brake_caps_the_forward_speed_while_fresh(self):
+        self._robot(0.0, 0.0, 0.0)
+        self._dense([[0.06 * k, 0.0] for k in range(31)], [0.0] * 31)            # 0.6 m/s along x
+        self.c.prev_cmd.linear.x = 0.6
+        self.c._brake = (0.3, time.monotonic())
+        self.assertAlmostEqual(self.c._gentle(self.c._track_dense(0.1), 0.1).linear.x, 0.3)
+        self.c._brake = (0.3, time.monotonic() - 1.0)                            # stale
+        self.assertGreater(self.c._gentle(self.c._track_dense(0.1), 0.1).linear.x, 0.5)
+
+    def test_a_brake_under_the_chassis_floor_stands_it(self):
+        self._robot(0.0, 0.0, 0.0)
+        self._dense([[0.06 * k, 0.0] for k in range(31)], [0.0] * 31)
+        self.c.prev_cmd.linear.x = 0.6
+        self.c._brake = (0.5 * ROBOT_CONFIG.min_linear_vel, time.monotonic())
+        self.assertEqual(self.c._gentle(self.c._track_dense(0.1), 0.1).linear.x, 0.0)
+
     def test_far_off_its_heading_it_turns_in_place_and_says_so(self):
         self._robot(0.0, 0.0, 0.0)
         self._dense([[0.0, 0.03 * k] for k in range(31)], [np.pi / 2] * 31)      # off to the left

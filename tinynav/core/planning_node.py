@@ -46,6 +46,7 @@ from tinynav.core.mover_tracker import forecast
 from tinynav.core.movers_msg import MOVERS_TOPIC, decode as decode_movers
 from tinynav.core.occupancy_layers import (DETECTOR_SILENT_NS, FLOOR_SLAB_M, LOST_HOLD_S, MASK_WAIT_NS,
                                            DetectionMasks)
+from tinynav.core.brake import Brake, depth_points, path_gap
 from tinynav.core.scan_grid import ScanGrid
 from tinynav.core.robot_specs import (ROBOT_CONFIG, ObstacleConfig, FLOOR_CLEARANCE_M,
                                       circles_over, footprint_scale_label, footprint_scale_valid,
@@ -480,6 +481,9 @@ SCAN_FOOT_CLEARANCE_M = ROBOT_CONFIG.scan_side_clearance if SCAN_UNDILATED else 
 #: trajectory's clock stands (go2_execution_frozen). A turn to the trajectory's heading over
 #: SCAN_TURN_CHECK_RAD is checked for what the body sweeps turning in place.
 SCAN_REPLAN_M = 1.0
+#: The depth brake (brake.py) counts points from this high over the floor (m) up, or the
+#: model's step height where that is higher: the floor's own noise brakes nothing.
+BRAKE_FLOOR_M = 0.15
 SCAN_NO_REPLAN_M = 0.1
 SCAN_OFF_COURSE_M = 0.3
 SCAN_TARGET_MOVED_M = 0.5
@@ -930,6 +934,11 @@ class PlanningNode(Node):
         # What each frame decided (fwd_ok, follow, the first step's speed). Published rather
         # than only logged so a tracer can keep it: container logs do not survive the round.
         self.gate_pub = self.create_publisher(String, '/planning/gate', 10)
+        # The depth brake (brake.py): the forward speed cmd_vel_control may drive at, every
+        # depth frame with a goal.
+        self.brake_pub = self.create_publisher(Float32, '/planning/brake_speed', 10)
+        self._brake = Brake(ROBOT_CONFIG.max_linear_decel)
+        self._brake_last = None     # (t, control centre xy) of the last frame braked on
         # **The newest ready depth frame, never a queue of them** (_take_ready). A frame
         # that waited while the one before it was planned is planned on a world that has
         # moved on, and once the loop runs near the frame period a FIFO keeps every frame
@@ -2624,6 +2633,32 @@ class PlanningNode(Node):
             esdf = esdf_off_the_body(plan_mask, ESDF_map, *body) - SCAN_FOOT_CLEARANCE_M
             self._scan_frame(depth_msg.header, T, init_p, plan_mask, body, target, route_blocked, rem_here,
                              has_route, follow, esdf)
+
+        with Timer(text="[brake] Elapsed time: {milliseconds:.0f} ms"):
+            self._publish_brake(depth, T, init_p, now)
+
+    def _publish_brake(self, depth, T, init_p, now):
+        """/planning/brake_speed for this frame: the depth brake (brake.py) along the dense
+        trajectory just published, from the control centre; +inf without one. Points count
+        from the step height up (BRAKE ignores what the robot steps over), to the band's top."""
+        dense = self._scan_dense
+        speed = float('inf')
+        last, self._brake_last = self._brake_last, (now, init_p[:2].copy())
+        if dense is not None:
+            cfg = self.obstacle_config
+            floor = cfg.robot_z_bottom - FLOOR_CLEARANCE_M
+            pts = depth_points(depth, T, self.K, self.step,
+                               floor + max(cfg.step_height_m, BRAKE_FLOOR_M), cfg.robot_z_top)
+            front, _, half_w = self._collision_fp
+            gap = path_gap(pts[:, :2], np.vstack([init_p[None, :2], dense[0][:, :2]]), half_w, front)
+            moved = 0.0
+            if last is not None and 0.0 < now - last[0] < 0.5:
+                moved = float(np.hypot(*(init_p[:2] - last[1]))) / (now - last[0])
+            speed = self._brake.update(now, gap, moved)
+            if speed < ROBOT_CONFIG.traj_max_vel:
+                frame_log('INFO', f'brake gap={gap:.2f} closing={self._brake.closing:.2f} '
+                                  f'driven={moved:.2f} allow={speed:.2f}')
+        self.brake_pub.publish(Float32(data=speed))
 
 
 def main(args=None):

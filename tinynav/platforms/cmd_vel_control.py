@@ -3,7 +3,7 @@ from rclpy.node import Node
 from geometry_msgs.msg import Twist
 from nav_msgs.msg import Path
 from nav_msgs.msg import Odometry
-from std_msgs.msg import Bool
+from std_msgs.msg import Bool, Float32
 from rclpy.qos import DurabilityPolicy, QoSProfile
 from scipy.spatial.transform import Rotation as R
 import numpy as np
@@ -49,6 +49,10 @@ LEG_STALE_S = 0.3
 #: While the VIO is not trusted the controller drives on the leg odometry: the trajectory
 #: it had goes on this long (s), then it only turns to the heading it was at, and stops.
 DEAD_RECKON_MOVE_S = 1.0
+#: planning_node's depth brake (/planning/brake_speed, tinynav/core/brake.py) caps the forward
+#: speed while it is younger than this (s); older, the planner is not looking and the stale
+#: path guards stand in.
+BRAKE_FRESH_S = 0.5
 
 
 def _to_body(dx, dy, yaw):
@@ -180,6 +184,10 @@ class CmdVelControlNode(Node):
         #: `dense` is held for `_dead_reckon`: the VIO stopped being trusted while nav drove.
         self._held = False
         self.create_subscription(Odometry, '/unitree/odometry', self._on_leg_odom, 10)
+        #: (speed m/s, monotonic s received) of the last /planning/brake_speed.
+        self._brake = (float('inf'), -float('inf'))
+        self.create_subscription(Float32, '/planning/brake_speed',
+                                 lambda m: setattr(self, '_brake', (float(m.data), time.monotonic())), 10)
         self.dense = None           # (positions (S, 2), headings (S,), monotonic s received)
         #: The dense trajectories of the last second, oldest first; `dense` is the newest.
         self._denses = []
@@ -469,14 +477,24 @@ class CmdVelControlNode(Node):
             f't={self.exec_time:.2f} frozen={int(frozen)} '
             f'out vx={out.linear.x:.3f} vy={out.linear.y:+.3f} wz={out.angular.z:+.3f}')
 
+    def _brake_cap(self):
+        """The forward speed (m/s) the depth brake allows now, +inf when it is stale."""
+        speed, at = self._brake
+        return speed if time.monotonic() - at < BRAKE_FRESH_S else float('inf')
+
     def _gentle(self, cmd, dt):
         """The SCAN controller's `cmd`, as the chassis gets it, from `prev_cmd` (what was sent
         last). Turn, forward and sideways speed each grow at most SCAN_SPIN_ACC /
         max_linear_acc a second, from the chassis's floor where they start from rest, and
         shrink at once -- the chassis brakes itself, and a stop or a turn in place happens
         where the planner checked it; a reversal starts from zero. The faster it turns the
-        less it steps sideways, not at all at scan_max_vyaw."""
+        less it steps sideways, not at all at scan_max_vyaw. Forward is capped by the depth
+        brake first (_brake_cap)."""
         prev, out = self.prev_cmd, Twist()
+        cap = self._brake_cap()
+        if cmd.linear.x > cap:
+            # Under the chassis's floor it would not walk: it stands.
+            cmd.linear.x = cap if cap >= self.min_effective_linear_speed else 0.0
 
         def grow(v, p, rate, floor):
             had = abs(p) if v * p > 0.0 else 0.0

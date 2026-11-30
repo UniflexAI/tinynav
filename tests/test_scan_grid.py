@@ -6,8 +6,9 @@ import unittest
 import numpy as np
 
 from tinynav.core import occupancy_layers as ol
-from tinynav.core.scan_grid import (DYNAMIC_TTL_S, GRID_CAP, L_HIT, L_MAX, L_MIN, L_OCC, OCC_FORGET_S,
-                                    SETTLE_S, STATIC_KEEP_M, ScanGrid, Touched)
+from tinynav.core.scan_grid import (DYNAMIC_TTL_S, FAST_HOLD_S, FAST_MIN_HITS, FAST_RANGE_M, GRID_CAP,
+                                    L_HIT, L_MAX, L_MIN, L_OCC, OCC_FORGET_S, SETTLE_S, STATIC_KEEP_M,
+                                    ScanGrid, Touched)
 
 #: 64 x 48 pixels, 60 px focal length: ~56 deg wide, ~44 deg tall.
 _F, _W, _H = 60.0, 64, 48
@@ -149,6 +150,64 @@ class StaticTest(unittest.TestCase):
             self.frame(hit=[high], n=10)
         self.assertEqual(self.fused(low), 0.0)
         self.assertEqual(self.fused(high), GRID_CAP)
+
+    def rays(self, v, n_hit, n_pass=None, frames=1):
+        """`n_hit` rays of one frame ending in `v` (each counts a pass there too), or `n_pass`
+        going through it."""
+        h = n_hit
+        p = n_hit if n_pass is None else n_pass
+        z = np.zeros(1, np.int32)
+        self.touch(Touched(np.array([v], np.int32), np.array([h], np.int32), np.array([p], np.int32),
+                           z, z), frames)
+
+    def test_a_near_voxel_many_rays_end_in_is_occupied_at_once(self):
+        """A person walking at the robot is in new voxels every frame: the two-frame rule
+        never occupies one, the near layer does in one."""
+        v = self.vox(1.0, 0.0)
+        self.rays(v, FAST_MIN_HITS)
+        self.assertEqual(self.fused(v), GRID_CAP)
+        self.assertLess(self.G.log_odds()[v], L_OCC)
+        cols = self.G.columns(0, self.SHAPE[2], 0.05)
+        self.assertLess(cols.low[v[:2]], self.SHAPE[2])
+
+    def test_one_ray_is_not_enough_for_the_near_layer(self):
+        v = self.vox(1.0, 0.0)
+        self.rays(v, FAST_MIN_HITS - 1)
+        self.assertEqual(self.fused(v), -GRID_CAP)
+
+    def test_the_near_layer_lets_go_after_its_hold(self):
+        v = self.vox(1.0, 0.0)
+        self.rays(v, FAST_MIN_HITS)
+        self.frame(n=int(FAST_HOLD_S * 10) - 1)
+        self.assertEqual(self.fused(v), GRID_CAP)
+        self.frame(n=2)
+        self.assertEqual(self.fused(v), -GRID_CAP)
+
+    def test_a_ray_through_drops_the_near_layer_at_once(self):
+        v = self.vox(1.0, 0.0)
+        self.rays(v, FAST_MIN_HITS)
+        self.rays(v, 0, 1)
+        self.assertEqual(self.fused(v), -GRID_CAP)
+
+    def test_the_near_layer_is_near(self):
+        G = ScanGrid((140, 20, 20), _RES)
+        origin = np.array([0.0, -0.5, 0.0])
+        T = _camera_facing_world_x()
+        z = np.zeros(1, np.int32)
+        far, near = (int((FAST_RANGE_M + 0.5) / _RES), 10, 10), (int((FAST_RANGE_M - 0.5) / _RES), 10, 10)
+        for v in (far, near):
+            G.update(Touched(np.array([v], np.int32), np.array([4], np.int32), np.array([4], np.int32), z, z),
+                     np.full((_H, _W), np.nan, np.float32), T, _K, origin, 100.0, np.zeros(20, bool))
+        self.assertEqual(G.fused()[far], -GRID_CAP)
+        self.assertEqual(G.fused()[near], GRID_CAP)
+
+    def test_the_body_clears_the_near_layer(self):
+        v = self.vox(1.0, 0.0)
+        self.rays(v, FAST_MIN_HITS)
+        mask = np.zeros(self.SHAPE[:2], bool)
+        mask[v[:2]] = True
+        self.G.clear_under(mask)
+        self.assertEqual(self.fused(v), -GRID_CAP)
 
     def test_the_forgetting_is_the_old_grids_decay(self):
         """x0.99 a depth frame at 10.6 Hz, from the cap 0.2 to the 0.05 it was occupied above."""

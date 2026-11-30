@@ -984,3 +984,8 @@ def test_a_g1_turns_to_a_heading_led_by_its_own_carry_and_no_bursts():
     for name in ('go2', 'go2w', 'as2', 'as2w', 'b2', 'b2w'):
         assert turn(getattr(robot_specs, f'{name.upper()}_CONFIG')) == (13.0, True, 5.0), name
     assert turn(G1_CONFIG) == (7.0, False, 0.0)
+
+
+def test_the_depth_brake_brakes_nothing_scan_plans_past():
+    from tinynav.core import brake, planning_node
+    assert brake.BRAKE_SIDE_M < planning_node.SCAN_MARGIN_M
