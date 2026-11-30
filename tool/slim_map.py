@@ -1,4 +1,4 @@
-"""Rewrite a built map's depths and SuperPoint descriptors in `map_store`'s encoding.
+"""Rewrite a built map's depths and SuperPoint descriptors in TinyNavDB's encoding.
 
 Maps built before it hold depth as float32 metres (1.36 MB a keyframe at 640x544)
 and descriptors as float32; this stores depth as uint16 millimetres and the
@@ -22,7 +22,7 @@ import time
 
 import numpy as np
 
-from tinynav.core.map_store import DEPTH_SCALE, decode_depth, encode_depth, half_descriptors
+from tinynav.core.build_map_node import DEPTH_SCALE, TinyNavDB
 
 #: An encoded depth is the original rounded to whole mm (plus float32's rounding).
 _DEPTH_TOL_M = 0.5 / float(DEPTH_SCALE) + 1e-6
@@ -33,9 +33,20 @@ def _store_bytes(map_dir: str, name: str) -> int:
                if f == name or f.startswith(name + '.'))
 
 
+def half_descriptors(features: dict) -> dict:
+    """Narrow legacy FP32 descriptors only when every value is exactly representable."""
+    descps = features.get('descps')
+    if descps is None or np.asarray(descps).dtype != np.float32:
+        return features
+    half = descps.astype(np.float16)
+    if not np.array_equal(half.astype(np.float32), descps):
+        return features
+    return {**features, 'descps': half}
+
+
 def _slim_depth(value):
     value = np.asarray(value)
-    return value if value.dtype == np.uint16 else encode_depth(value)
+    return value if value.dtype == np.uint16 else TinyNavDB.encode_depth(value)
 
 
 def _depth_matches(original, stored) -> bool:
@@ -43,7 +54,7 @@ def _depth_matches(original, stored) -> bool:
     original = np.asarray(original)
     if original.dtype == np.uint16:
         return np.array_equal(original, stored)
-    decoded = decode_depth(stored)
+    decoded = TinyNavDB.decode_depth(stored)
     kept = np.asarray(stored) != 0
     mm = np.rint(original.astype(np.float64) * float(DEPTH_SCALE))
     usable = np.isfinite(mm) & (mm > 0) & (mm <= np.iinfo(np.uint16).max)

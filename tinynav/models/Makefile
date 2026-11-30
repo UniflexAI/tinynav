@@ -88,15 +88,17 @@ $(DINO_ENGINE): $(DINO_ONNX)
         --shapes='pixel_values':1x3x224x224 --fp16
 
 
-$(LIGHTGLUE_ENGINE): $(LIGHTGLUE_ONNX)
+$(LIGHTGLUE_ENGINE): $(LIGHTGLUE_ONNX) Makefile
 	$(TRTEXEC) --onnx=$< --saveEngine=$@ \
+        --inputIOFormats=fp32:chw,fp32:chw,fp16:chw,fp16:chw,bool:chw,bool:chw,int32:chw,int32:chw,fp32:chw \
         --precisionConstraints=obey \
         --layerPrecisions="/backbone/self_attn.0/inner_attn/Einsum:fp16","/backbone/self_attn.0/inner_attn_1/Einsum:fp16" \
         --fp16
 
 # SuperPoint: one plan, dynamic (RealSense 240x424 + Looper 320x272).
-$(SUPERPOINT_ENGINE): $(SUPERPOINT_ONNX)
+$(SUPERPOINT_ENGINE): $(SUPERPOINT_ONNX) Makefile
 	$(TRTEXEC) --onnx=$< --saveEngine=$@ \
+        --outputIOFormats=fp32:chw,fp32:chw,fp16:chw,bool:chw \
         --minShapes=image:1x1x240x272 \
         --optShapes=image:1x1x320x424 \
         --maxShapes=image:1x1x320x424 \
