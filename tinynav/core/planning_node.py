@@ -453,6 +453,7 @@ class PlanningNode(Node):
         msg.info.origin.orientation.w = 1.0
         msg.data = array.array('b', np.where(mask, 100, 0).astype(np.int8).ravel(order="F").tobytes())
         self.obstacle_mask_pub.publish(msg)
+        self.llm.known(msg)
 
     def publish_height_map(self, origin, esdf_map, header):
         height_normalized = np.clip(esdf_map / 2.0 * 255, 0, 255).astype(np.uint8)

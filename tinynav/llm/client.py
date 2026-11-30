@@ -8,7 +8,7 @@ import time
 import uuid
 
 
-def target_for(action, original, current, grid):
+def target_for(action, original, current, grid, *, known=None):
     if action["action"] != "move":
         raise ValueError("Choose a move candidate; in-place rotation is not supported")
     before, pose = original.get("pose"), current.get("pose")
@@ -39,6 +39,10 @@ def target_for(action, original, current, grid):
         raise ValueError("Invalid target candidate")
     from tinynav.llm.robot import clear_corridor
 
+    if original.get("robot_geometry") != current.get("robot_geometry"):
+        raise ValueError(
+            "Robot geometry changed while the model was thinking; observe again"
+        )
     if (
         grid is None
         or grid.header.frame_id != pose["frame"]
@@ -49,11 +53,19 @@ def target_for(action, original, current, grid):
             point["y"],
             grid,
             egress=point.get("recovery") == "verified_backtrack",
+            geometry=current.get("robot_geometry"),
+            yaw_deg=pose["yaw_deg"],
         )
     ):
         raise ValueError(
             "The target corridor is blocked or unknown; target was not sent"
         )
+    from tinynav.llm.corridors import known_corridor
+
+    if point.get("forward_m", 0) > 0.6 and not known_corridor(
+        pose, point, grid, known, current.get("robot_geometry")
+    ):
+        raise ValueError("Far target is outside current observed space; observe again")
     return {
         "x": point["x"],
         "y": point["y"],
@@ -89,6 +101,7 @@ class PlannerClient:
                 return
             with self.lock:
                 self.at = time.monotonic()
+                self.robot_geometry = value.get("robot_geometry")
                 self.ready = value.get("ready", True)
                 # Discovery/executor backlog can age an unaccepted packet. Keep
                 # retrying fresh packet stamps within the bounded handshake.
@@ -132,6 +145,15 @@ class PlannerClient:
                 getattr(self, "ready", True)
                 and time.monotonic() - self.at < 3
                 and self.pub.get_subscription_count() > 0
+            )
+
+    def geometry(self):
+        with self.lock:
+            value = getattr(self, "robot_geometry", None)
+            return (
+                dict(value)
+                if isinstance(value, dict) and time.monotonic() - self.at < 3
+                else None
             )
 
     def send(self, body):

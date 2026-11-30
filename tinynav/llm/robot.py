@@ -23,6 +23,8 @@ class LiveRobot:
         self.frame = self.pose = self.grid = None
         self.frame_at = self.pose_at = self.grid_at = 0.0
         self.stamps = {}
+        self.known = None
+        self.known_at = 0.0
         self._tracked_id = None
         self.planner = PlannerClient(node)
         self.planner.on_status = self.on_status
@@ -30,6 +32,9 @@ class LiveRobot:
 
         self.recovery = NativeRecovery(node, self)
         node.localization_recovery = self.recovery
+        node.create_subscription(
+            OccupancyGrid, "/planning/known_space", lambda m: self.note("known", m), 1
+        )
         from nav_msgs.msg import Path
         from tinynav.llm.topics import PATH
 
@@ -154,6 +159,20 @@ class LiveRobot:
             else "local",
             "planner_available": bool(self.planner and self.planner.available()),
         }
+        geometry = (
+            self.planner.geometry()
+            if self.planner and hasattr(self.planner, "geometry")
+            else None
+        )
+        result["robot_geometry"] = geometry
+        with self.lock:
+            known = (
+                getattr(self, "known", None)
+                if time.monotonic() - getattr(self, "known_at", 0) < 1
+                else None
+            )
+        result["known_space_available"] = known is not None
+
         if pose is not None:
             stamp = getattr(pose.header, "stamp", None)
             result["odom_stamp_ns"] = (
@@ -175,7 +194,7 @@ class LiveRobot:
                 and ages["grid_age_s"] < 2
                 and grid.header.frame_id == pose.header.frame_id
             ):
-                result["candidates"] = candidates(result["pose"], grid)
+                result["candidates"] = candidates(result["pose"], grid, geometry, known)
         with self.lock:
             image_stamp = self.stamps.get("frame")
         result["image_stamp_ns"] = (
@@ -271,7 +290,12 @@ class LiveRobot:
             current = self.snapshot(False)
             with self.lock:
                 grid = self.grid
-            target = target_for(action, observation, current, grid)
+                known = (
+                    getattr(self, "known", None)
+                    if time.monotonic() - getattr(self, "known_at", 0) < 1
+                    else None
+                )
+            target = target_for(action, observation, current, grid, known=known)
             with self.node._llm_dispatch_lock:
                 if cancel.is_set():
                     raise ValueError("Navigation changed; stale target ignored")
@@ -313,7 +337,12 @@ class LiveRobot:
                     time.sleep(0.05)
                 with self.lock:
                     grid = self.grid
-                target = target_for(action, observation, current, grid)
+                    known = (
+                        getattr(self, "known", None)
+                        if time.monotonic() - getattr(self, "known_at", 0) < 1
+                        else None
+                    )
+                target = target_for(action, observation, current, grid, known=known)
                 target["observed_ns"] = current.get("observed_ns")
                 self.node.prepare_llm_target()
                 self.node.ensure_motion_control()

@@ -4,14 +4,16 @@ import json
 import time
 import numpy as np
 from std_msgs.msg import String, Empty
-from nav_msgs.msg import Path
+from nav_msgs.msg import Path, OccupancyGrid
 from .goals import LocalTarget
+from .footprint import planner_geometry, known_space_message
 from .topics import TARGET, STATUS, PATH
 
 
 class PlanningBridge:
     def __init__(self, node):
         self.node = node
+        self.robot_geometry = planner_geometry(node)
         self.goals = LocalTarget()
         self.pose = None
         self.frame = None
@@ -21,11 +23,19 @@ class PlanningBridge:
         self.observed_in_sync = False
         self.status_pub = node.create_publisher(String, STATUS, 1)
         self.path_pub = node.create_publisher(Path, PATH, 1)
+        self.known_pub = node.create_publisher(
+            OccupancyGrid, "/planning/known_space", 1
+        )
         node.create_subscription(String, TARGET, self.command, 10)
         node.create_timer(0.2, self.tick)
         node.create_subscription(
             Empty, "/nav/odom_break", self.invalidate_coordinates, 10
         )
+
+    def known(self, obstacles):
+        message = known_space_message(self.node, obstacles)
+        if message is not None:
+            self.known_pub.publish(message)
 
     def invalidate_coordinates(self, _msg):
         self.clear("failed", "localization coordinate epoch invalidated")
@@ -45,6 +55,7 @@ class PlanningBridge:
     def say(self):
         state = self.goals.snapshot()
         state.update(
+            robot_geometry=self.robot_geometry,
             stamp_ns=self.node.get_clock().now().nanoseconds,
             navigation=self.navigation,
             boundary_ns=self.boundary,

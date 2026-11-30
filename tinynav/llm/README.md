@@ -74,9 +74,22 @@ Connection tests never issue targets.
 
 ## Planning and navigation
 
-The model chooses a short candidate from the current pose and obstacle grid;
-it cannot supply arbitrary coordinates or velocities. Candidates use a conservative
-0.5 m clearance corridor. The target is revalidated after the model response;
+The model chooses a bounded candidate from the current pose and obstacle grid;
+it cannot supply arbitrary coordinates or velocities. The running planner advertises
+its own body dimensions and optical-camera offset, avoiding observer/SDK import-path
+mismatches. Candidates check the oriented body, the initial turn about its control
+center and the translation sweep on the existing inflated obstacle map, with an
+additional 5 cm sampling margin. The SDK's final trajectory collision policy is
+unchanged. Without advertised geometry, the previous conservative filter remains.
+
+Forward points include 0.6 m, and optional 1.2/2 m points when the complete corridor
+and fresh ray-carved depth coverage beyond the short-step horizon permit them.
+`/planning/known_space` distinguishes observed rays from unobserved obstacle-map
+zeros. Missing, stale or incompatible coverage withholds far points. Prefer longer
+points along visible continuous corridors and short points at doors, corners or
+uncertainty. These bounds do not certify terrain or object/destination visibility.
+
+The target is revalidated after the model response;
 stale poses, changed frames, unavailable candidates and new obstacles fail closed.
 These are local obstacle checks, not a guarantee of traversable terrain or an
 guarantee that an arbitrary destination or object can be found autonomously.
@@ -155,8 +168,8 @@ grid again at dispatch. The two-backtrack limit does not enable generic blind
 reversing. Only these verified recovery candidates may exit a pre-existing
 inflated clearance overlap, with monotonically increasing nearest-obstacle
 clearance and a fully clear endpoint; unknown cells remain closed and the SDK's
-trajectory collision checks are unchanged. Ordinary candidates retain the
-original filter. Known dead-end endpoints are excluded from subsequent proposals.
+trajectory collision checks are unchanged. Ordinary candidates use the
+body-shaped proposal filter described above and cannot use this egress exception. Known dead-end endpoints are excluded from subsequent proposals.
 If no checked ordinary/retreat path exists, the task enters `waiting_path`, shows
 **Task paused**, retains its objective, and asks for repositioning followed by a
 new request. It does not infer repeatedly from the same fresh wall view.
@@ -200,3 +213,10 @@ profile and the real Office image/depth/planner flow; it must run only in the
 configured simulation domain. No user API settings or images belong in Git.
 Body-frame IMU and clearance adapters still need physical hardware validation;
 these injections do not reproduce real low-texture VIO behavior.
+
+
+The narrow-corridor/longer-goal follow-up is paired with Pilot's optional `llm_nav`
+plugin and its resident-planner adapter. Pilot reads the same provider geometry
+without changing the SDK submodule. Geometry changes, newly occupied/unknown cells,
+and lost observed coverage reject a stale model target before dispatch. Verified
+backtrack recovery keeps its existing bounded history/egress checks.

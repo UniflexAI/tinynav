@@ -199,6 +199,7 @@ def main():
     spin.start()
     try:
         until(lambda: robot.snapshot().get("candidates") and robot.planner.available())
+        until(lambda: robot.snapshot().get("robot_geometry") and robot.snapshot().get("known_space_available"))
 
         def request(session):
             job = engine.submit(
