@@ -9,6 +9,7 @@ and a reverse gate. With no route available it falls back to distance-to-goal.
 
 
 import heapq
+import sys
 import json
 import array
 from functools import partial
@@ -676,6 +677,15 @@ ARRIVE_TICK_S = 0.1
 CLEARANCE_M = 2.0
 #: Rows this close to the fastest count as equally fast; the least motion among them wins.
 TIE_S = 0.15
+#: `--map-only` (pilot-nav.json's `local_map`: pilot runs it to show the local map while
+#: nav is off): the occupancy grid, the ESDF and the obstacle mask as ever, from at most
+#: one frame every MAP_ONLY_PERIOD_S, and no goal -- no target, stop pose or route is
+#: subscribed, so no trajectory is generated or goes out. The controller is not run beside
+#: it; this is what keeps a map-only planner from ever having a plan for one.
+MAP_ONLY_ARG = '--map-only'
+MAP_ONLY_PERIOD_S = 0.2
+#: Taken a little early: a 10 Hz camera's every other frame, whose stamps jitter, is 5 Hz.
+MAP_ONLY_SLACK_S = 0.02
 
 
 def select_by_time(vx, yaw, scores, arrive_t, end_rem, end_dev, end_rerr, end_gerr,
@@ -990,8 +1000,14 @@ class PlanningNode(Node):
     candidates only), subject to a hard collision filter and a reverse gate.
     """
 
-    def __init__(self, node_name='planning_node'):
+    def __init__(self, node_name='planning_node', map_only=None):
         super().__init__(node_name)
+        #: MAP_ONLY_ARG: the map without a goal. None reads the command line.
+        self._map_only = (MAP_ONLY_ARG in sys.argv) if map_only is None else bool(map_only)
+        self._map_only_last = None
+        if self._map_only:
+            self.get_logger().info(f'Map only: no target, stop pose or route; a frame '
+                                   f'every {MAP_ONLY_PERIOD_S:.1f} s at most')
         cf, cr, ch = ROBOT_CONFIG.collision_footprint()
         self.get_logger().info(
             f"Robot: {ROBOT_CONFIG.name} (footprint fwd/rear/half-w "
@@ -1117,16 +1133,18 @@ class PlanningNode(Node):
         self._last_yaw = 0.0  # its first step's world yaw rate
         self._turn_heading = None  # world heading the last choice turns to, if a turn row
 
-        self.create_subscription(Odometry, '/control/target_pose', self.target_pose_callback, 10)
+        if not self._map_only:
+            self.create_subscription(Odometry, '/control/target_pose', self.target_pose_callback, 10)
         self.target_pose = None
 
-        self.poi_change_sub = self.create_subscription(Odometry, "/mapping/poi_change", self.poi_change_callback, 10)
+        self.poi_change_sub = (None if self._map_only else self.create_subscription(
+            Odometry, "/mapping/poi_change", self.poi_change_callback, 10))
 
         # map_node's global plan already avoids static obstacles by construction --
         # DWA scoring below just needs it as two queryable maps (build_route_fields).
         self._tf_buffer = Buffer()
         self._tf_listener = TransformListener(self._tf_buffer, self)
-        self.global_route_sub = self.create_subscription(
+        self.global_route_sub = None if self._map_only else self.create_subscription(
             Path, '/mapping/global_plan', self._on_global_route, 1
         )
         self._global_route_map_xy = None
@@ -1179,7 +1197,8 @@ class PlanningNode(Node):
         # map_node's stop pose: where the strict-follow check ends (route_blocked_ahead).
         self._stop_xy = None
         self._stop_stamp_ns = None
-        self.create_subscription(Odometry, '/control/stop_pose', self.stop_pose_callback, 10)
+        if not self._map_only:
+            self.create_subscription(Odometry, '/control/stop_pose', self.stop_pose_callback, 10)
 
         # The loaded map's footprint_scale, a factor per direction (the pilot plugin
         # `footprint`, which pilot-nav.json's planner.footprint_scale capability gates),
@@ -1566,9 +1585,21 @@ class PlanningNode(Node):
                 col[back] = moved
         return cols
 
+    def _map_only_skips(self, stamp) -> bool:
+        """Map only: whether this frame comes under MAP_ONLY_PERIOD_S after the last one
+        taken (a stamp going back, as a replay's does, is taken)."""
+        if not self._map_only:
+            return False
+        now = stamp.sec + stamp.nanosec * 1e-9
+        last = self._map_only_last
+        if last is not None and 0.0 <= now - last < MAP_ONLY_PERIOD_S - MAP_ONLY_SLACK_S:
+            return True
+        self._map_only_last = now
+        return False
+
     @Timer(name="Planning Loop", text="\n\n[{name}] Elapsed time: {milliseconds:.0f} ms")
     def sync_callback(self, depth_msg, odom_msg):
-        if self.K is None:
+        if self.K is None or self._map_only_skips(depth_msg.header.stamp):
             return
         with Timer(name='preprocess', text="[{name}] Elapsed time: {milliseconds:.0f} ms"):
             depth = self.bridge.imgmsg_to_cv2(depth_msg, desired_encoding='32FC1')

@@ -7,6 +7,7 @@
   "processes": {"planning": "tinynav/core/planning_node.py",
                 "planning_vis": "tinynav/core/planning_vis_node.py",
                 "cmd_vel_control": "tinynav/platforms/cmd_vel_control.py"},
+  "local_map": {"planning": ["--map-only"], "planning_vis": []},
   "map_settings": {
     "strict_follow": {"type": "boolean", "title": "Strict Follow",
                       "description": "Don't go round route obstacles early",
