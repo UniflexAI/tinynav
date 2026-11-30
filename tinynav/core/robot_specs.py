@@ -251,9 +251,9 @@ B2_CONFIG = RobotConfig(
     # the camera without its lens windows: the glass centre, the left lens assumed at
     # the insight9's 0.05; +-0.01.
     camera_fwd=0.40, camera_left=0.050,
-    # The operator's call, 2026-11-30: 0.05 let it run along walls; the samples stay
-    # as dense as at 0.05.
-    safety_radius=0.2, lattice_radius=0.05,
+    # The operator's call, 2026-11-30: 0.05 let it run along walls, 0.2 closed narrow
+    # passages to the way-round search; the samples stay as dense as at 0.05.
+    safety_radius=0.15, lattice_radius=0.05,
     # The operator's call, 2026-10-13, as go2's: a 15-degree turn row reaches the chassis
     # as 0.1-0.26 rad/s, and b2 yawed 0.06 rad/s on those (122, round r11, 90s stuck).
     min_angular_vel=0.2,
