@@ -413,8 +413,9 @@ def with_measured_camera(config, path=CAMERA_OFFSET_PATH):
     """`config` with what the rig's file at `path` sets, each part optional: the camera
     offset (`forward_m` / `left_m`, the looper plugin's), the obstacle band's bottom
     FLOOR_CLEARANCE_M above the floor when its height was measured (`floor_at` /
-    `up_m`), the footprint (all of FOOTPRINT_FIELDS, written by hand) and the
-    `footprint_scale` collision checking applies to it; the type's value for anything
+    `up_m`), the footprint (all of FOOTPRINT_FIELDS, written by hand), the
+    `footprint_scale` collision checking applies to it and the obstacle map's
+    `dilation_cells` (by hand); the type's value for anything
     it does not set. `config` itself when there is no file or it cannot be read. An
     unreadable one is said on stderr, because every process that plans imports this
     and none of them should fail to start over it."""
@@ -437,6 +438,9 @@ def with_measured_camera(config, path=CAMERA_OFFSET_PATH):
         if 'floor_at' in doc:
             out = replace(out, obstacle=replace(
                 out.obstacle, robot_z_bottom=-(float(doc['up_m']) - FLOOR_CLEARANCE_M)))
+        if 'dilation_cells' in doc:
+            out = replace(out, obstacle=replace(
+                out.obstacle, dilation_cells=int(doc['dilation_cells'])))
         return out
     except (KeyError, TypeError, ValueError) as e:
         print(f"robot_specs: ignoring {path}, not a camera offset ({e!r})", file=sys.stderr)
