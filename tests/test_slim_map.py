@@ -304,3 +304,21 @@ def test_a_store_in_several_files_is_refused(tmp_path):
         d.update(entries)
     assert _run(tmp_path, *NO_CHECKS) == 2
     assert not any('_slim_' in f for f in os.listdir(tmp_path))
+
+
+def test_a_compact_flexglue_record_survives_slimming_and_still_expands(tmp_path):
+    """8036's features.db carries COMPACT_KEY records next to the SuperPoint ones."""
+    from tinynav.core.flexglue import COMPACT_KEY, compress_description, expand_description, load_basis
+    basis = load_basis()
+    rng = np.random.default_rng(32)
+    _write_old_map(tmp_path, rng)
+    compact = compress_description({'features': rng.standard_normal((1, 256, 8, 8)).astype(np.float32),
+                                    'image_size': (64, 48)}, basis)
+    with shelve.open(str(tmp_path / 'features')) as f:
+        for k in list(f.keys()):
+            f[k] = {**f[k], COMPACT_KEY: compact}
+    assert _run(tmp_path, *NO_CHECKS) == 0
+    with shelve.open(str(tmp_path / 'features'), flag='r') as f:
+        for k in f.keys():
+            assert pickle.dumps(f[k][COMPACT_KEY]) == pickle.dumps(compact)
+            assert expand_description(f[k][COMPACT_KEY], basis)['features'].shape == (1, 256, 8, 8)
