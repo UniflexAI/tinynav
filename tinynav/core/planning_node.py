@@ -243,6 +243,18 @@ def obstacles_from_columns(low, high, z_lo, z_hi, origin, resolution, robot_z, c
 LEVEL_CAMERA = np.array([[0.0, 0.0, 1.0], [-1.0, 0.0, 0.0], [0.0, -1.0, 0.0]])
 
 
+def way_direction(p, way, goal):
+    """The direction (2,) a plan from `p` (x, y) sets off in: to the first point of `way`
+    ((N, 2) or None) SCAN_WAY_AHEAD_M or more off, else to its last, else to `goal`. Not unit
+    length; zero when everything is at `p`."""
+    p = np.asarray(p, float)
+    if way is not None and len(way):
+        w = np.asarray(way, float) - p
+        far = np.flatnonzero(np.hypot(w[:, 0], w[:, 1]) >= SCAN_WAY_AHEAD_M)
+        return w[far[0]] if far.size else w[-1]
+    return np.asarray(goal, float) - p
+
+
 def _hold_to(trajectories, num_steps):
     """Pad each trajectory to `num_steps` by holding its last pose."""
     extra = num_steps - trajectories.shape[1]
@@ -520,6 +532,13 @@ SCAN_START_BUDGET_SHARE = 0.5
 #: last leg's trajectory, which left its start to SCAN: 150 deg off the nose on 8038
 #: (2026-11-30, step 18), turned to in place and back. Frames come every ~0.1 s while driving.
 SCAN_STALE_S = 1.0
+#: A plan made under way starts at the driven trajectory's velocity only where that leads
+#: along the new way: the way's direction is to its first point SCAN_WAY_AHEAD_M (m) off, else
+#: to its end, else to the local target (way_direction). Against it -- the way round now on the
+#: other side, behind --, it is planned from rest: carried on, it was a U-turn on the spot whose
+#: heading swept round the side it bulged to, and the controller turning in place after it
+#: turned the long way (the g1, r7 2026-12-01 13:07:57, 190 deg left for 160 deg right).
+SCAN_WAY_AHEAD_M = 0.5
 #: The escape (tinynav_scan_bind.escape, _escape_step): ESCAPE_AFTER_S (s) into a standstill
 #: -- one lasting while the robot stays within ESCAPE_EPISODE_M (m) of where it first stood and
 #: no plan is driven; step 1's moves (_scan_escape) inside it do not end it, and stop being
@@ -2297,7 +2316,7 @@ class PlanningNode(Node):
             v0 = a0 = np.zeros(2)
             if traj is not None:
                 _, v, a = self._scan.evaluate(traj['ctrl'], traj['ts'], np.array([traj['t']]))
-                if float(v[0] @ (np.asarray(target[:2]) - init_p[:2])) >= 0.0:
+                if float(v[0] @ way_direction(init_p[:2], way, goal)) >= 0.0:
                     v0, a0 = v[0], a[0]
             # GEN_NEW_TRAJ (nothing driven): the polynomial first guess once, random ones on every
             # call after a failure; REPLAN_TRAJ: the polynomial, then random -- with reach's A* way

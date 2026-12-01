@@ -1215,6 +1215,43 @@ class NodeTest(unittest.TestCase):
             _, _, said, _ = self._frame(np.zeros(SHAPE, bool), [0.0, 0.0], 0.0, [4.0, 0.0], 100.1)
         self.assertNotIn(', along', said)
 
+    def test_a_way_leading_back_is_planned_from_rest(self):
+        """Driving +x, the way round now leads back behind the robot while the target is still
+        ahead of it: planned from rest, the trajectory sets off along the way -- not a U-turn on
+        the spot from the driven velocity, whose heading sweeps the long way round."""
+        self._frame(np.zeros(SHAPE, bool), [0.0, 0.0], 0.0, [4.0, 0.0], 100.0)
+        traj = self.n._scan_traj
+        traj['t'] = 1.0
+        here, v, _ = sb.evaluate(traj['ctrl'], traj['ts'], np.array([1.0]))
+        self.assertGreater(v[0][0], 0.1)                         # under way, +x
+        calls = []
+
+        def spy(*a, **k):
+            calls.append(np.asarray(a[5], float).copy())
+            return sb.plan(*a, **k)
+        self.n._scan = _bind(plan=spy)
+        x = float(here[0][0])
+        # A wall from just ahead on, between the robot and a target ahead-left: the way is
+        # round its near end, behind the robot.
+        mask = _box(np.zeros(SHAPE, bool), x - 0.6, 8, 0.6, 1.0)
+        target = [x + 0.6, 2.5]
+        _, _, said, stopped = self._frame(mask, [x, 0.0], 0.0, target, 101.0)
+        self.assertFalse(stopped, said)
+        self.assertTrue(said.startswith('plan'), said)
+        np.testing.assert_allclose(calls[0], [0.0, 0.0])
+        # Where it leaves for: its first point 0.3 m off. (The first dense poses may face the
+        # nose: from rest a slow model's trajectory moves under 1 cm in SCAN_LOOK_S.)
+        t = self.n._scan_traj
+        pos = sb.evaluate(t['ctrl'], t['ts'], np.arange(0.0, t['duration'], 0.05))[0]
+        off = pos[np.argmax(np.hypot(*(pos - [x, 0.0]).T) >= 0.3)] - [x, 0.0]
+        self.assertGreater(abs(np.degrees(np.arctan2(off[1], off[0]))), 90.0)   # back round the wall
+
+    def test_the_way_direction_is_to_its_first_point_half_a_metre_off(self):
+        way = [[0.0, 0.0], [0.1, 0.0], [0.2, 0.3], [-0.5, 0.5], [3.0, 3.0]]
+        np.testing.assert_allclose(pn.way_direction([0.0, 0.0], way, [9.0, 9.0]), [-0.5, 0.5])
+        np.testing.assert_allclose(pn.way_direction([0.0, 0.0], way[:3], [9.0, 9.0]), [0.2, 0.3])
+        np.testing.assert_allclose(pn.way_direction([1.0, 0.0], None, [9.0, 9.0]), [8.0, 9.0])
+
     def test_its_clock_stands_while_the_controller_turns_first(self):
         mask = np.zeros(SHAPE, bool)
         _, _, said, _ = self._frame(mask, [0.0, 0.0], 0.0, [0.0, 2.0], 100.0)   # to the left
