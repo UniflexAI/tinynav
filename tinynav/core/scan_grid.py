@@ -20,6 +20,18 @@ Each touched voxel then casts one vote, and only touched voxels are visited:
            travelled STATIC_KEEP_M becomes unknown, because odometry drift grows with
            distance.
 
+  suspect  a column whose voxel above the floor slab turns occupied within SUSPECT_FREE_S of
+           the column being seen free -- a ray down to its floor slab, nothing above hit that
+           frame -- over SUSPECT_SEEN_S at least (a wall coming into view, or its face that
+           depth noise sometimes sees past, is seen free a frame at a time) holds something that
+           came in, a person most likely:
+           columns() says so, and how long since its occupied voxels were hit, for the planner
+           to go and look again at what blocks it. A suspect column within the blind reach
+           update() is given -- nearer the camera than its lowest ray meets the band's bottom,
+           so no turn of the robot brings its foot back into view -- is forgotten once none of
+           its occupied voxels has been hit for SUSPECT_FORGET_S: someone who walked off from
+           beside the robot leaves no ghost, someone still there is hit higher up every frame.
+
   near     a voxel within FAST_RANGE_M of the camera that FAST_MIN_HITS rays of one frame end
            in is occupied for FAST_HOLD_S, whatever its vote: a person walking at the robot
            lands in new voxels every frame and the two-frame rule would never occupy one (a
@@ -101,6 +113,15 @@ FAST_HOLD_S = 0.5
 #: ScanGrid decayed x0.99 a depth frame, which at 10.6 Hz took a cell from its cap 0.2 to
 #: the 0.05 it was occupied above in 13 s.
 OCC_FORGET_S = 13.0
+#: A column seen free this recently (s) before something occupies it is suspect; a suspect
+#: column in the blind reach is forgotten when its occupied voxels have gone this long (s)
+#: without a hit.
+SUSPECT_FREE_S = 10.0
+SUSPECT_FORGET_S = 2.5
+#: ...and only when it was seen free over SUSPECT_SEEN_S (s) or more with nothing above its
+#: floor slab hit meanwhile: a wall coming into view, or its face that depth noise now and
+#: then sees past, is seen free a frame at a time, and is not something that came in.
+SUSPECT_SEEN_S = 1.0
 
 
 class Touched(NamedTuple):
@@ -287,12 +308,17 @@ def _detect(idx, hits, movers, parkables, floor_slab, have_mask, off, shape, col
 @njit(cache=True, nogil=True)
 def _vote(idx, hits, passes, dyn, off, shape, vox_stamp, col_hit, col_vacate, L, known,
           hit_travel, hit_time, dyn_until, dyn_since, dyn_stamp, settled, frame, travel, now,
-          vacated, born, fast_until, cam, res):
+          vacated, born, fast_until, cam, res, slab, col_floor, col_obst, col_free_time, col_suspect,
+          col_hit_time, col_free_since):
     """One vote per touched voxel, and the dynamic layer's refresh. A dynamic hit casts
     no hit vote (a pass vote when a ray went through) and holds the voxel for
     DYNAMIC_TTL_S; a ray through a live dynamic voxel no ray ended in drops it. Columns
     that lost an occupied voxel to a pass vote are listed in `vacated` (their storage
-    addresses), voxels newly dynamic in `born` (theirs); returns how many of each."""
+    addresses), voxels newly dynamic in `born` (theirs); returns how many of each. A voxel
+    above the floor slab (`slab`, grid z order) turning occupied makes its column suspect
+    (the module's docstring); `col_hit_time` is the column's last hit above the slab and
+    `col_free_since` the start of the spell it has been seen free in since. A column whose floor slab a ray reached -- ended in, or went through on its way
+    down to the floor under the grid -- and that no other hit landed in is seen free now."""
     nvac = 0
     nborn = 0
     for i in range(idx.shape[0]):
@@ -303,9 +329,15 @@ def _vote(idx, hits, passes, dyn, off, shape, vox_stamp, col_hit, col_vacate, L,
         sy = (idx[i, 1] + off[1]) % shape[1]
         sz = (idx[i, 2] + off[2]) % shape[2]
         was_occupied = known[sx, sy, sz] != 0 and L[sx, sy, sz] > L_OCC
+        floor = slab[idx[i, 2]]
+        if floor:
+            col_floor[sx, sy] = frame
         if h > 0:
             hit_travel[sx, sy, sz] = travel
             hit_time[sx, sy, sz] = now
+            if not floor:
+                col_obst[sx, sy] = frame
+                col_hit_time[sx, sy] = now
         if dyn[i]:
             if p > 0:
                 L[sx, sy, sz] = min(max(L[sx, sy, sz] + L_MISS, L_MIN), L_MAX)
@@ -345,7 +377,18 @@ def _vote(idx, hits, passes, dyn, off, shape, vox_stamp, col_hit, col_vacate, L,
         known[sx, sy, sz] = 1
         if L[sx, sy, sz] <= L_OCC:
             settled[sx, sy, sz] = 0
+        elif (not was_occupied and not floor and now - col_free_time[sx, sy] <= SUSPECT_FREE_S
+              and col_free_time[sx, sy] - col_free_since[sx, sy] >= SUSPECT_SEEN_S):
+            col_suspect[sx, sy] = 1
         vox_stamp[sx, sy, sz] = frame
+    for i in range(idx.shape[0]):
+        if slab[idx[i, 2]]:
+            sx = (idx[i, 0] + off[0]) % shape[0]
+            sy = (idx[i, 1] + off[1]) % shape[1]
+            if col_floor[sx, sy] == frame and col_obst[sx, sy] != frame and col_free_time[sx, sy] != now:
+                if col_free_since[sx, sy] <= col_hit_time[sx, sy]:
+                    col_free_since[sx, sy] = now          # a new spell: hit since it began, or none yet
+                col_free_time[sx, sy] = now
     return nvac, nborn
 
 
@@ -400,10 +443,12 @@ def _fuse(L, known, hit_travel, dyn_until, settled, fast_until, off, travel, now
 
 @njit(cache=True, nogil=True)
 def _columns(L, known, hit_travel, dyn_until, settled, fast_until, off, travel, now, z_lo, z_hi,
-             occ_threshold):
+             occ_threshold, hit_time, col_suspect):
     """columns(): the same pass as _fuse, each voxel's value folded into its column's
     summary instead of stored."""
     nx, ny, nz = L.shape
+    last = np.empty((nx, ny))
+    suspect = np.empty((nx, ny), np.bool_)
     low = np.empty((nx, ny), np.int32)
     high = np.empty((nx, ny), np.int32)
     seen = np.empty((nx, ny), np.bool_)
@@ -415,7 +460,7 @@ def _columns(L, known, hit_travel, dyn_until, settled, fast_until, off, travel, 
         sx = (gx + off[0]) % nx
         for gy in range(ny):
             sy = (gy + off[1]) % ny
-            lo, hi, s, d = z_hi, z_lo - 1, False, False
+            lo, hi, s, d, h = z_hi, z_lo - 1, False, False, -np.inf
             for gz in range(nz):
                 sz = zs[gz]
                 if dyn_until[sx, sy, sz] > now:
@@ -428,26 +473,47 @@ def _columns(L, known, hit_travel, dyn_until, settled, fast_until, off, travel, 
                     if lo == z_hi:
                         lo = gz
                     hi = gz
+                    h = max(h, hit_time[sx, sy, sz])
             low[gx, gy], high[gx, gy], seen[gx, gy], dyn[gx, gy] = lo, hi, s, d
-    return low, high, seen, dyn
+            last[gx, gy], suspect[gx, gy] = h, col_suspect[sx, sy] != 0
+    return low, high, seen, dyn, last, suspect
 
 
 @njit(cache=True, nogil=True)
-def _forget(L, known, hit_time, settled, now):
+def _forget(L, known, hit_time, settled, now, off, slab, col_suspect, cam, res, blind_m):
     """OCC_FORGET_S: an occupied voxel no ray has hit for that long becomes unknown, and so
     does the known free of its column: unknown_cells reads a column as seen if any voxel in
     it is, so a wall beside the body that the camera cannot see would otherwise read as seen
-    floor. What else in the column is still occupied stays."""
+    floor. What else in the column is still occupied stays. A suspect column within `blind_m`
+    (m, level) of the camera at `cam` (m from the grid's origin) loses every occupied voxel
+    above the floor slab the same way once none of them has been hit for SUSPECT_FORGET_S; a
+    column with none left is no longer suspect."""
     nx, ny, nz = L.shape
     for sx in range(nx):
+        gx = (sx - off[0]) % nx
         for sy in range(ny):
+            gy = (sy - off[1]) % ny
+            newest = -1.0
+            for sz in range(nz):
+                if known[sx, sy, sz] != 0 and L[sx, sy, sz] > L_OCC and not slab[(sz - off[2]) % nz]:
+                    newest = max(newest, hit_time[sx, sy, sz])
+            if newest < 0.0:
+                col_suspect[sx, sy] = 0
+            drop = False
+            if col_suspect[sx, sy] != 0 and now - newest > SUSPECT_FORGET_S:
+                dx = (gx + 0.5) * res - cam[0]
+                dy = (gy + 0.5) * res - cam[1]
+                drop = dx * dx + dy * dy <= blind_m * blind_m
             gone = False
             for sz in range(nz):
-                if known[sx, sy, sz] != 0 and L[sx, sy, sz] > L_OCC and now - hit_time[sx, sy, sz] > OCC_FORGET_S:
+                if known[sx, sy, sz] != 0 and L[sx, sy, sz] > L_OCC and (
+                        now - hit_time[sx, sy, sz] > OCC_FORGET_S or (drop and not slab[(sz - off[2]) % nz])):
                     known[sx, sy, sz] = 0
                     settled[sx, sy, sz] = 0
                     L[sx, sy, sz] = L_MIN
                     gone = True
+            if drop:
+                col_suspect[sx, sy] = 0
             if gone:
                 for sz in range(nz):
                     if known[sx, sy, sz] != 0 and L[sx, sy, sz] <= L_OCC:
@@ -494,13 +560,15 @@ def _settle_and_expire(alive, n, L, known, settled, dyn_until, dyn_since, dyn_cl
 
 
 @njit(cache=True, nogil=True)
-def _clear_columns(mask_xy, off, L, known, settled, dyn_until, dyn_since, dyn_class, fast_until):
+def _clear_columns(mask_xy, off, L, known, settled, dyn_until, dyn_since, dyn_class, fast_until,
+                   col_suspect):
     nx, ny, nz = L.shape
     for gx in range(nx):
         for gy in range(ny):
             if not mask_xy[gx, gy]:
                 continue
             sx, sy = (gx + off[0]) % nx, (gy + off[1]) % ny
+            col_suspect[sx, sy] = 0
             for sz in range(nz):
                 L[sx, sy, sz] = L_MIN
                 known[sx, sy, sz] = 1
@@ -517,11 +585,15 @@ class Columns(NamedTuple):
     `low` / `high` (int32) are the lowest and highest grid z index in [z_lo, z_hi) whose
     fused value exceeds the occupancy threshold asked for, z_hi and z_lo - 1 where none
     does; `known` is whether any voxel of the column fuses non-zero (seen, or held by the
-    dynamic layer); `dynamic` whether the dynamic layer holds any."""
+    dynamic layer); `dynamic` whether the dynamic layer holds any; `last_hit` (float, s) the
+    newest hit of the voxels that count as occupied in the band, -inf where none does;
+    `suspect` whether the column is suspect (the module's docstring)."""
     low: np.ndarray
     high: np.ndarray
     known: np.ndarray
     dynamic: np.ndarray
+    last_hit: np.ndarray
+    suspect: np.ndarray
     z_lo: int
     z_hi: int
 
@@ -551,6 +623,12 @@ class ScanGrid:
         self.col_hit = np.zeros(self.shape[:2], np.int32)
         self.col_vacate = np.zeros(self.shape[:2], np.int32)
         self.col_dyn = np.zeros(self.shape[:2], np.int32)
+        self.col_floor = np.zeros(self.shape[:2], np.int32)
+        self.col_obst = np.zeros(self.shape[:2], np.int32)
+        self.col_free_time = np.full(self.shape[:2], -np.inf)    # last seen free (s)
+        self.col_suspect = np.zeros(self.shape[:2], np.uint8)
+        self.col_hit_time = np.full(self.shape[:2], -np.inf)     # last hit above the slab (s)
+        self.col_free_since = np.full(self.shape[:2], -np.inf)   # the free spell's start (s)
         # Storage addresses of every voxel with dyn_until > 0, so a frame visits those and
         # not the grid. roll and clear_under zero dyn_until without editing it; update
         # drops what they left.
@@ -584,6 +662,11 @@ class ScanGrid:
             sl = (slice(None),) * axis + (addr,)
             for name, value in self._reset_values.items():
                 getattr(self, name)[sl] = value
+            if axis < 2:
+                self.col_free_time[sl] = -np.inf
+                self.col_suspect[sl] = 0
+                self.col_hit_time[sl] = -np.inf
+                self.col_free_since[sl] = -np.inf
 
     def cast(self, depth, T, K, origin, step, groups=None):
         """The voxels one depth frame's rays touched, as `Touched`, for `update`.
@@ -616,7 +699,7 @@ class ScanGrid:
         return Touched(*(a[:n].copy() for a in self._rows))
 
     def update(self, touched, depth, T, K, origin, now, floor_slab, have_mask=False,
-               travel=0.0):
+               travel=0.0, blind_m=0.0):
         """Fold one frame's `touched` voxels in, then the dynamic layer.
 
         `depth` (z-depth, metres), `T` (camera to world) and `K` are the frame's, and
@@ -625,7 +708,8 @@ class ScanGrid:
         bool marks the layers just above the floor; a hit there is dynamic when a dynamic
         voxel stands in its column. `have_mask` says the rows' movers / parkables are
         real: without it no voxel becomes dynamic, and a hit on one the layer holds stays
-        a dynamic hit."""
+        a dynamic hit. `blind_m` (m) is the blind reach: a suspect column nearer the camera,
+        level, is forgotten after SUSPECT_FORGET_S without a hit."""
         self.frame += 1
         self.now, self.travel = now, travel
         n = len(touched.idx)
@@ -637,16 +721,19 @@ class ScanGrid:
                 self.settled, self.known, self.L, now)
         vacated = np.empty((n, 2), np.int32)
         born = np.empty((n, 3), np.int32)
+        slab = np.ascontiguousarray(floor_slab, dtype=np.bool_)
+        cam = np.asarray(T, np.float64)[:3, 3] - np.asarray(origin, np.float64)
         nvac, nborn = _vote(touched.idx, touched.hits, touched.passes, dyn, self.off,
                             self.shape, self.vox_stamp, self.col_hit, self.col_vacate,
                             self.L, self.known, self.hit_travel, self.hit_time, self.dyn_until,
                             self.dyn_since, self.dyn_stamp, self.settled, self.frame, travel,
-                            now, vacated, born, self.fast_until,
-                            np.asarray(T, np.float64)[:3, 3] - np.asarray(origin, np.float64),
-                            float(self.resolution))
+                            now, vacated, born, self.fast_until, cam, float(self.resolution),
+                            slab, self.col_floor, self.col_obst, self.col_free_time,
+                            self.col_suspect, self.col_hit_time, self.col_free_since)
         _drop_vacated(vacated, nvac, self.col_hit, self.vox_stamp, self.L, self.known,
                       self.settled, self.frame)
-        _forget(self.L, self.known, self.hit_time, self.settled, now)
+        _forget(self.L, self.known, self.hit_time, self.settled, now, self.off, slab,
+                self.col_suspect, cam, float(self.resolution), float(blind_m))
         self._judge_unseen(depth, T, K, origin)
         alive = np.concatenate([self._alive, born[:nborn]])
         self._alive = alive[:_settle_and_expire(alive, len(alive), self.L, self.known,
@@ -671,10 +758,11 @@ class ScanGrid:
 
     def clear_under(self, mask_xy):
         """Known free, all the way up, in the columns `mask_xy` (grid x, y; bool) marks,
-        and no dynamic voxel there: under the body nothing is, or moves."""
+        and no dynamic voxel there: under the body nothing is, or moves. Not seen free for
+        the suspect rule: the body's cells reach into what stands beside it."""
         _clear_columns(np.ascontiguousarray(mask_xy, dtype=np.bool_), self.off, self.L,
                        self.known, self.settled, self.dyn_until, self.dyn_since,
-                       self.dyn_class, self.fast_until)
+                       self.dyn_class, self.fast_until, self.col_suspect)
 
     def fused(self):
         """The grid the planner reads, float64 in grid order: +GRID_CAP occupied,
@@ -691,7 +779,8 @@ class ScanGrid:
         z_lo, z_hi = int(z_lo), int(z_hi)
         return Columns(*_columns(self.L, self.known, self.hit_travel, self.dyn_until,
                                  self.settled, self.fast_until, self.off, self.travel, self.now,
-                                 z_lo, z_hi, float(occ_threshold)), z_lo, z_hi)
+                                 z_lo, z_hi, float(occ_threshold), self.hit_time,
+                                 self.col_suspect), z_lo, z_hi)
 
     def log_odds(self):
         """The static layer's log-odds in grid order, NaN where unknown."""

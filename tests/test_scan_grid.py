@@ -8,7 +8,7 @@ import numpy as np
 from tinynav.core import occupancy_layers as ol
 from tinynav.core.scan_grid import (DYNAMIC_TTL_S, FAST_HOLD_S, FAST_MIN_HITS, FAST_RANGE_M, GRID_CAP,
                                     L_HIT, L_MAX, L_MIN, L_OCC, OCC_FORGET_S, SETTLE_S, STATIC_KEEP_M,
-                                    ScanGrid, Touched)
+                                    SUSPECT_FORGET_S, SUSPECT_FREE_S, SUSPECT_SEEN_S, ScanGrid, Touched)
 
 #: 64 x 48 pixels, 60 px focal length: ~56 deg wide, ~44 deg tall.
 _F, _W, _H = 60.0, 64, 48
@@ -51,6 +51,7 @@ class StaticTest(unittest.TestCase):
         self.t = 100.0
         self.travel = 0.0
         self.slab = np.zeros(self.SHAPE[2], bool)
+        self.blind = 0.0
 
     def vox(self, x, y, z=0.5):
         return tuple(np.floor((np.array([x, y, z]) - self.origin) / _RES).astype(int))
@@ -65,7 +66,7 @@ class StaticTest(unittest.TestCase):
         for _ in range(n):
             self.t += 0.1
             self.G.update(touched, d, self.T, _K, self.origin, self.t, self.slab,
-                          have_mask=label is not None, travel=self.travel)
+                          have_mask=label is not None, travel=self.travel, blind_m=self.blind)
 
     def frame(self, hit=(), free=(), n=1, travel=None, label=None, depth=np.nan):
         """n frames at 10 Hz: each `hit` voxel one ray ending in it (hits=1, passes=1,
@@ -233,6 +234,119 @@ class StaticTest(unittest.TestCase):
         self.assertEqual(self.fused(v), GRID_CAP)
         self.frame(travel=STATIC_KEEP_M + 1)
         self.assertEqual(self.fused(v), 0.0)
+
+    def _suspect_column(self, x=0.2, y=0.0):
+        """A column at (x, y) whose floor was seen free, then occupied from 0.31 to 0.81 m: a
+        person who stepped in. The camera is at x = -0.5."""
+        self.slab[:2] = True                      # the bottom 0.1 m is the floor slab
+        col = self.column(x, y)
+        self.frame(hit=[self.vox(x, y, 0.02)], free=col, n=int(SUSPECT_SEEN_S * 10) + 2)   # floor seen, bare
+        self.frame(hit=col, n=2)
+        return col
+
+    def columns(self):
+        return self.G.columns(2, self.SHAPE[2], 0.1)
+
+    def test_something_where_the_floor_was_seen_is_suspect(self):
+        col = self._suspect_column()
+        cols = self.columns()
+        self.assertTrue(cols.suspect[col[0][:2]])
+        self.assertAlmostEqual(cols.last_hit[col[0][:2]], self.t)
+        self.assertEqual(cols.last_hit[self.vox(1.5, 0.5)[:2]], -np.inf)
+
+    def test_a_wall_first_seen_is_not_suspect(self):
+        self.slab[:2] = True
+        col = self.column(0.2, 0.0)
+        self.frame(hit=col, n=2)
+        self.assertFalse(self.columns().suspect[col[0][:2]])
+
+    def test_floor_seen_long_before_is_not_suspect(self):
+        self.slab[:2] = True
+        col = self.column(0.2, 0.0)
+        self.frame(hit=[self.vox(0.2, 0.0, 0.02)], free=col, n=int(SUSPECT_SEEN_S * 10) + 2)
+        self.frame(n=int(SUSPECT_FREE_S * 10) + 2)
+        self.frame(hit=col, n=2)
+        self.assertFalse(self.columns().suspect[col[0][:2]])
+
+    def test_a_ray_down_through_the_floor_slab_sees_the_column_free(self):
+        """The floor under the grid: a ray through the slab on its way down to it."""
+        self.slab[:2] = True
+        col = self.column(0.2, 0.0)
+        self.frame(free=[self.vox(0.2, 0.0, 0.02)] + col, n=int(SUSPECT_SEEN_S * 10) + 2)
+        self.frame(hit=col, n=2)
+        self.assertTrue(self.columns().suspect[col[0][:2]])
+
+    def test_a_floor_seen_with_something_on_it_is_not_free(self):
+        self.slab[:2] = True
+        col = self.column(0.2, 0.0)
+        self.frame(hit=[self.vox(0.2, 0.0, 0.02), col[-1]], n=int(SUSPECT_SEEN_S * 10) + 2)   # a hit above too
+        self.frame(hit=col, n=2)
+        self.assertFalse(self.columns().suspect[col[0][:2]])
+
+    def test_a_suspect_column_in_the_blind_reach_goes_after_its_short_hold(self):
+        col = self._suspect_column(x=0.2)                         # 0.7 m from the camera
+        self.blind = 0.8
+        self.frame(n=int(SUSPECT_FORGET_S * 10) - 2)
+        self.assertEqual(self.fused(col[0]), GRID_CAP)
+        self.frame(n=4)
+        self.assertTrue(all(self.fused(v) == 0.0 for v in col))
+        self.assertFalse(self.columns().suspect[col[0][:2]])
+
+    def test_a_suspect_column_out_of_the_blind_reach_keeps_the_long_hold(self):
+        col = self._suspect_column(x=0.2)
+        self.blind = 0.6
+        self.frame(n=int(SUSPECT_FORGET_S * 10) + 10)
+        self.assertEqual(self.fused(col[0]), GRID_CAP)
+        self.assertTrue(self.columns().suspect[col[0][:2]])
+
+    def test_someone_still_there_is_hit_higher_up_and_stays(self):
+        col = self._suspect_column(x=0.2)
+        self.blind = 0.8
+        for _ in range(int(SUSPECT_FORGET_S * 10) + 10):
+            self.frame(hit=[col[-1]])                             # the top seen, the foot not
+        self.assertEqual(self.fused(col[0]), GRID_CAP)
+
+    def test_a_wall_in_the_blind_reach_keeps_the_long_hold(self):
+        self.slab[:2] = True
+        col = self.column(0.2, 0.0)
+        self.frame(hit=col, n=2)
+        self.blind = 0.8
+        self.frame(n=int(SUSPECT_FORGET_S * 10) + 10)
+        self.assertEqual(self.fused(col[0]), GRID_CAP)
+
+    def test_the_body_standing_on_a_column_is_not_it_seen_free(self):
+        self.slab[:2] = True
+        col = self.column(0.2, 0.0)
+        mask = np.zeros(self.SHAPE[:2], bool)
+        mask[col[0][:2]] = True
+        self.frame()
+        self.G.clear_under(mask)
+        self.frame(hit=col, n=2)
+        self.assertFalse(self.columns().suspect[col[0][:2]])
+
+    def test_a_wall_face_that_flickers_is_not_suspect(self):
+        """Hit, seen past now and then (depth noise), hit again: not something come in."""
+        self.slab[:2] = True
+        col = self.column(0.2, 0.0)
+        self.frame(hit=col, n=3)
+        self.frame(free=[self.vox(0.2, 0.0, 0.02)] + col, n=3)    # seen past: cleared, floor seen
+        self.frame(hit=col, n=2)
+        self.assertFalse(self.columns().suspect[col[0][:2]])
+
+    def test_a_wall_seen_free_one_frame_before_it_is_hit_is_not_suspect(self):
+        """A wall coming into view: a ray past its foot once, then hit."""
+        self.slab[:2] = True
+        col = self.column(0.2, 0.0)
+        self.frame(free=[self.vox(0.2, 0.0, 0.02)] + col)
+        self.frame(hit=col, n=2)
+        self.assertFalse(self.columns().suspect[col[0][:2]])
+
+    def test_someone_walking_on_stays_suspect_cell_by_cell(self):
+        a = self._suspect_column(x=0.2)
+        b = self.column(0.25, 0.0)
+        self.frame(hit=[a[-1]], free=[self.vox(0.25, 0.0, 0.02)] + b, n=int(SUSPECT_SEEN_S * 10) + 2)
+        self.frame(hit=b + [a[-1]], n=2)
+        self.assertTrue(self.columns().suspect[b[0][:2]])
 
     def test_a_vacated_column_drops_its_unseen_part(self):
         col = self.column(1.0, 0.0)

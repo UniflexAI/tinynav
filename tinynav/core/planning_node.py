@@ -539,6 +539,26 @@ SCAN_STALE_S = 1.0
 #: heading swept round the side it bulged to, and the controller turning in place after it
 #: turned the long way (the g1, r7 2026-12-01 13:07:57, 190 deg left for 160 deg right).
 SCAN_WAY_AHEAD_M = 0.5
+#: A ghost is a suspect column (scan_grid: something came in where the floor was seen) whose
+#: occupied voxels no ray has hit for GHOST_UNSEEN_S (s): a person who walked on and is out of
+#: view leaves one. About to stand with no plan, or to set off on one that first turns
+#: GHOST_TURN_RAD or more or that only gets near the local target (reach's fallback), with a ghost within GHOST_RANGE_M (m) out of view in the way it would
+#: take were the ghosts gone (reach on the grid without them), it first turns in place to look
+#: at the nearest such ghost (_ghost_look: the escape's look, its turn held to the grid without
+#: the ghosts) and plans again: a ghost seen gone is cleared, one still there is hit and no
+#: ghost. Not again for GHOST_AGAIN_S (s) unless it moved GHOST_AGAIN_M (m); a ghost within
+#: GHOST_LOOKED_M (m) of one looked at in the last GHOST_LOOKED_S (s) is not looked at again,
+#: nor any once it looked GHOST_LOOKS times in that while -- a row of people standing across
+#: the way, looked at one after another, kept the robot turned from the way they would leave
+#: by (band_g1).
+GHOST_UNSEEN_S = 1.0
+GHOST_RANGE_M = 3.0
+GHOST_TURN_RAD = np.deg2rad(120.0)
+GHOST_AGAIN_S = 4.0
+GHOST_AGAIN_M = 0.5
+GHOST_LOOKED_M = 1.0
+GHOST_LOOKED_S = 13.0
+GHOST_LOOKS = 2
 #: The escape (tinynav_scan_bind.escape, _escape_step): ESCAPE_AFTER_S (s) into a standstill
 #: -- one lasting while the robot stays within ESCAPE_EPISODE_M (m) of where it first stood and
 #: no plan is driven; step 1's moves (_scan_escape) inside it do not end it, and stop being
@@ -1116,6 +1136,9 @@ class PlanningNode(Node):
         self._scan_escape_after = -np.inf
         self._scan_episode = None
         self._escape = self._escape_said = None
+        self._ghost_looked = None            # (s, xy) of the last ghost look
+        self._ghost_points = []              # (s, xy) of the ghosts looked at
+        self._hfov_half = 0.0                # the camera's level half field of view (rad)
         self._scan_target = None
         self._scan_stood = None
         self.declare_parameter('stuck_dump_dir', '')
@@ -1460,9 +1483,10 @@ class PlanningNode(Node):
             if self._last_cam_xyz is not None:
                 self._travel_m += float(np.linalg.norm(T[:3, 3] - self._last_cam_xyz))
             self._last_cam_xyz = T[:3, 3].copy()
+        blind = self._blind_reach(depth.shape, T, K, z_rel)
         with Timer(text="[grid update] Elapsed time: {milliseconds:.0f} ms"):
             self._layers.update(touched, depth, T, K, self.origin, now, slab,
-                                have_mask=groups is not None, travel=self._travel_m)
+                                have_mask=groups is not None, travel=self._travel_m, blind_m=blind)
         fwd = T[:3, :3] @ np.array([0.0, 0.0, 1.0])
         n = np.hypot(fwd[0], fwd[1])
         if n > 1e-6:
@@ -1473,6 +1497,31 @@ class PlanningNode(Node):
         self._occupancy_grid, self._cols = None, None
         with Timer(text="[grid columns] Elapsed time: {milliseconds:.0f} ms"):
             self._layer_columns(T[2, 3])
+
+    def _blind_reach(self, image_shape, T, K, z_rel):
+        """How near the camera (m, level) the obstacle band's bottom is out of its lowest ray --
+        the bottom row's middle pixel --, whichever way the robot turns (scan_grid's suspect
+        forgetting); 0 when the band is not below the camera or the ray is not down. Also
+        keeps the camera's level half field of view for _ghost_look."""
+        h, w = image_shape[:2]
+        fx, fy, cx, cy = K[0, 0], K[1, 1], K[0, 2], K[1, 2]
+        self._hfov_half = float(np.arctan2(min(cx, w - 1 - cx), fx))
+        z_lo, z_hi = obstacle_band(self._layers.shape[2], self.origin, self.resolution, T[2, 3],
+                                   self.obstacle_config)
+        if z_hi <= z_lo:
+            return 0.0
+        drop = -float(z_rel[z_lo])                    # the band's bottom, below the camera (m)
+        ray = np.asarray(T, float)[:3, :3] @ np.array([0.0, (h - 1 - cy) / fy, 1.0])
+        down = -ray[2] / max(float(np.hypot(ray[0], ray[1])), 1e-9)
+        if drop <= 0.0 or down <= 0.0:
+            return 0.0
+        return drop / down
+
+    def stale_ghosts(self, now):
+        """(x, y) cells of ghosts (GHOST_UNSEEN_S) at `now` (s): suspect columns occupied in
+        the band whose voxels there no ray has hit for that long."""
+        cols = self._layer_columns()
+        return cols.suspect & (cols.low <= cols.high) & (now - cols.last_hit > GHOST_UNSEEN_S)
 
     def _layer_columns(self, robot_z=None):
         """The layers' grid reduced per column (ScanGrid.columns), once per update: the
@@ -1513,7 +1562,7 @@ class PlanningNode(Node):
             frame_log('WARN', f'All trajectories in collision. {said}')
         frame_log('INFO', f'sel vx={p[0, 0]:.2f} omega={p[0, 1]:.2f} omega2={p[0, 2]:.2f} '
                           f'fwd_ok={int(not stopped)} should_reverse=False '
-                          f'follow={follow} mover_refused=0 {said}')
+                          f'follow={follow} mover_refused=0 {said}{getattr(self, "_ghost_said", "")}')
         with self._inputs:
             frame = self._movers
         confirmed = [] if frame is None else [m for m in frame.movers if m.confirmed]
@@ -1944,6 +1993,85 @@ class PlanningNode(Node):
                 return np.concatenate([rows, np.repeat(rows[:, -1:], hold, axis=1)], axis=1), turn
         return None, 0.0
 
+    def _ghosts_near(self, init_p, obstacle_mask, now):
+        """The ghosts (stale_ghosts) within GHOST_RANGE_M of the robot at `init_p`, as a mask
+        like `obstacle_mask`; None when there are none, or the layers are not this grid."""
+        ghosts = self.stale_ghosts(now)
+        self._ghost_said = ''
+        if ghosts.shape != obstacle_mask.shape or not ghosts.any():
+            return None
+        xs = self.origin[0] + (np.arange(ghosts.shape[0]) + 0.5) * self.resolution - init_p[0]
+        ys = self.origin[1] + (np.arange(ghosts.shape[1]) + 0.5) * self.resolution - init_p[1]
+        ghosts = ghosts & (xs[:, None] ** 2 + ys[None, :] ** 2 <= GHOST_RANGE_M ** 2)
+        self._ghost_said = f' ghosts={int(ghosts.sum())}' if ghosts.any() else ''
+        return ghosts if ghosts.any() else None
+
+    def _ghost_free(self, obstacle_mask, ghosts):
+        """`obstacle_mask` with the `ghosts` (undilated cells) taken out, as the frame builds
+        it: their dilation too, the other obstacles' and the lane kept."""
+        d = self.obstacle_config.dilation_cells
+        dilated = not SCAN_UNDILATED and d > 0
+        out = obstacle_mask & ~(dilate_cross(ghosts, d) if dilated else ghosts)
+        rest = getattr(self, '_obstacles_undilated', None)
+        if dilated and rest is not None and rest.shape == ghosts.shape:
+            out |= obstacle_mask & dilate_cross(rest & ~ghosts, d)
+        if self._lane is not None and self._lane.shape == out.shape:
+            out |= obstacle_mask & self._lane
+        return out
+
+    def _ghost_look(self, init_p, theta0, aim, ghosts, without_ghosts, unseen, now, n):
+        """_plan_scan's return turning to look at a ghost (GHOST_UNSEEN_S) -- the nearest out of
+        view by the way reach finds to `aim` on the grid without the ghosts (`without_ghosts()`:
+        mask, gate), when that way gets there and passes one --; None when there is none to look at, it looked
+        within GHOST_AGAIN_S and GHOST_AGAIN_M, or no turn toward it passes the gate without
+        the ghosts. The look is driven as the escape's (_scan_back), held to that gate."""
+        last = self._ghost_looked
+        if last is not None and now - last[0] < GHOST_AGAIN_S and np.hypot(*(init_p[:2] - last[1])) < GHOST_AGAIN_M:
+            return None
+        _, gate = without_ghosts()
+        circ, circ_r = self._circles
+        r = self._scan.reach(gate, float(self.origin[0]), float(self.origin[1]), self.resolution,
+                             np.asarray(init_p[:2], float), np.asarray(aim, float), circ, circ_r,
+                             self._circle_margin(), SCAN_PARAMS['astar_max_expand'], float(theta0))
+        if r is None or r['kind'] in ('none', 'fallback') or not len(r.get('way', ())):
+            return None
+        cells = np.argwhere(ghosts)
+        centres = self.origin[:2] + (cells + 0.5) * self.resolution
+        looked = [q for t, q in self._ghost_points if now - t < GHOST_LOOKED_S]
+        if len(looked) >= GHOST_LOOKS:
+            return None
+        if looked:
+            far = np.min(np.hypot(*(centres[:, None, :] - np.asarray(looked)[None]).transpose(2, 0, 1)), axis=1)
+            centres = centres[far > GHOST_LOOKED_M]
+            if not len(centres):
+                return None
+        reach_m = float(np.hypot(max(self._collision_fp[:2]), self._collision_fp[2])) + SCAN_FOOT_CLEARANCE_M
+        for pt in np.asarray(r['way'], float):
+            dist = np.hypot(*(centres - pt).T)
+            near = dist <= reach_m + self.resolution
+            if not near.any():
+                continue
+            # The nearest of those to the robot, out of view.
+            off = centres[near] - init_p[:2]
+            yaw = np.arctan2(off[:, 1], off[:, 0])
+            lead = np.abs(np.arctan2(np.sin(yaw - theta0), np.cos(yaw - theta0)))
+            out_of_view = lead > self._hfov_half
+            if not out_of_view.any():
+                return None
+            k = np.flatnonzero(out_of_view)[np.argmin(np.hypot(*off[out_of_view].T))]
+            rows, turn = self._escape_look(init_p, theta0, float(yaw[k]), gate, unseen)
+            if rows is None:
+                return None
+            self._ghost_looked = (now, np.array(init_p[:2], float))
+            self._ghost_points = [(t, q) for t, q in self._ghost_points if now - t < GHOST_LOOKED_S] + [
+                (now, centres[near][k].copy())]
+            self._scan_traj, self._scan_still = None, None
+            self._scan_back = (now, rows, f'ghost look ({np.degrees(turn):+.0f})')
+            rest = _hold_to(rows, n)[:, :n]
+            self._scan_dense = rest
+            return rest, self._scan_refusal(rest, 0.0, init_p, theta0, gate, unseen)[1], self._scan_back[2], False
+        return None
+
     def _scan_sidestep(self, init_p, theta0, turn, grid, unseen):
         """(rows (1, S, 7), what): facing as it does, to the nearest place SCAN_SIDESTEP_M off to
         the left, right, back-left or back-right where the body can turn all the way round, else
@@ -2193,13 +2321,24 @@ class PlanningNode(Node):
         gate = sdf_off_the_body(obstacle_mask, *body, outside=esdf + SCAN_FOOT_CLEARANCE_M)
         sdf = gate if relieved is None else relieved
         unseen = distance_to_unseen(self.unknown_cells(), self.resolution)
+        ghosts = self._ghosts_near(init_p, obstacle_mask, now)
+        ghostless = {}
+
+        def without_ghosts():
+            # (mask, gate) as the frame's, the ghosts taken out.
+            if not ghostless:
+                free = self._ghost_free(obstacle_mask, ghosts)
+                e2 = esdf_off_the_body(free, edt(~free) * self.resolution, *body) - SCAN_FOOT_CLEARANCE_M
+                ghostless.update(mask=free, gate=sdf_off_the_body(free, *body, outside=e2 + SCAN_FOOT_CLEARANCE_M))
+            return ghostless['mask'], ghostless['gate']
         if self._scan_back is not None:
             t0, rows, what = self._scan_back
             k = int(round((now - t0) / self._traj_dt))
             escaping = what.startswith(('escape', 'look')) and self._escape is not None
             if k < rows.shape[1] - 1:
                 rest = _hold_to(rows[:, k:], n)
-                refusal, p = self._scan_refusal(rest, 0.0, init_p, theta0, gate, unseen)
+                held = without_ghosts()[1] if what.startswith('ghost') and ghosts is not None else gate
+                refusal, p = self._scan_refusal(rest, 0.0, init_p, theta0, held, unseen)
                 if refusal is None:
                     self._scan_dense = rest
                     if escaping:
@@ -2236,6 +2375,7 @@ class PlanningNode(Node):
         aim = goal
         circ, circ_r = self._circles
         how, way, spot_turn, reach_said = '', None, None, 'reach not run'
+        reach_kind = None
 
         if goal is not None:
             grid = sdf if way_sdf is None else way_sdf
@@ -2265,6 +2405,7 @@ class PlanningNode(Node):
                     r = dict(kind='detour', point=detour[0], way=detour[1], turns=detour[2])
                 elif r is None:
                     r = reach_goal()
+            reach_kind = r['kind']
             reach_said = (f"reach {r['kind']}, way {len(r.get('way', ()))}, turns {list(r.get('turns', []))}, "
                           f"{(time.monotonic() - t_reach) * 1e3:.1f} ms")
             if r['kind'] == 'none':
@@ -2363,7 +2504,7 @@ class PlanningNode(Node):
                     if refusal is None:
                         self._scan_dense = dense
                         found = (cand, row, p, f"plan ({guess}{how}{along}, "
-                                                f"rebounds {out['rebounds']}, restarts {out['restarts']})")
+                                                f"rebounds {out['rebounds']}, restarts {out['restarts']})", turn)
                         self._scan_fails = 0
                         self._scan_along_refused = None
                         break
@@ -2377,8 +2518,13 @@ class PlanningNode(Node):
                     break
                 if along:
                     self._scan_along_refused = np.asarray(target[:2], float)
+        look_at = aim if aim is not None else np.asarray(target[:2], float)
         if found is not None:
-            self._scan_traj, row, p, said = found
+            if ghosts is not None and (abs(found[4]) >= GHOST_TURN_RAD or reach_kind in ('fallback', 'none')):
+                look = self._ghost_look(init_p, theta0, look_at, ghosts, without_ghosts, unseen, now, n)
+                if look is not None:
+                    return look
+            self._scan_traj, row, p, said, _ = found
             self._scan_still = self._scan_episode = None
             return row, p, said, False
         why = ', '.join(dict.fromkeys(reasons))
@@ -2389,6 +2535,10 @@ class PlanningNode(Node):
             if refusal is None:
                 self._scan_dense = dense
                 return row, p, f'kept ({why})', False
+        if ghosts is not None:
+            look = self._ghost_look(init_p, theta0, look_at, ghosts, without_ghosts, unseen, now, n)
+            if look is not None:
+                return look
         self._scan_traj = None
         episode = self._scan_standstill(now, init_p[:2])
 
@@ -2569,7 +2719,7 @@ class PlanningNode(Node):
         on a Jetson. The scene is then forgotten."""
         keep = ('origin', 'resolution', '_scan_traj', '_scan_back', '_scan_still', '_scan_dense',
                 '_scan_raised', '_scan_fails', '_scan_escape_after', '_scan_episode', '_scan_stood',
-                '_scan_target', '_scan_frozen', '_escape', '_escape_said')
+                '_scan_target', '_scan_frozen', '_escape', '_escape_said', '_ghost_looked', '_ghost_points')
         missing = object()
         saved = {k: vars(self).get(k, missing) for k in keep}
         overrides = {k: vars(self)[k] for k in ('unknown_cells', 'dynamic_cells') if k in vars(self)}

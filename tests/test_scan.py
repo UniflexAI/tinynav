@@ -1252,6 +1252,89 @@ class NodeTest(unittest.TestCase):
         np.testing.assert_allclose(pn.way_direction([0.0, 0.0], way[:3], [9.0, 9.0]), [0.2, 0.3])
         np.testing.assert_allclose(pn.way_direction([1.0, 0.0], None, [9.0, 9.0]), [8.0, 9.0])
 
+    def _ghost_gate(self, ghost=True):
+        """A wall across x 0.8..1.2 but for a gap at |y| < 0.4 that a ghost fills (or a real
+        obstacle: `ghost` False), the target past it; the camera seeing 40 deg each way."""
+        mask = _box(_box(np.zeros(SHAPE, bool), 0.8, 1.2, -3, -0.4), 0.8, 1.2, 0.4, 3)
+        gap = _box(np.zeros(SHAPE, bool), 0.8, 1.2, -0.4, 0.4)
+        self.n._hfov_half = np.deg2rad(40.0)
+        self.n.stale_ghosts = lambda now: gap if ghost else np.zeros(SHAPE, bool)
+        return mask | gap
+
+    def test_blocked_by_a_ghost_out_of_view_it_turns_to_look_at_it(self):
+        mask = self._ghost_gate()
+        row, _, said, stopped = self._frame(mask, [0.0, 0.0], np.pi / 2, [2.5, 0.0], 100.0)
+        self.assertFalse(stopped, said)
+        self.assertTrue(said.startswith('ghost look'), said)
+        turned = np.degrees(pn.heading_of_pose7(self.n._scan_back[1][0, -1]))
+        self.assertAlmostEqual(turned, 0.0, delta=20.0)            # facing the gap
+        # Driven on while it turns, held to the grid without the ghost.
+        _, _, said, _ = self._frame(mask, [0.0, 0.0], np.pi / 2 - 0.2, [2.5, 0.0], 100.2)
+        self.assertTrue(said.startswith('ghost look'), said)
+
+    def test_a_real_obstacle_in_the_gap_is_no_reason_to_look(self):
+        mask = self._ghost_gate(ghost=False)
+        _, _, said, _ = self._frame(mask, [0.0, 0.0], np.pi / 2, [2.5, 0.0], 100.0)
+        self.assertNotIn('ghost', said)
+
+    def test_a_ghost_in_view_is_not_looked_at(self):
+        mask = self._ghost_gate()
+        _, _, said, _ = self._frame(mask, [0.0, 0.0], 0.0, [2.5, 0.0], 100.0)
+        self.assertNotIn('ghost', said)
+
+    def test_a_ghost_out_of_the_way_is_not_looked_at(self):
+        self.n._hfov_half = np.deg2rad(40.0)
+        ghost = _box(np.zeros(SHAPE, bool), -1.2, -0.8, -0.2, 0.2)          # behind, the way ahead
+        self.n.stale_ghosts = lambda now: ghost
+        mask = _box(np.zeros(SHAPE, bool), 0.8, 1.2, -3, 3) | ghost          # and the way shut
+        _, _, said, _ = self._frame(mask, [0.0, 0.0], 0.0, [2.5, 0.0], 100.0)
+        self.assertNotIn('ghost', said)
+
+    def test_it_looks_once_then_not_again_soon(self):
+        mask = self._ghost_gate()
+        _, _, said, _ = self._frame(mask, [0.0, 0.0], np.pi / 2, [2.5, 0.0], 100.0)
+        self.assertTrue(said.startswith('ghost look'), said)
+        self.n._scan_back = None
+        _, _, said, _ = self._frame(mask, [0.0, 0.0], np.pi / 2, [2.5, 0.0], 100.0 + pn.GHOST_AGAIN_S / 2)
+        self.assertNotIn('ghost', said)
+        self.n._scan_back = None
+        _, _, said, _ = self._frame(mask, [0.0, 0.0], np.pi / 2, [2.5, 0.0], 100.0 + pn.GHOST_LOOKED_S + 0.5)
+        self.assertTrue(said.startswith('ghost look'), said)
+
+    def test_a_ghost_looked_at_is_not_looked_at_again_for_a_while(self):
+        """Looked at, then moved off: the same ghost is no reason to look again until
+        GHOST_LOOKED_S has passed."""
+        mask = self._ghost_gate()
+        _, _, said, _ = self._frame(mask, [0.0, 0.0], np.pi / 2, [2.5, 0.0], 100.0)
+        self.assertTrue(said.startswith('ghost look'), said)
+        self.n._scan_back = None
+        t = 100.0 + pn.GHOST_AGAIN_S + 0.5
+        _, _, said, _ = self._frame(mask, [0.0, -0.9], np.pi / 2, [2.5, 0.0], t)
+        self.assertNotIn('ghost', said)
+        self.n._scan_back = None
+        _, _, said, _ = self._frame(mask, [0.0, -0.9], np.pi / 2, [2.5, 0.0], 100.0 + pn.GHOST_LOOKED_S + 0.5)
+        self.assertTrue(said.startswith('ghost look'), said)
+
+    def test_it_looks_at_most_twice_in_a_while(self):
+        mask = self._ghost_gate()
+        self.n._ghost_points = [(99.0, np.array([5.0, 2.0])), (99.5, np.array([5.0, -2.0]))]
+        _, _, said, _ = self._frame(mask, [0.0, 0.0], np.pi / 2, [2.5, 0.0], 100.0)
+        self.assertNotIn('ghost', said)
+
+    def test_a_plan_turning_about_round_a_ghost_looks_at_it_first(self):
+        """The ghost shuts the way ahead; a way round is open behind, a turn about: it looks first."""
+        self.n._hfov_half = np.deg2rad(40.0)
+        ghost = _box(np.zeros(SHAPE, bool), 0.5, 0.9, -0.6, 0.6)
+        self.n.stale_ghosts = lambda now: ghost
+        mask = _box(_box(np.zeros(SHAPE, bool), 0.5, 0.9, -3, -0.6), 0.5, 0.9, 0.6, 1.6) | ghost
+        th = np.deg2rad(-120.0)                   # the way round sets off 139 deg off the nose
+        _, _, said, _ = self._frame(mask, [0.0, 0.0], th, [2.0, 0.0], 100.0)
+        self.assertTrue(said.startswith('ghost look'), said)
+        self.n.stale_ghosts = lambda now: np.zeros(SHAPE, bool)                # the same, a real one
+        self.n._scan_back = self.n._ghost_looked = None
+        _, _, said, _ = self._frame(mask, [0.0, 0.0], th, [2.0, 0.0], 100.1)
+        self.assertNotIn('ghost', said)
+
     def test_its_clock_stands_while_the_controller_turns_first(self):
         mask = np.zeros(SHAPE, bool)
         _, _, said, _ = self._frame(mask, [0.0, 0.0], 0.0, [0.0, 2.0], 100.0)   # to the left
