@@ -1,0 +1,186 @@
+"""tool/slim_map.py on a robot: it keeps the original until the slimmed store reads back right,
+can put it back, survives being stopped anywhere, refuses while the map is in use, and
+leaves alone what it does not own."""
+import http.server
+import json
+import os
+import pickle
+import shelve
+import socket
+import subprocess
+import sys
+import threading
+
+import numpy as np
+import pytest
+
+from tinynav.core.build_map_node import TinyNavDB
+from tests.test_map_store import _write_old_map
+from tool import slim_map
+
+NO_CHECKS = ['--pilot', 'none', '--no-open-check']
+
+
+def _run(map_dir, *args):
+    return slim_map.main([str(map_dir), *args])
+
+
+def _stores(map_dir):
+    """Every store file's entries, pickled, so a restore can be checked byte for byte."""
+    out = {}
+    for name in ('depths', 'features'):
+        with shelve.open(os.path.join(map_dir, name), flag='r') as s:
+            out[name] = {k: pickle.dumps(s[k]) for k in s.keys()}
+    return out
+
+
+def _reads_right(map_dir, depths):
+    db = TinyNavDB(str(map_dir), is_scratch=False)
+    try:
+        for key, depth in depths.items():
+            got = db.depths[int(key)]
+            assert np.array_equal(got.view(np.uint32), depth.view(np.uint32)), key
+    finally:
+        db.close()
+
+
+def test_the_original_stays_until_dropped_and_restore_puts_it_back(tmp_path):
+    depths, _ = _write_old_map(tmp_path, np.random.default_rng(20))
+    original = _stores(tmp_path)
+
+    assert _run(tmp_path, *NO_CHECKS) == 0
+    assert os.path.exists(tmp_path / 'depths_slim_prev.db') and os.path.exists(tmp_path / 'features_slim_prev.db')
+    _reads_right(tmp_path, depths)
+
+    assert _run(tmp_path, '--restore', *NO_CHECKS) == 0
+    assert _stores(tmp_path) == original
+    assert not any(f.endswith(('_slim_prev.db', '_slim_new.db')) for f in os.listdir(tmp_path))
+
+    assert _run(tmp_path, *NO_CHECKS) == 0
+    assert _run(tmp_path, '--drop-backups', *NO_CHECKS) == 0
+    assert not any('_slim_' in f for f in os.listdir(tmp_path))
+    _reads_right(tmp_path, depths)
+
+
+def _stopped_while_writing(d):
+    os.link(d / 'depths.db', d / 'depths_slim_new.db')
+
+
+def _stopped_after_the_swap(d):
+    assert _run(d, *NO_CHECKS) == 0                  # then pretend the read-back never ran
+
+
+def _stopped_between_the_renames(d):
+    assert _run(d, *NO_CHECKS) == 0
+    os.rename(d / 'depths.db', d / 'depths_slim_new.db')
+
+
+def _stopped_with_only_the_backup(d):
+    os.rename(d / 'depths.db', d / 'depths_slim_prev.db')
+
+
+@pytest.mark.parametrize('stop', [_stopped_while_writing, _stopped_after_the_swap,
+                                  _stopped_between_the_renames, _stopped_with_only_the_backup])
+def test_a_run_stopped_anywhere_is_finished_by_the_next(tmp_path, stop):
+    depths, _ = _write_old_map(tmp_path, np.random.default_rng(21))
+    original = _stores(tmp_path)
+    stop(tmp_path)
+    assert _run(tmp_path, *NO_CHECKS) == 0
+    assert not os.path.exists(tmp_path / 'depths_slim_new.db')
+    _reads_right(tmp_path, depths)
+    with shelve.open(str(tmp_path / 'depths'), flag='r') as s:
+        assert all(TinyNavDB.is_packed_depth(s[k]) for k in s.keys())
+    assert _run(tmp_path, '--restore', *NO_CHECKS) == 0
+    assert _stores(tmp_path) == original
+
+
+def test_unknown_keys_of_a_feature_record_and_unknown_entries_are_kept(tmp_path):
+    _write_old_map(tmp_path, np.random.default_rng(22))
+    extra = {'flexglue_v0_1_compact': {'q': np.arange(64, dtype=np.int8).reshape(8, 8),
+                                       's': np.ones(8, np.float16), 'image_size': (64, 48)},
+             'note': 'kept', 'parts': [np.zeros(3), 1, 'x']}
+    with shelve.open(str(tmp_path / 'features')) as f:
+        for k in list(f.keys()):
+            f[k] = {**f[k], **extra}
+        f['9999'] = ['not', 'a', 'record']
+    with shelve.open(str(tmp_path / 'depths')) as d:
+        d['9999'] = {'codec': 'someone-else', 'data': b'xyz'}
+
+    assert _run(tmp_path, *NO_CHECKS) == 0
+    with shelve.open(str(tmp_path / 'features'), flag='r') as f:
+        for k in f.keys():
+            if k == '9999':
+                assert f[k] == ['not', 'a', 'record']
+                continue
+            assert f[k]['descps'].dtype == np.float16
+            for name, value in extra.items():
+                assert pickle.dumps(f[k][name]) == pickle.dumps(value), name
+    with shelve.open(str(tmp_path / 'depths'), flag='r') as d:
+        assert d['9999'] == {'codec': 'someone-else', 'data': b'xyz'}
+
+
+class _Pilot(http.server.BaseHTTPRequestHandler):
+    nav_wanted = False
+
+    def do_GET(self):
+        body = json.dumps({'navWanted': self.nav_wanted}).encode()
+        self.send_response(200)
+        self.send_header('Content-Type', 'application/json')
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):
+        pass
+
+
+@pytest.fixture
+def pilot():
+    server = http.server.HTTPServer(('127.0.0.1', 0), _Pilot)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield server
+    server.shutdown()
+
+
+def _free_port():
+    with socket.socket() as s:
+        s.bind(('127.0.0.1', 0))
+        return s.getsockname()[1]
+
+
+def test_it_refuses_while_pilot_wants_nav_and_when_pilot_does_not_answer(tmp_path, pilot):
+    _write_old_map(tmp_path, np.random.default_rng(23))
+    original = _stores(tmp_path)
+    url = f'http://127.0.0.1:{pilot.server_address[1]}'
+
+    _Pilot.nav_wanted = True
+    assert _run(tmp_path, '--pilot', url, '--no-open-check') == 2
+    assert _run(tmp_path, '--pilot', f'http://127.0.0.1:{_free_port()}', '--no-open-check') == 2
+    assert _stores(tmp_path) == original and not any('_slim_' in f for f in os.listdir(tmp_path))
+
+    _Pilot.nav_wanted = False
+    assert _run(tmp_path, '--pilot', url, '--no-open-check') == 0
+
+
+def test_it_refuses_while_a_process_has_the_map_open(tmp_path, monkeypatch, capsys):
+    _write_old_map(tmp_path, np.random.default_rng(24))
+    original = _stores(tmp_path)
+    monkeypatch.setattr(slim_map, '_sees_all_processes', lambda: True)
+    reader = subprocess.Popen([sys.executable, '-c', 'import sys, time; f = open(sys.argv[1], "rb"); '
+                               'print("open", flush=True); time.sleep(60)', str(tmp_path / 'depths.db')],
+                              stdout=subprocess.PIPE, text=True)
+    try:
+        assert reader.stdout.readline().strip() == 'open'
+        assert _run(tmp_path, '--pilot', 'none') == 2
+        assert str(reader.pid) in capsys.readouterr().err
+        assert _stores(tmp_path) == original
+    finally:
+        reader.kill()
+        reader.wait()
+    assert _run(tmp_path, '--pilot', 'none') == 0
+
+
+def test_it_refuses_where_other_containers_processes_cannot_be_seen(tmp_path, monkeypatch):
+    _write_old_map(tmp_path, np.random.default_rng(25))
+    monkeypatch.setattr(slim_map, '_sees_all_processes', lambda: False)
+    assert _run(tmp_path, '--pilot', 'none') == 2
+    assert not any('_slim_' in f for f in os.listdir(tmp_path))

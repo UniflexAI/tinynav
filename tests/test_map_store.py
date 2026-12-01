@@ -6,6 +6,7 @@ import tempfile
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 from tinynav.core.build_map_node import TinyNavDB
 from tool.slim_map import half_descriptors
@@ -48,6 +49,72 @@ def test_unusable_depth_is_stored_as_none():
     np.testing.assert_allclose(decoded, expected, atol=1e-6)
 
 
+def test_the_depths_shelf_reads_every_form_back_in_metres():
+    """Packed, plain uint16 mm and legacy float32 alike, so a direct `db.depths[k]` reader
+    (pilot's reloop) gets metres without decoding anything itself."""
+    depth = _looper_depth(np.random.default_rng(13))
+    with tempfile.TemporaryDirectory() as directory:
+        TinyNavDB(directory, is_scratch=True).close()
+        with shelve.open(os.path.join(directory, 'depths')) as raw:
+            raw['1'] = TinyNavDB.pack_depth(depth)
+            raw['2'] = TinyNavDB.encode_depth(depth)
+            raw['3'] = depth
+        db = TinyNavDB(directory, is_scratch=False)
+        try:
+            for key in (1, 2, 3):
+                got = db.depths[key]
+                assert got.dtype == np.float32 and np.array_equal(got.view(np.uint32), depth.view(np.uint32)), key
+                assert TinyNavDB.decode_depth(got) is got, 'decode_depth must leave metres as they are'
+        finally:
+            db.close()
+
+
+def test_code_that_predates_the_packing_fails_on_a_packed_depth_instead_of_misreading_it():
+    packed = TinyNavDB.pack_depth(_looper_depth(np.random.default_rng(14)))
+    v, u = np.array([1, 2]), np.array([3, 4])
+    with pytest.raises((KeyError, TypeError)):
+        packed[v, u]                               # pilot's pnp.unproject: depth[v, u]
+    with pytest.raises(TypeError):
+        np.asarray(packed, dtype=np.float32)
+    with pytest.raises(TypeError):
+        packed * 1.0
+
+
+def test_depth_is_stored_lz4_packed_and_comes_back_bit_identical():
+    # A scene, not noise: a floor receding to the top, a wall, and no depth where the sky is.
+    mm = (np.add.outer(np.arange(544)[::-1] * 30, np.zeros(640, int)) + 400).astype(np.uint16)
+    mm[:, 500:] = 2500
+    mm[:120, :] = 0
+    depth = mm.astype(np.float32) / 1000.0
+    with tempfile.TemporaryDirectory() as directory:
+        db = TinyNavDB(directory, is_scratch=True)
+        db.set_entry(1, depth=depth, embedding=np.ones(1), features={})
+        db.close()
+        with shelve.open(os.path.join(directory, 'depths'), flag='r') as raw:
+            stored = raw['1']
+        assert isinstance(stored, dict) and len(stored['data']) < depth.nbytes // 2
+        db = TinyNavDB(directory, is_scratch=False)
+        try:
+            restored, *_ = db.get_depth_embedding_features_images(1)
+        finally:
+            db.close()
+        assert restored.dtype == np.float32 and np.array_equal(restored.view(np.uint32), depth.view(np.uint32))
+
+
+def test_uint16_depth_written_unpacked_still_reads():
+    depth = _looper_depth(np.random.default_rng(11))
+    with tempfile.TemporaryDirectory() as directory:
+        with shelve.open(os.path.join(directory, 'depths')) as raw:
+            raw['1'] = TinyNavDB.encode_depth(depth)
+        db = TinyNavDB(directory, is_scratch=False)
+        try:
+            db.set_entry(1, embedding=np.ones(1), features={})
+            restored, *_ = db.get_depth_embedding_features_images(1)
+        finally:
+            db.close()
+        assert np.array_equal(restored, depth)
+
+
 def test_float32_depth_of_an_older_map_comes_back_as_it_is():
     depth = np.random.default_rng(2).uniform(0.2, 30.0, size=(4, 4)).astype(np.float32)
     with tempfile.TemporaryDirectory() as directory:
@@ -63,8 +130,8 @@ def test_float32_depth_of_an_older_map_comes_back_as_it_is():
         finally:
             db.close()
         with shelve.open(path, flag='r') as raw:
-            assert raw['2'].dtype == np.uint16
-            np.testing.assert_array_equal(raw['2'], TinyNavDB.encode_depth(depth))
+            assert TinyNavDB.unpack_depth(raw['2']).dtype == np.uint16
+            np.testing.assert_array_equal(TinyNavDB.unpack_depth(raw['2']), TinyNavDB.encode_depth(depth))
 
 
 def test_db_stores_the_descriptor_dtype_returned_by_the_model():
@@ -115,7 +182,9 @@ def _write_old_map(map_dir, rng, n=5):
 
 
 def _slim(map_dir, *args):
-    return subprocess.run([sys.executable, TOOL, map_dir, *args], check=True, capture_output=True, text=True).stdout
+    # No pilot here, and a test container cannot see other containers' processes.
+    return subprocess.run([sys.executable, TOOL, map_dir, '--pilot', 'none', '--no-open-check', *args],
+                          check=True, capture_output=True, text=True).stdout
 
 
 def test_slim_map_rewrites_a_map_and_keeps_what_it_holds():
@@ -127,11 +196,12 @@ def test_slim_map_rewrites_a_map_and_keeps_what_it_holds():
         assert {f: os.path.getmtime(os.path.join(map_dir, f)) for f in os.listdir(map_dir)} == before
 
         _slim(map_dir)
-        assert sorted(os.listdir(map_dir)) == sorted(before), 'files were added or left behind'
+        assert sorted(os.listdir(map_dir)) == sorted([*before, 'depths_slim_prev.db', 'features_slim_prev.db']), \
+            'files other than the two backups were added or left behind'
         with shelve.open(os.path.join(map_dir, 'depths'), flag='r') as d:
             assert sorted(d.keys()) == sorted(depths)
             for key, depth in depths.items():
-                assert d[key].dtype == np.uint16
+                assert TinyNavDB.unpack_depth(d[key]).dtype == np.uint16
                 assert np.array_equal(TinyNavDB.decode_depth(d[key]), depth)
         with shelve.open(os.path.join(map_dir, 'features'), flag='r') as f:
             for key, original in features.items():
@@ -141,10 +211,25 @@ def test_slim_map_rewrites_a_map_and_keeps_what_it_holds():
                 for k in ('kpts', 'scores', 'mask'):
                     assert np.array_equal(stored[k], original[k])
                 assert np.array_equal(stored['flexglue_v0_1']['features'], original['flexglue_v0_1']['features'])
+        assert 'read back right' in _slim(map_dir, '--drop-backups')
+        assert sorted(os.listdir(map_dir)) == sorted(before), 'files were added or left behind'
         written = {f: os.path.getmtime(os.path.join(map_dir, f)) for f in os.listdir(map_dir)}
 
         assert '0/5 entries to re-encode' in _slim(map_dir)
         assert {f: os.path.getmtime(os.path.join(map_dir, f)) for f in os.listdir(map_dir)} == written
+
+
+def test_slim_map_packs_a_map_slimmed_to_plain_uint16():
+    with tempfile.TemporaryDirectory() as map_dir:
+        depths, _ = _write_old_map(map_dir, np.random.default_rng(12))
+        with shelve.open(os.path.join(map_dir, 'depths')) as d:
+            for key, depth in depths.items():
+                d[key] = TinyNavDB.encode_depth(depth)
+        assert '5/5 entries to re-encode' in _slim(map_dir)
+        with shelve.open(os.path.join(map_dir, 'depths'), flag='r') as d:
+            for key, depth in depths.items():
+                assert isinstance(d[key], dict)
+                assert np.array_equal(TinyNavDB.decode_depth(d[key]), depth)
 
 
 def test_discard_patch_tokens_survives_reopening():

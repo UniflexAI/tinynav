@@ -12,6 +12,7 @@ from typing import Callable, Dict, Literal, Optional
 
 import cv2
 import einops
+import lz4.frame
 import numpy as np
 import rclpy
 import tyro
@@ -50,6 +51,10 @@ logger = logging.getLogger(__name__)
 #: Depth is stored in whole millimetres; 0 means no depth, as `disparity_to_depth` writes it.
 DEPTH_SCALE = np.float32(1000.0)
 _DEPTH_MAX_MM = np.iinfo(np.uint16).max
+#: The uint16 millimetres are stored lz4-compressed under this tag: losslessly, about 0.56x of
+#: the plain uint16 on Go2 maps (386 vs 688 KB a 640x544 keyframe, decode +0.2 ms on Orin).
+#: A packed entry is a dict, so code that predates it fails on it rather than reading mm as m.
+DEPTH_LZ4 = 'u16mm-lz4'
 
 
 @dataclass(frozen=True)
@@ -329,6 +334,18 @@ class IntKeyShelf:
         self.db.close()
 
 
+class DepthShelf(IntKeyShelf):
+    """The depths shelf. Stores what `TinyNavDB.pack_depth` makes of a depth and reads any
+    entry -- packed, plain uint16 mm or a legacy float32 -- back as float32 metres, so whoever
+    reads `TinyNavDB.depths` directly gets metres too."""
+
+    def __getitem__(self, key: int):
+        return TinyNavDB.decode_depth(super().__getitem__(key))
+
+    def __setitem__(self, key: int, value):
+        super().__setitem__(key, TinyNavDB.pack_depth(value))
+
+
 class OdomPoseRecorder:
     """
     Utility class to record continuous odometry data to disk.
@@ -412,7 +429,7 @@ class TinyNavDB:
         self.vlad_descriptors = IntKeyShelf(f"{map_save_path}/vlad_descriptors")
         self.patch_tokens = IntKeyShelf(f"{map_save_path}/patch_tokens",
                                         defer_create=not is_scratch and not self._patch_token_files())
-        self.depths = IntKeyShelf(f"{map_save_path}/depths")
+        self.depths = DepthShelf(f"{map_save_path}/depths")
         self.metadata = shelve.open(f"{map_save_path}/metadata")
 
     @staticmethod
@@ -424,8 +441,35 @@ class TinyNavDB:
         return mm.astype(np.uint16)
 
     @staticmethod
+    def is_packed_depth(stored) -> bool:
+        return isinstance(stored, dict) and stored.get('codec') == DEPTH_LZ4
+
+    @staticmethod
+    def pack_depth(depth) -> dict:
+        """A depth as the shelf stores it: `encode_depth`'s uint16 mm, lz4-compressed.
+        Takes metres, uint16 mm, or an entry that is packed already."""
+        if TinyNavDB.is_packed_depth(depth):
+            return depth
+        mm = np.asarray(depth)
+        if mm.dtype != np.uint16:
+            mm = TinyNavDB.encode_depth(mm)
+        return {'codec': DEPTH_LZ4, 'shape': mm.shape, 'data': lz4.frame.compress(np.ascontiguousarray(mm).tobytes())}
+
+    @staticmethod
+    def unpack_depth(stored):
+        """A packed entry back to uint16 millimetres; anything else as it is."""
+        if TinyNavDB.is_packed_depth(stored):
+            return np.frombuffer(lz4.frame.decompress(stored['data']), np.uint16).reshape(stored['shape'])
+        return stored
+
+    @staticmethod
     def decode_depth(stored: np.ndarray) -> np.ndarray:
-        """A stored depth back to float32 metres; legacy float32 depths pass through."""
+        """A stored depth back to float32 metres: packed and plain uint16 mm are converted,
+        float32 metres (a legacy entry, or one decoded already) pass through, and so does an
+        entry this codec does not know."""
+        stored = TinyNavDB.unpack_depth(stored)
+        if isinstance(stored, dict):
+            return stored
         stored = np.asarray(stored)
         if stored.dtype == np.uint16:
             # The division looper_bridge_node does, so its depth comes back bit-identical.
@@ -438,7 +482,7 @@ class TinyNavDB:
         if rgb_image is not None and self.rgb_video_db is not None:
             self.rgb_video_db.write(key, rgb_image)
         if depth is not None:
-            self.depths[key] = self.encode_depth(depth)
+            self.depths[key] = depth
         if embedding is not None:
             self.embeddings[key] = embedding
         if semantic_embedding is not None:
@@ -462,7 +506,7 @@ class TinyNavDB:
                 return None
             return self.infra1_video_db.read(key_int)
 
-        return self.decode_depth(self.depths[key]), self.embeddings[key], self.features[key], rgb_loader, infra1_loader
+        return self.depths[key], self.embeddings[key], self.features[key], rgb_loader, infra1_loader
 
     def get_embedding(self, key:int):
         return self.embeddings[key]
