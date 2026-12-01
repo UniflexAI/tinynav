@@ -1,7 +1,17 @@
 # FROM nvidia/cuda:12.2.2-devel-ubuntu22.04 for amd64
 # FROM nvcr.io/nvidia/l4t-jetpack:r36.4.0 for arm64
-FROM uniflexai/base_image:latest
-ENV ARCH=$ARCH
+#
+# HOST_GPU=1 builds a smaller image for Jetson that reuses the host's JetPack: CUDA,
+# cuDNN and the TensorRT libraries are left out and mounted read-only from the host at
+# run time; only the TensorRT Python binding and trtexec are added, at the host's
+# version. Use docker/jetson-host-gpu/build.sh, which also sets BASE=ros:humble.
+# See docker/jetson-host-gpu/README.md.
+ARG BASE=uniflexai/base_image:latest
+ARG HOST_GPU=0
+ARG TRT_VERSION=10.3.0.30-1+cuda12.5
+FROM ${BASE} AS build
+# the HOST_GPU base (ros:humble) does not set ARCH; HOST_GPU=1 is Jetson only
+ENV ARCH=${ARCH:-aarch64}
 RUN echo "ARCH is $ARCH"
 
 # Configure image
@@ -27,7 +37,29 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 RUN ln -sf /usr/bin/python3 /usr/bin/python
 
 # Install TensorRT based on architecture
-RUN if [ "$ARCH" = "x86_64" ]; then \
+# HOST_GPU=1: the Python binding and trtexec only, unpacked without their library
+# dependencies (the host's libraries are mounted at run time). TensorRT 10.3 comes from
+# the Jetson repository, 10.4 - 10.7 (installed on the host from the CUDA repository)
+# from the CUDA repository.
+ARG HOST_GPU
+ARG TRT_VERSION
+ARG JETSON_REPO=https://repo.download.nvidia.com/jetson
+ARG CUDA_REPO=https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/arm64
+RUN if [ "$HOST_GPU" = "1" ]; then \
+        case "$TRT_VERSION" in \
+            10.3.*) key=${JETSON_REPO}/jetson-ota-public.asc; src="${JETSON_REPO}/common r36.4 main" ;; \
+            10.[4-7].*) key=${CUDA_REPO}/3bf863cc.pub; src="${CUDA_REPO}/ /" ;; \
+            *) echo "HOST_GPU=1 supports TensorRT 10.3 - 10.7, not '$TRT_VERSION'"; exit 1 ;; \
+        esac \
+        && apt-get update && apt-get install -y --no-install-recommends gnupg ca-certificates \
+        && curl -fsSL "$key" | gpg --dearmor -o /usr/share/keyrings/tensorrt-host-gpu.gpg \
+        && echo "deb [signed-by=/usr/share/keyrings/tensorrt-host-gpu.gpg] $src" > /etc/apt/sources.list.d/tensorrt-host-gpu.list \
+        && apt-get update && cd /tmp \
+        && apt-get download python3-libnvinfer=${TRT_VERSION} libnvinfer-bin=${TRT_VERSION} \
+        && dpkg -x python3-libnvinfer_*.deb / && dpkg -x libnvinfer-bin_*.deb / \
+        && rm -f /tmp/*.deb /etc/apt/sources.list.d/tensorrt-host-gpu.list /usr/share/keyrings/tensorrt-host-gpu.gpg \
+        && rm -rf /var/lib/apt/lists/*; \
+    elif [ "$ARCH" = "x86_64" ]; then \
         echo "Installing TensorRT 10.13.0.35-1+cuda12.9 for x86_64"; \
         apt-get update && apt-get install -y --no-install-recommends \
             libnvinfer10=10.13.0.35-1+cuda12.9 \
@@ -66,8 +98,11 @@ RUN if [ "$ARCH" = "x86_64" ]; then \
 RUN apt-get update && apt-get install -y software-properties-common \
     && rm -rf /var/lib/apt/lists/*
 RUN add-apt-repository universe
-RUN curl -sSL https://raw.githubusercontent.com/ros/rosdistro/master/ros.key -o /usr/share/keyrings/ros-archive-keyring.gpg
-RUN echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/ros-archive-keyring.gpg] http://packages.ros.org/ros2/ubuntu $(. /etc/os-release && echo $UBUNTU_CODENAME) main" | tee /etc/apt/sources.list.d/ros2.list > /dev/null
+# (the HOST_GPU base, ros:humble, has ROS's key and source already; a second entry conflicts)
+RUN if [ "$HOST_GPU" != "1" ]; then \
+        curl -sSL https://raw.githubusercontent.com/ros/rosdistro/master/ros.key -o /usr/share/keyrings/ros-archive-keyring.gpg \
+        && echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/ros-archive-keyring.gpg] http://packages.ros.org/ros2/ubuntu $(. /etc/os-release && echo $UBUNTU_CODENAME) main" | tee /etc/apt/sources.list.d/ros2.list > /dev/null; \
+    fi
 RUN apt-get update && apt-get install -y ros-humble-desktop \
     ros-humble-image-transport-plugins \
     ros-humble-compressed-image-transport \
@@ -107,7 +142,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 RUN git clone https://github.com/IntelRealSense/librealsense.git -b r/256 \
     && cd librealsense \
-    && cp config/99-realsense-libusb.rules /etc/udev/rules.d/. \
+    && mkdir -p /etc/udev/rules.d && cp config/99-realsense-libusb.rules /etc/udev/rules.d/. \
     && mkdir build \
     && cd build \
     && cmake ../ -DFORCE_LIBUVC=true -DCMAKE_BUILD_TYPE=release -DBUILD_EXAMPLES=true -DCHECK_FOR_UPDATES=OFF \
@@ -121,7 +156,7 @@ RUN mkdir -p ros2_ws/src \
     && git clone https://github.com/UniflexAI/realsense-ros.git -b ros2-master \
     && cd /3rdparty/ros2_ws \
     && apt-get update && apt-get install -y python3-rosdep \
-    && rosdep init \
+    && (test -f /etc/ros/rosdep/sources.list.d/20-default.list || rosdep init) \
     && rosdep update \
     && rosdep install -i --from-path src --rosdistro $ROS_DISTRO --skip-keys=librealsense2 -y && rm -rf /var/lib/apt/lists/* \
     && . /opt/ros/humble/setup.sh \
@@ -169,6 +204,10 @@ RUN apt-get update && apt-get install -y \
     && rm -rf /var/lib/apt/lists/*
 
 # Override apt-installed message_filters with UniflexAI/message_filters humble branch
+# (--allow-overriding needs colcon-override-check, which the HOST_GPU base lacks)
+RUN if [ "$HOST_GPU" = "1" ]; then \
+        apt-get update && apt-get install -y python3-colcon-override-check && rm -rf /var/lib/apt/lists/*; \
+    fi
 RUN mkdir -p /3rdparty/message_filters_ws/src \
     && git clone --branch humble https://github.com/UniflexAI/message_filters.git /3rdparty/message_filters_ws/src/message_filters \
     && cd /3rdparty/message_filters_ws \
@@ -219,6 +258,23 @@ RUN cat > /usr/local/bin/entrypoint.sh <<'EOF'
 #!/usr/bin/env bash
 set -e
 
+# HOST_GPU=1 image: the host's CUDA, cuDNN and TensorRT must be mounted
+# (docker/jetson-host-gpu/run.sh does it)
+if [[ -n "${TINYNAV_HOST_GPU:-}" && "${TINYNAV_SKIP_GPU_CHECK:-0}" != 1 ]]; then
+  missing=()
+  for lib in libnvinfer.so.10 libnvinfer_plugin.so.10 libnvonnxparser.so.10 libcudnn.so.9; do
+    [[ -e "/usr/lib/aarch64-linux-gnu/$lib" ]] || missing+=("$lib")
+  done
+  [[ -d "$CUDA_HOME" ]] || missing+=("$CUDA_HOME (CUDA)")
+  if (( ${#missing[@]} )); then
+    echo "[entrypoint] This image uses the host's CUDA, cuDNN and TensorRT ($TINYNAV_HOST_GPU)." >&2
+    echo "[entrypoint] Not mounted: ${missing[*]}" >&2
+    echo "[entrypoint] Start it with docker/jetson-host-gpu/run.sh, or see docker/jetson-host-gpu/README.md." >&2
+    echo "[entrypoint] TINYNAV_SKIP_GPU_CHECK=1 starts it anyway (no TensorRT: CPU-only use and checks)." >&2
+    exit 1
+  fi
+fi
+
 MODEL_DIR="/tinynav/tinynav/models"
 PLAN_COUNT=$(ls "$MODEL_DIR"/*.plan 2>/dev/null | wc -l || true)
 
@@ -255,14 +311,38 @@ EOF
 RUN chmod +x /usr/local/bin/entrypoint.sh
 
 # Flutter — install stable via git (arch-agnostic: works on x86_64 and aarch64)
-RUN git clone https://github.com/flutter/flutter.git -b stable --depth 1 /opt/flutter \
-    && git config --global --add safe.directory /opt/flutter
+# WITH_APP=0 leaves out the web app and its toolchain.
+ARG WITH_APP=1
+RUN if [ "$WITH_APP" = "1" ]; then \
+        git clone https://github.com/flutter/flutter.git -b stable --depth 1 /opt/flutter \
+        && git config --global --add safe.directory /opt/flutter; \
+    fi
 ENV PATH="/opt/flutter/bin:$PATH"
-RUN flutter config --enable-web \
-    && flutter precache --web \
-    && cd /tinynav/app/frontend \
-    && flutter pub get \
-    && flutter build web --release --suppress-analytics
+RUN if [ "$WITH_APP" = "1" ]; then \
+        flutter config --enable-web \
+        && flutter precache --web \
+        && cd /tinynav/app/frontend \
+        && flutter pub get \
+        && flutter build web --release --suppress-analytics; \
+    fi
 
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
 CMD ["bash"]
+
+# The image: as built above, or with HOST_GPU=1 what the host supplies at run time
+# (docker/jetson-host-gpu/run.sh mounts it read-only): CUDA under /usr/local/cuda-<version>,
+# the TensorRT and cuDNN libraries in /usr/lib/aarch64-linux-gnu, and the driver through
+# the NVIDIA container runtime.
+FROM build AS image-0
+
+FROM build AS image-1
+ARG TRT_VERSION
+ARG HOST_GPU_CUDA=12.6
+ENV CUDA_HOME=/usr/local/cuda-${HOST_GPU_CUDA}
+ENV PATH=$PATH:/usr/local/cuda-${HOST_GPU_CUDA}/bin
+ENV LD_LIBRARY_PATH=/usr/local/cuda-${HOST_GPU_CUDA}/targets/aarch64-linux/lib:/usr/lib/aarch64-linux-gnu/nvidia
+ENV NVIDIA_VISIBLE_DEVICES=all NVIDIA_DRIVER_CAPABILITIES=all
+ENV TINYNAV_HOST_GPU="cuda-${HOST_GPU_CUDA} cudnn-9 tensorrt-${TRT_VERSION}"
+LABEL org.tinynav.host-gpu="cuda-${HOST_GPU_CUDA} cudnn-9 tensorrt-${TRT_VERSION}"
+
+FROM image-${HOST_GPU}
