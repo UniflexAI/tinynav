@@ -1,4 +1,6 @@
 import array
+import json
+import os
 import rclpy
 from rclpy.node import Node
 from sensor_msgs.msg import Image, CameraInfo, PointField
@@ -13,7 +15,7 @@ from rclpy.time import Time
 from sensor_msgs.msg import PointCloud2, PointCloud
 from geometry_msgs.msg import PoseStamped, Point32
 import sensor_msgs_py.point_cloud2 as pc2
-from std_msgs.msg import Header
+from std_msgs.msg import Header, String
 from codetiming import Timer
 import cv2
 from tinynav.core.math_utils import rotvec_to_matrix, quat_to_matrix, matrix_to_quat, msg2np
@@ -103,7 +105,7 @@ def run_raycasting_loopy(depth_image, T_cam_to_world, grid_shape, fx, fy, cx, cy
     return occupancy_grid
 
 
-def build_obstacle_map(occupancy_grid, origin, resolution, robot_z, config=None):
+def build_obstacle_map(occupancy_grid, origin, resolution, robot_z, config=None, *, dilation_kernel=None):
     """Obstacle = cells where occupied voxels span >= min_wall_span_m in z.
     Walls have large z-span; stair risers / ground bumps have small span."""
     config = config or ObstacleConfig()
@@ -123,6 +125,8 @@ def build_obstacle_map(occupancy_grid, origin, resolution, robot_z, config=None)
         z_span = (occ_high - occ_low) * resolution
         obstacle = has_occ & (z_span >= config.min_wall_span_m)
 
+    if dilation_kernel is not None:
+        return binary_dilation(obstacle, structure=dilation_kernel)
     if config.dilation_cells > 0 and np.any(obstacle):
         obstacle = binary_dilation(obstacle, iterations=config.dilation_cells)
     return obstacle
@@ -316,6 +320,13 @@ def generate_trajectories(init_p, init_q):
 class PlanningNode(Node):
     def __init__(self):
         super().__init__('planning_node')
+        self.dwa_esdf_multiplier = float(os.environ.get("TINYNAV_SIM_DWA_ESDF", "1"))
+        self.dwa_dist_multiplier = float(os.environ.get("TINYNAV_SIM_DWA_DIST", "1"))
+        self.dwa_heading_multiplier = float(os.environ.get("TINYNAV_SIM_DWA_HEADING", "1"))
+        self.dwa_debug_pub = (
+            self.create_publisher(String, "/planning/dwa_cost_debug", 1)
+            if os.environ.get("TINYNAV_SIM_DWA_DEBUG") == "1" else None
+        )
         self.get_logger().info(
             f"Robot: {ROBOT_CONFIG.name} ({ROBOT_CONFIG.shape} {ROBOT_CONFIG.length}x{ROBOT_CONFIG.width}m, "
             f"cam=({ROBOT_CONFIG.camera_x},{ROBOT_CONFIG.camera_y}), "
@@ -340,6 +351,13 @@ class PlanningNode(Node):
 
         self.grid_shape = (100, 100, 10)
         self.resolution = 0.05
+        self.sim_dilation_kernel = None
+        if "TINYNAV_SIM_OCC_DILATION_M" in os.environ:
+            radius = float(os.environ["TINYNAV_SIM_OCC_DILATION_M"]) / self.resolution
+            edge = int(np.ceil(radius))
+            ix, iy = np.ogrid[-edge:edge + 1, -edge:edge + 1]
+            self.sim_dilation_kernel = ix * ix + iy * iy <= radius * radius + 1e-9
+            self.get_logger().info(f"Simulator OCC dilation: {radius * self.resolution:.2f} m")
         self.origin = np.array(self.grid_shape) * self.resolution / -2.
         self.step = 10
         self.occupancy_grid = np.zeros(self.grid_shape)
@@ -538,7 +556,7 @@ class PlanningNode(Node):
         self.occupancy_grid += new_occ
         self.occupancy_grid = np.clip(self.occupancy_grid, -0.2, 0.2)
 
-    def trajectory_cost(self, traj, param, score, target_pose, should_reverse):
+    def trajectory_cost_terms(self, traj, param, score, target_pose, should_reverse):
         # predefined backward trajectory penalty
         is_backward_traj = param[0] < 0.0
         reverse_gate_penalty = 0.0
@@ -556,13 +574,36 @@ class PlanningNode(Node):
         heading = goal_heading_error(traj[-1], target_end) * min(1.0, dist / 2.0)
 
         return (
-            score * 2000
-            + 1000 * dist
-            + 100 * heading
-            + 10 * abs(self.last_param[0] - param[0])
-            + 10 * abs(self.last_param[1] - param[1])
-            + reverse_gate_penalty
+            score * 2000 * self.dwa_esdf_multiplier,
+            1000 * dist * self.dwa_dist_multiplier,
+            100 * heading * self.dwa_heading_multiplier,
+            10 * abs(self.last_param[0] - param[0]) + 10 * abs(self.last_param[1] - param[1]),
+            reverse_gate_penalty,
         )
+
+    def trajectory_cost(self, traj, param, score, target_pose, should_reverse):
+        return sum(self.trajectory_cost_terms(traj, param, score, target_pose, should_reverse))
+
+    def publish_dwa_debug(self, trajectories, params, scores, costs, winner, should_reverse):
+        names = ("esdf", "dist", "heading", "smoothness", "reverse_gate")
+
+        def summary(index):
+            if index is None or not np.isfinite(costs[index]):
+                return None
+            terms = self.trajectory_cost_terms(
+                trajectories[index], params[index], scores[index], self.target_pose, should_reverse,
+            )
+            return {"terms": dict(zip(names, map(float, terms))), "total": float(costs[index]),
+                    "motion": list(map(float, params[index]))}
+
+        moving = [i for i, param in enumerate(params)
+                  if np.isfinite(costs[i]) and abs(param[0]) > .01
+                  and bool(param[0] < 0.0) == should_reverse]
+        best_moving = min(moving, key=costs.__getitem__) if moving else None
+        self.dwa_debug_pub.publish(String(data=json.dumps({
+            "selected": summary(winner), "best_moving": summary(best_moving),
+            "moving_count": len(moving),
+        })))
 
     def publish_selected_path(self, trajectories, top_indices, header):
         path = Path()
@@ -605,6 +646,7 @@ class PlanningNode(Node):
             obstacle_mask = build_obstacle_map(
                 self.occupancy_grid, self.origin, self.resolution,
                 robot_z=T[2, 3], config=self.obstacle_config,
+                dilation_kernel=self.sim_dilation_kernel,
             )
             ESDF_map = distance_transform_edt(~obstacle_mask).astype(np.float32) * self.resolution
 
@@ -633,7 +675,10 @@ class PlanningNode(Node):
             self.reverse_engaged = should_reverse
 
             top_k = 1
-            top_indices = np.argsort(np.array([self.trajectory_cost(trajectories[i], params[i], scores[i], self.target_pose, should_reverse) for i in range(len(trajectories))]), kind='stable')[:top_k]
+            costs = np.array([self.trajectory_cost(trajectories[i], params[i], scores[i], self.target_pose, should_reverse) for i in range(len(trajectories))])
+            top_indices = np.argsort(costs, kind='stable')[:top_k]
+            if self.dwa_debug_pub is not None and self.target_pose is not None:
+                self.publish_dwa_debug(trajectories, params, scores, costs, top_indices[0], should_reverse)
             self.last_param = params[top_indices[0]]
 
             if self.target_pose is None:

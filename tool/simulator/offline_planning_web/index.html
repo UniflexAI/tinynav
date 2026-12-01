@@ -22,6 +22,7 @@
         <div class="scenario-bar">
           <label class="scenario-label">Scenario
             <select id="scenarioSelect">
+              <option value="wide_obstacle">Wide obstacle</option>
               <option value="l_turn">L turn</option>
               <option value="straight">Straight</option>
               <option value="s_bend">S bend</option>
@@ -42,6 +43,13 @@
       </section>
 
       <section class="panel controls" id="controlsPanel">
+        <h2>DWA cost multipliers</h2>
+        <p class="robot-note">Planner OCC dilation: 0.20 m</p>
+        <label>ESDF × 2000 <input data-bind="dwa.esdf" type="number" min="0.05" max="10" step="0.05" /></label>
+        <label>Goal distance × 1000 <input data-bind="dwa.dist" type="number" min="0.05" max="10" step="0.05" /></label>
+        <label>Heading × 100 <input data-bind="dwa.heading" type="number" min="0.05" max="10" step="0.05" /></label>
+        <button id="rerunDwa" class="primary" type="button">Reset and run</button>
+        <pre id="dwaCost" aria-live="off"></pre>
         <h2>Robot</h2>
         <p class="robot-note">Presets from <code>robot_specs.py</code>. Switching type restarts planning.</p>
         <label class="map-select-label">Preset

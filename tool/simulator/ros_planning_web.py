@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import base64
 import copy
+import json
 import math
 import os
 import subprocess
@@ -34,10 +35,12 @@ from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile
 from scipy.spatial.transform import Rotation as R
 from sensor_msgs.msg import CameraInfo, Image, PointCloud
-from std_msgs.msg import Bool
+from std_msgs.msg import Bool, String
 
+from tinynav.core.nav_target import select_target_position
 from tinynav.core.robot_specs import GO2_CONFIG
 from tinynav.core import robot_specs as robot_specs_mod
+from tool.simulator.local_astar import GridRoute
 from tool.simulator.map_volume import MapVolume
 from tool.simulator.planning_scene import (
     SimObject,
@@ -102,15 +105,20 @@ def _robot_dict(name: str | None = None) -> dict[str, Any]:
 def default_config(robot_name: str | None = None) -> dict[str, Any]:
     robot = _robot_dict(robot_name)
     return {
-        "name": "ros_planning_sim",
+        "name": "Wide obstacle",
+        "dwa": {"esdf": 1.0, "dist": 1.0, "heading": 1.0},
         "robot": robot,
         "obstacle": copy.deepcopy(robot.get("obstacle") or {}),
         "camera": copy.deepcopy(CAMERA_DEFAULTS),
         "start": {"xy": [0.0, 0.0], "yaw_deg": 0.0},
-        "target": [3.9, 4.4, 0.0],
+        "target": [6.8, 0.0, 0.0],
         "map_path": None,
         "map_name": None,
-        "objects": l_corridor_objects(),
+        "objects": [
+            {"name": "wide_block", "kind": "box", "center": [3.0, 0., .65], "size": [.60, 1.4, 1.3]},
+            {"name": "left_wall", "kind": "box", "center": [3.5, 2.6, .65], "size": [8., .20, 1.3]},
+            {"name": "right_wall", "kind": "box", "center": [3.5, -2.6, .65], "size": [8., .20, 1.3]},
+        ],
     }
 
 
@@ -236,6 +244,10 @@ class RosPlanningSimNode(Node):
         self.collision = False
         self.geom_footprint: list[list[float]] = []
         self.running = True
+        self.motion_enabled = False
+        self.route_search = GridRoute() if os.environ.get("TINYNAV_SIM_LOCAL_ASTAR") == "1" else None
+        self.local_target = None
+        self.last_dwa_debug = None
 
         self.depth_pub = self.create_publisher(Image, "/slam/depth", 10)
         self.odom_visual_pub = self.create_publisher(Odometry, "/slam/odometry_visual", 10)
@@ -247,6 +259,7 @@ class RosPlanningSimNode(Node):
         self.nav_paused_pub = self.create_publisher(Bool, "/nav/paused", latched)
 
         self.create_subscription(Twist, "/cmd_vel", self.cmd_callback, 10)
+        self.create_subscription(String, "/planning/dwa_cost_debug", self.dwa_debug_callback, 1)
         self.create_subscription(RosPath, "/planning/trajectory_path", self.path_callback, 10)
         self.create_subscription(PointCloud, "/planning/footprint", self.footprint_callback, 10)
         self.create_subscription(OccupancyGrid, "/planning/obstacle_mask", self.obstacle_callback, 10)
@@ -287,15 +300,24 @@ class RosPlanningSimNode(Node):
             if self.config.get("map_path") != prev_map:
                 self._apply_map_from_config(self.config)
             if reset:
+                self.motion_enabled = False
+                if self.route_search is not None:
+                    self.route_search = GridRoute()
+                self.local_target = None
                 self.control_xy = list(self.config.get("start", {}).get("xy", [0.0, 0.0]))
                 self.yaw_deg = float(self.config.get("start", {}).get("yaw_deg", 0.0))
                 self.last_cmd = Twist()
                 self.last_path = []
+                self.last_dwa_debug = None
                 self.last_footprint = []
                 self.last_obstacle_mask = None
                 self.last_esdf_grid = None
                 self.collision = False
                 self.geom_footprint = []
+
+    def dwa_debug_callback(self, msg: String) -> None:
+        with self.lock:
+            self.last_dwa_debug = json.loads(msg.data)
 
     def cmd_callback(self, msg: Twist) -> None:
         with self.lock:
@@ -338,6 +360,20 @@ class RosPlanningSimNode(Node):
 
     def publish_target(self, stamp, config: dict[str, Any]) -> None:
         target = config.get("target", [4.0, 0.0, 0.0])
+        if self.route_search is not None:
+            if not self.motion_enabled:
+                return
+            goal = np.array([*target[:2], target[2] if len(target) > 2 else 0.0], dtype=float)
+            pos = np.array([*config["start"]["xy"], goal[2]])
+            route = self.route_search.update(self.last_obstacle_mask, pos, goal)
+            if route is None:
+                route = np.linspace([*self.config["start"]["xy"], goal[2]], goal, 69)
+                closest = int(np.argmin(np.linalg.norm(route[:, :2] - pos[:2], axis=1)))
+                target = select_target_position(route, closest, pos)
+            else:
+                closest = int(np.argmin(np.linalg.norm(route[:, :2] - pos[:2], axis=1)))
+                target = route[min(closest + 14, len(route) - 1)]
+        self.local_target = [float(v) for v in target]
         msg = Odometry()
         msg.header.stamp = stamp
         msg.header.frame_id = "world"
@@ -366,7 +402,8 @@ class RosPlanningSimNode(Node):
             self.last_update = now
             prev_xy = [float(self.control_xy[0]), float(self.control_xy[1])]
             prev_yaw = float(self.yaw_deg)
-            self.integrate_cmd(dt)
+            if self.motion_enabled:
+                self.integrate_cmd(dt)
             config = copy.deepcopy(self.config)
             robot = config.get("robot") or _robot_dict()
             objects = [SimObject(**obj) for obj in config.get("objects", [])]
@@ -411,6 +448,10 @@ class RosPlanningSimNode(Node):
                 "selected_trajectory_xy": copy.deepcopy(self.last_path),
                 "selected_param": [float(self.last_cmd.linear.x), float(self.last_cmd.angular.z)],
                 "collision": bool(self.collision),
+                "local_target": self.local_target,
+                "astar_route": self.route_search.display if self.route_search else [],
+                "astar_searches": copy.deepcopy(self.route_search.searches) if self.route_search else [],
+                "dwa_debug": copy.deepcopy(self.last_dwa_debug),
                 "depth_u8": image_u8_payload(self.last_depth, 0.0, float(self.config["camera"]["max_range"])),
                 "obstacle_u8": self.last_obstacle_mask,
                 "esdf_u8": self.last_esdf_grid,
@@ -471,6 +512,11 @@ def _child_env() -> dict[str, str]:
     for key in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
         env.setdefault(key, "1")
     env["ROBOT_TYPE"] = _active_robot_type()
+    env["TINYNAV_SIM_DWA_DEBUG"] = "1"
+    env.setdefault("TINYNAV_SIM_OCC_DILATION_M", "0.20")
+    weights = SIM_NODE.config.get("dwa", {}) if SIM_NODE is not None else {}
+    for term in ("esdf", "dist", "heading"):
+        env[f"TINYNAV_SIM_DWA_{term.upper()}"] = str(weights.get(term, 1.0))
     return env
 
 
@@ -609,20 +655,38 @@ def update_config(request: RunRequest) -> dict[str, Any]:
     node = _require_sim()
     if not isinstance(request.config, dict):
         raise HTTPException(status_code=400, detail="config must be an object")
+    try:
+        weights = {key: float(request.config.get("dwa", {}).get(key, 1.0))
+                   for key in ("esdf", "dist", "heading")}
+        if not all(.05 <= value <= 10 for value in weights.values()):
+            raise ValueError
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise HTTPException(status_code=400, detail="DWA multipliers must be in [0.05, 10]") from exc
+    weights_changed = weights != node.config.get("dwa", {})
+    request.config["dwa"] = weights
     reset = bool(request.reset)
     prev_robot = node.config.get("robot", {}).get("name")
     node.set_config(copy.deepcopy(request.config), reset=reset)
     robot_changed = prev_robot != node.config.get("robot", {}).get("name")
     if robot_changed:
         _stop_script("tinynav/platforms/simulator_control.py")
-    if reset or robot_changed:
-        ensure_ros_loop(reset_planning=True, force=robot_changed)
+    if reset or robot_changed or weights_changed:
+        ensure_ros_loop(reset_planning=True, force=robot_changed or weights_changed)
     return {"ok": True, "robot_changed": robot_changed}
 
 
 @app.post("/api/start-ros-loop")
 def start_ros_loop() -> dict[str, Any]:
     return {"ok": True, "process_count": ensure_ros_loop(reset_planning=True, force=True)}
+
+
+@app.post("/api/motion/{enabled}")
+def motion(enabled: bool) -> dict[str, bool]:
+    node = _require_sim()
+    with node.lock:
+        node.motion_enabled = enabled
+        node.last_cmd = Twist()
+    return {"motion_enabled": enabled}
 
 
 @app.get("/api/sim-state")
@@ -633,7 +697,7 @@ def sim_state() -> dict[str, Any]:
 def main() -> None:
     import uvicorn
 
-    uvicorn.run(app, host="0.0.0.0", port=8766)
+    uvicorn.run(app, host="0.0.0.0", port=int(os.environ.get("TINYNAV_PLANNING_WEB_PORT", "8766")))
 
 
 if __name__ == "__main__":

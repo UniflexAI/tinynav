@@ -32,6 +32,18 @@ function simBox(name, center, size) {
 }
 
 const SCENARIOS = {
+  wide_obstacle: {
+    label: "Wide obstacle",
+    start: { xy: [0, 0], yaw_deg: 0 },
+    target: [6.8, 0, 0],
+    cameraMaxRange: 8,
+    bounds: { ...DEFAULT_SCENE },
+    objects: [
+      simBox("wide_block", [3, 0, .65], [.60, 1.4, 1.3]),
+      simBox("left_wall", [3.5, 2.6, .65], [8, .20, 1.3]),
+      simBox("right_wall", [3.5, -2.6, .65], [8, .20, 1.3]),
+    ],
+  },
   l_turn: {
     label: "L turn",
     start: { xy: [0.0, 0.0], yaw_deg: 0.0 },
@@ -753,6 +765,15 @@ function syncControlsLayout() {
 }
 
 function drawRealtimeFrame(frame) {
+  const summarize = (name, row) => {
+    if (!row) return `${name}: none`;
+    const t = row.terms;
+    return `${name} ${row.total.toFixed(0)}\n  ESDF ${t.esdf.toFixed(0)}  dist ${t.dist.toFixed(0)}  heading ${t.heading.toFixed(0)}\n  smooth ${t.smoothness.toFixed(1)}  gate ${t.reverse_gate.toFixed(0)}`;
+  };
+  const debug = frame.dwa_debug;
+  document.getElementById("dwaCost").textContent = debug
+    ? `${summarize("Selected", debug.selected)}\n${summarize("Best moving", debug.best_moving)}\nMoving candidates: ${debug.moving_count}`
+    : "";
   currentFrame = frame;
   drawU8Canvas(depthCanvas, depthCtx, frame.depth_u8);
   if (config?.map_info) updateLabViewBounds(frame.robot_xy);
@@ -761,6 +782,7 @@ function drawRealtimeFrame(frame) {
 }
 
 function refreshFields() {
+  config.dwa ??= { esdf: 1, dist: 1, heading: 1 };
   const obj = selectedObject();
   config.start = config.start || { xy: [0, 0], yaw_deg: 0 };
   if (config.robot?.name) fields.robotPreset.value = config.robot.name;
@@ -934,6 +956,7 @@ async function realtimeTick() {
 
 async function toggleRealtime() {
   if (realtimeRunning) {
+    await fetch("/api/motion/false", { method: "POST" });
     stopRealtime();
     statusEl.textContent = "Realtime stopped";
     return;
@@ -941,9 +964,9 @@ async function toggleRealtime() {
   applyFieldChanges();
   statusEl.textContent = "Starting ROS loop...";
   try {
-    const response = await fetch("/api/start-ros-loop", { method: "POST" });
-    if (!response.ok) throw new Error((await response.json()).detail || "Failed to start ROS loop");
     await pushConfigToServer(true);
+    const response = await fetch("/api/motion/true", { method: "POST" });
+    if (!response.ok) throw new Error("Unable to start motion");
   } catch (error) {
     statusEl.textContent = "ROS start error";
     return;
@@ -1293,3 +1316,14 @@ if (typeof ResizeObserver !== "undefined") {
   }).observe(canvas);
   new ResizeObserver(() => drawPerceptionMap()).observe(mapCanvas);
 }
+
+document.getElementById("rerunDwa").addEventListener("click", async () => {
+  await fetch("/api/motion/false", { method: "POST" });
+  stopRealtime();
+  syncConfigFromFields();
+  if (SCENARIOS[fields.scenarioSelect.value]?.label === config.name) {
+    config.start = structuredClone(SCENARIOS[fields.scenarioSelect.value].start);
+  }
+  refreshFields();
+  await toggleRealtime();
+});
