@@ -307,6 +307,12 @@ def generate_occupancy_map(poses, db, K, baseline, resolution = 0.1, step = 100,
     x_y_plane_image = (x_y_plane_image * 255).astype(np.uint8)
     return grid_type, global_origin, x_y_plane_image, sdf_map
 
+def shelf_files(path: str) -> list:
+    """The files of the shelf at `path`: dbm backends use either one file or a set of sidecars."""
+    return [path + suffix for suffix in ("", ".db", ".dat", ".dir", ".bak", ".pag")
+            if os.path.isfile(path + suffix)]
+
+
 class IntKeyShelf:
     def __init__(self, filename, *, defer_create=False):
         self._pending_path = filename if defer_create else None
@@ -524,10 +530,7 @@ class TinyNavDB:
         self.metadata["vlad_centres"] = centres
 
     def _patch_token_files(self):
-        # dbm backends use either one file or a set of sidecars for a shelf.
-        base = os.path.join(self.map_save_path, "patch_tokens")
-        return [base + suffix for suffix in ("", ".db", ".dat", ".dir", ".bak", ".pag")
-                if os.path.isfile(base + suffix)]
+        return shelf_files(os.path.join(self.map_save_path, "patch_tokens"))
 
     def discard_patch_tokens(self) -> int:
         """Close the token shelf and remove its files. Return the bytes freed."""

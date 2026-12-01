@@ -35,14 +35,13 @@ import urllib.request
 
 import numpy as np
 
-from tinynav.core.build_map_node import DEPTH_SCALE, DepthShelf, IntKeyShelf, TinyNavDB
+from tinynav.core.build_map_node import DEPTH_SCALE, DepthShelf, IntKeyShelf, TinyNavDB, shelf_files
 
 #: An encoded depth is the original rounded to whole mm (plus float32's rounding).
 _DEPTH_TOL_M = 0.5 / float(DEPTH_SCALE) + 1e-6
 #: Where a store is written before the swap, and where the original is kept after it.
 _NEW, _PREV = '_slim_new', '_slim_prev'
-#: The files a dbm backend makes of one shelf name.
-_DBM_SUFFIXES = ('', '.db', '.dat', '.dir', '.bak', '.pag')
+_BACKUP_HINT = '(--drop-backups once the map checks out, --restore to go back)'
 
 
 def half_descriptors(features):
@@ -64,10 +63,9 @@ def _is_depth(value) -> bool:
 
 
 def _slim_depth(value):
-    """A depth array packed; a packed entry, or anything that is not a depth, as it is."""
-    if isinstance(value, np.ndarray) and _is_depth(value):
-        return TinyNavDB.pack_depth(value)
-    return value
+    """A depth array packed; a packed entry (pack_depth returns it), or anything that is
+    not a depth, as it is."""
+    return TinyNavDB.pack_depth(value) if _is_depth(value) else value
 
 
 def _same_bits(a: np.ndarray, b: np.ndarray) -> bool:
@@ -86,8 +84,8 @@ def _depth_matches(original, new) -> bool:
         return False
     if _same_bits(want, got):
         return True
-    if np.asarray(TinyNavDB.unpack_depth(original)).dtype == np.uint16:
-        return False
+    if TinyNavDB.is_packed_depth(original) or original.dtype == np.uint16:
+        return False                             # millimetres already: only bit for bit will do
     kept = got != 0
     mm = np.rint(want.astype(np.float64) * float(DEPTH_SCALE))
     usable = np.isfinite(mm) & (mm > 0) & (mm <= np.iinfo(np.uint16).max)
@@ -125,8 +123,7 @@ STORES = {
 # -- the store files ------------------------------------------------------------------
 
 def _files(map_dir: str, name: str) -> list[str]:
-    base = os.path.join(map_dir, name)
-    return [base + s for s in _DBM_SUFFIXES if os.path.isfile(base + s)]
+    return shelf_files(os.path.join(map_dir, name))
 
 
 def _store_bytes(map_dir: str, name: str) -> int:
@@ -295,8 +292,7 @@ def slim(map_dir: str, dry_run: bool, safe) -> None:
     for name in STORES:
         if not dry_run and _recover(map_dir, name):
             _read_back(map_dir, name)
-            print(f'  {name}: slimmed; the original is kept as {name}{_PREV} '
-                  '(--drop-backups once the map checks out, --restore to go back)')
+            print(f'  {name}: slimmed; the original is kept as {name}{_PREV} {_BACKUP_HINT}')
             continue
         if not _files(map_dir, name):
             print(f'  {name}: absent, skipped')
@@ -316,8 +312,8 @@ def slim(map_dir: str, dry_run: bool, safe) -> None:
         _rename(map_dir, name + _NEW, name)
         _fsync(map_dir)
         _read_back(map_dir, name)
-        print(f'  {name}: {before / 2**30:.2f} -> {_store_bytes(map_dir, name) / 2**30:.2f} GiB; the original is kept '
-              f'as {name}{_PREV} (--drop-backups once the map checks out, --restore to go back)')
+        print(f'  {name}: {before / 2**30:.2f} -> {_store_bytes(map_dir, name) / 2**30:.2f} GiB; '
+              f'the original is kept as {name}{_PREV} {_BACKUP_HINT}')
 
 
 def drop_backups(map_dir: str) -> None:
