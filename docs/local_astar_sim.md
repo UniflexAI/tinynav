@@ -36,3 +36,25 @@ The simulator uses a straight nominal route from start to goal. A moving box
 on the selected detour can trigger a new route on the opposite side, but
 executing the switch and connecting the detour back to the nominal route can
 still stall. This branch is for simulation and reuse experiments.
+
+## B-spline tracking
+
+To run the configuration used on the right side of the main-DWA comparison:
+
+```bash
+export ROS_DOMAIN_ID=87
+export TINYNAV_SIM_LOCAL_ASTAR=1
+export TINYNAV_SIM_SPLINE=1
+export TINYNAV_SIM_OCC_DILATION_M=0.10
+uv run python -m tool.simulator.ros_planning_web
+```
+
+Spline mode runs the planning node for depth-to-OCC processing and uses the
+simulator's tracking controller to publish `/cmd_vel`. The controller fits a
+cubic B-spline where clearance permits, falls back to a polyline, and computes a
+speed profile from curvature and acceleration limits. The web frame exposes
+the sampled path and its spline degree. Set `TINYNAV_SIM_SPLINE=0` for A* + DWA.
+
+In the Spark obstacle comparison, spline mode entered the 0.5 m goal region
+in all four layouts without a simulated collision. These trials ended at the
+goal region. Final settling and real robot operation were outside the test.

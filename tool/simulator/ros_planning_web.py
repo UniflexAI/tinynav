@@ -41,6 +41,7 @@ from tinynav.core.nav_target import select_target_position
 from tinynav.core.robot_specs import GO2_CONFIG
 from tinynav.core import robot_specs as robot_specs_mod
 from tool.simulator.local_astar import GridRoute
+from tool.simulator.spline_tracking import SplineTracker, occupancy_clear
 from tool.simulator.map_volume import MapVolume
 from tool.simulator.planning_scene import (
     SimObject,
@@ -246,6 +247,7 @@ class RosPlanningSimNode(Node):
         self.running = True
         self.motion_enabled = False
         self.route_search = GridRoute() if os.environ.get("TINYNAV_SIM_LOCAL_ASTAR") == "1" else None
+        self.spline = SplineTracker() if os.environ.get("TINYNAV_SIM_SPLINE") == "1" else None
         self.local_target = None
         self.last_dwa_debug = None
 
@@ -253,6 +255,7 @@ class RosPlanningSimNode(Node):
         self.odom_visual_pub = self.create_publisher(Odometry, "/slam/odometry_visual", 10)
         self.odom_pub = self.create_publisher(Odometry, "/slam/odometry", 10)
         self.target_pub = self.create_publisher(Odometry, "/control/target_pose", 10)
+        self.spline_cmd_pub = self.create_publisher(Twist, "/cmd_vel", 10) if self.spline else None
         self.camera_info_pub = self.create_publisher(CameraInfo, "/camera/camera/infra2/camera_info", 10)
         latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
         self.nav_active_pub = self.create_publisher(Bool, "/nav/active", latched)
@@ -303,6 +306,8 @@ class RosPlanningSimNode(Node):
                 self.motion_enabled = False
                 if self.route_search is not None:
                     self.route_search = GridRoute()
+                if self.spline is not None:
+                    self.spline = SplineTracker()
                 self.local_target = None
                 self.control_xy = list(self.config.get("start", {}).get("xy", [0.0, 0.0]))
                 self.yaw_deg = float(self.config.get("start", {}).get("yaw_deg", 0.0))
@@ -373,6 +378,41 @@ class RosPlanningSimNode(Node):
             else:
                 closest = int(np.argmin(np.linalg.norm(route[:, :2] - pos[:2], axis=1)))
                 target = route[min(closest + 14, len(route) - 1)]
+        if self.spline is not None:
+            mask = self.last_obstacle_mask
+            if mask is None:
+                return
+            clear = occupancy_clear(mask)
+            pos = np.array(config["start"]["xy"])
+            goal = np.asarray(config["target"][:2])
+            detour = self.route_search.display
+            if detour:
+                points = np.asarray(detour)
+            elif self.spline.source is not None and len(self.spline.source) == 2:
+                points = self.spline.source
+            else:
+                points = np.array([pos, goal])
+            if detour and clear(np.linspace(points[-1],goal,120)):
+                points = np.vstack((points,goal))
+            self.spline.prepare(points,clear)
+            yaw = math.radians(config["start"]["yaw_deg"])
+            command = Twist()
+            v,w = self.spline.command(pos,yaw,.125)
+            horizon = .20+v/self.spline.decel
+            times = np.linspace(0,horizon,12)
+            theta = yaw + w*times
+            if abs(w) > 1e-4:
+                delta = np.column_stack((np.sin(theta)-math.sin(yaw),math.cos(yaw)-np.cos(theta))) * (v/w)
+            else:
+                delta = times[:,None]*v*np.array([math.cos(yaw),math.sin(yaw)])
+            if not clear(pos+delta):
+                v,w = 0.,0.
+                self.spline.v = 0.
+            command.linear.x, command.angular.z = v,w
+            self.cmd_callback(command)
+            self.spline_cmd_pub.publish(command)
+            self.local_target = [float(x) for x in target]
+            return
         self.local_target = [float(v) for v in target]
         msg = Odometry()
         msg.header.stamp = stamp
@@ -449,6 +489,8 @@ class RosPlanningSimNode(Node):
                 "selected_param": [float(self.last_cmd.linear.x), float(self.last_cmd.angular.z)],
                 "collision": bool(self.collision),
                 "local_target": self.local_target,
+                "spline": self.spline.points.tolist() if self.spline is not None and self.spline.points is not None else [],
+                "spline_degree": self.spline.degree if self.spline else None,
                 "astar_route": self.route_search.display if self.route_search else [],
                 "astar_searches": copy.deepcopy(self.route_search.searches) if self.route_search else [],
                 "dwa_debug": copy.deepcopy(self.last_dwa_debug),
@@ -559,7 +601,7 @@ def ensure_ros_loop(reset_planning: bool = False, force: bool = False) -> int:
         if force or (now - _LAST_PLANNING_RESET) >= _PLANNING_RESET_COOLDOWN_S:
             _stop_script("tinynav/core/planning_node.py")
             _LAST_PLANNING_RESET = now
-    for script in CHILD_SCRIPTS:
+    for script in CHILD_SCRIPTS[:1] if os.environ.get("TINYNAV_SIM_SPLINE") == "1" else CHILD_SCRIPTS:
         _spawn_if_needed(script)
     return sum(1 for p in PROCS if p.poll() is None)
 
