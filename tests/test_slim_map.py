@@ -184,3 +184,88 @@ def test_it_refuses_where_other_containers_processes_cannot_be_seen(tmp_path, mo
     monkeypatch.setattr(slim_map, '_sees_all_processes', lambda: False)
     assert _run(tmp_path, '--pilot', 'none') == 2
     assert not any('_slim_' in f for f in os.listdir(tmp_path))
+
+
+class _NotAnObject(_Pilot):
+    def do_GET(self):
+        body = b'["not", "an", "object"]'
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(body)
+
+
+def test_an_answer_that_is_not_pilots_is_a_refusal_not_a_crash(tmp_path):
+    _write_old_map(tmp_path, np.random.default_rng(26))
+    server = http.server.HTTPServer(('127.0.0.1', 0), _NotAnObject)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        assert _run(tmp_path, '--pilot', f'http://127.0.0.1:{server.server_address[1]}', '--no-open-check') == 2
+    finally:
+        server.shutdown()
+
+
+def test_an_open_file_it_cannot_read_is_a_refusal_not_a_pass(tmp_path, monkeypatch):
+    """Without the right to read another process's fds, it cannot rule that process out."""
+    _write_old_map(tmp_path, np.random.default_rng(27))
+    real_stat = os.stat
+
+    def stat(path, *args, **kwargs):
+        if str(path).startswith('/proc/') and '/fd/' in str(path):
+            raise PermissionError(1, 'Operation not permitted')
+        return real_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(slim_map, '_sees_all_processes', lambda: True)
+    monkeypatch.setattr(slim_map.os, 'stat', stat)
+    reader = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])
+    try:
+        assert _run(tmp_path, '--pilot', 'none') == 2
+    finally:
+        reader.kill()
+        reader.wait()
+    assert not any('_slim_' in f for f in os.listdir(tmp_path))
+
+
+def test_restore_refuses_once_keyframes_changed_after_slimming(tmp_path):
+    _write_old_map(tmp_path, np.random.default_rng(28))
+    assert _run(tmp_path, *NO_CHECKS) == 0
+    with shelve.open(str(tmp_path / 'depths')) as d:
+        d['5000'] = TinyNavDB.pack_depth(np.zeros((48, 64), np.float32))
+    slimmed = _stores(tmp_path)
+    assert _run(tmp_path, '--restore', *NO_CHECKS) == 2
+    assert _run(tmp_path, '--drop-backups', *NO_CHECKS) == 2
+    assert _stores(tmp_path) == slimmed and os.path.exists(tmp_path / 'depths_slim_prev.db')
+
+
+def test_an_earlier_versions_leftover_is_cleared_and_the_dbm_format_is_kept(tmp_path):
+    import dbm
+    _write_old_map(tmp_path, np.random.default_rng(29))
+    kind = dbm.whichdb(str(tmp_path / 'depths'))
+    os.makedirs(tmp_path / '.slim-tmp')
+    (tmp_path / '.slim-tmp' / 'depths.db').write_bytes(b'half written')
+    assert _run(tmp_path, *NO_CHECKS) == 0
+    assert not os.path.exists(tmp_path / '.slim-tmp')
+    assert dbm.whichdb(str(tmp_path / 'depths')) == kind
+
+
+def test_nan_in_a_feature_record_does_not_stop_it(tmp_path):
+    _write_old_map(tmp_path, np.random.default_rng(30))
+    with shelve.open(str(tmp_path / 'features')) as f:
+        for k in list(f.keys()):
+            rec = f[k]
+            rec['scores'][0, 0] = np.nan
+            f[k] = rec
+    assert _run(tmp_path, *NO_CHECKS) == 0
+    with shelve.open(str(tmp_path / 'features'), flag='r') as f:
+        assert all(np.isnan(f[k]['scores'][0, 0]) for k in f.keys())
+
+
+def test_a_store_in_several_files_is_refused(tmp_path):
+    import dbm.dumb
+    _write_old_map(tmp_path, np.random.default_rng(31))
+    with shelve.open(str(tmp_path / 'depths'), flag='r') as src:
+        entries = {k: src[k] for k in src.keys()}
+    os.remove(tmp_path / 'depths.db')
+    with shelve.Shelf(dbm.dumb.open(str(tmp_path / 'depths'), 'c')) as d:
+        d.update(entries)
+    assert _run(tmp_path, *NO_CHECKS) == 2
+    assert not any('_slim_' in f for f in os.listdir(tmp_path))

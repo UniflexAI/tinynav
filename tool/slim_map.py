@@ -17,13 +17,17 @@ re-encoded: the other keys of a feature record, and entries it does not recognis
 are copied as they are. Touches no other file of the map.
 
 It refuses while pilot wants nav on or while any process has one of the stores open
-(vision, a reloop): an entry swapped under a reader is a stale or torn read. Other
-containers' processes are only visible from the host's PID namespace, so in a
-container run it with `docker run --pid=host`.
+(vision, a reloop): an entry swapped under a reader is a stale or torn read. In a
+container it needs the host's PID namespace to see other containers' processes, the
+right to read their open files, and pilot's port:
+`docker run --pid=host --privileged --network=host ...`.
 
     python3 tool/slim_map.py /tinynav/tinynav_db/maps/<name> [--dry-run | --drop-backups | --restore]
 """
 import argparse
+import dbm
+import errno
+import importlib
 import json
 import os
 import pickle
@@ -97,10 +101,11 @@ def _same(a, b) -> bool:
     anything else must be the very same (pickled) value."""
     if isinstance(a, dict):
         return isinstance(b, dict) and a.keys() == b.keys() and all(_same(a[k], b[k]) for k in a)
-    if isinstance(a, np.ndarray):
+    if isinstance(a, np.ndarray) and a.dtype != object:
         b = np.asarray(b)
-        return a.shape == b.shape and (np.array_equal(a, b) if a.dtype == b.dtype else
-                                       np.array_equal(a.astype(np.float32), b.astype(np.float32)))
+        if a.dtype == b.dtype:
+            return _same_bits(a, b)              # NaN included
+        return a.shape == b.shape and np.array_equal(a.astype(np.float32), b.astype(np.float32), equal_nan=True)
     return pickle.dumps(a) == pickle.dumps(b)
 
 
@@ -156,7 +161,7 @@ def _nav_wanted(pilot: str):
     try:
         with urllib.request.urlopen(f'{pilot}/device/status', timeout=5) as r:
             return bool(json.load(r).get('navWanted'))
-    except (OSError, ValueError):
+    except (OSError, ValueError, AttributeError):   # AttributeError: an answer that is not an object
         return None
 
 
@@ -172,24 +177,33 @@ def _sees_all_processes() -> bool:
 def _holders(paths: list[str]) -> set[int]:
     """Processes (other than this one) with any of `paths` open, matched by inode, so a
     container that sees the map under another path counts too."""
-    wanted = {(st.st_dev, st.st_ino) for st in map(os.stat, paths)}
+    wanted = set()
+    for path in paths:
+        try:
+            st = os.stat(path)
+        except FileNotFoundError:
+            continue
+        wanted.add((st.st_dev, st.st_ino))
     found = set()
     for pid in filter(str.isdigit, os.listdir('/proc')):
         if int(pid) == os.getpid():
             continue
         try:
             fds = os.listdir(f'/proc/{pid}/fd')
+            for fd in fds:
+                try:
+                    st = os.stat(f'/proc/{pid}/fd/{fd}')
+                except OSError as e:
+                    if e.errno in (errno.ENOENT, errno.ESRCH):   # closed, or the process ended
+                        continue
+                    raise
+                if (st.st_dev, st.st_ino) in wanted:
+                    found.add(int(pid))
         except (FileNotFoundError, ProcessLookupError):
             continue
-        except PermissionError as e:
-            raise RuntimeError("cannot see other processes' open files: run it as root") from e
-        for fd in fds:
-            try:
-                st = os.stat(f'/proc/{pid}/fd/{fd}')
-            except OSError:
-                continue
-            if (st.st_dev, st.st_ino) in wanted:
-                found.add(int(pid))
+        except OSError as e:                     # EACCES/EPERM: a reader we cannot rule out
+            raise RuntimeError(f"cannot read the open files of pid {pid} ({e.strerror}): run it as root "
+                               '(in a container, --privileged)') from e
     return found
 
 
@@ -204,7 +218,7 @@ def refuse_if_in_use(map_dir: str, pilot, check_open: bool) -> None:
     if check_open:
         if not _sees_all_processes():
             raise RuntimeError("this PID namespace hides other containers' processes: run with "
-                               '`docker run --pid=host` (or --no-open-check where nothing else can open the map)')
+                               '`docker run --pid=host --privileged` (or --no-open-check where nothing else can open the map)')
         paths = [f for n in STORES for s in ('', _NEW, _PREV) for f in _files(map_dir, n + s)]
         pids = _holders(paths)
         if pids:
@@ -249,9 +263,14 @@ def _recover(map_dir: str, name: str) -> bool:
 def _write_new(map_dir: str, name: str) -> None:
     encode, matches, _ = STORES[name]
     src_path, dst_path = os.path.join(map_dir, name), os.path.join(map_dir, name + _NEW)
+    # The new store in the original's dbm format, whatever this Python's default is.
+    kind = dbm.whichdb(src_path)
+    if not kind:
+        raise RuntimeError(f'{name}: cannot tell which dbm format the store is in; the map is unchanged')
+    backend = importlib.import_module(kind)
     try:
         started = time.monotonic()
-        with shelve.open(src_path, flag='r') as src, shelve.open(dst_path, flag='n') as dst:
+        with shelve.open(src_path, flag='r') as src, shelve.Shelf(backend.open(dst_path, 'n')) as dst:
             keys = list(src.keys())
             for i, key in enumerate(keys, 1):
                 dst[key] = encode(src[key])
@@ -278,7 +297,8 @@ def _read_back(map_dir: str, name: str) -> None:
         with shelve.open(os.path.join(map_dir, name + _PREV), flag='r') as prev:
             keys = list(prev.keys())
             if sorted(keys) != sorted(shelf.db.keys()):
-                raise RuntimeError(f'{name}: the slimmed store has other keys than its backup')
+                raise RuntimeError(f'{name}: the slimmed store has other keyframes than its backup (edited since it '
+                                   f'was slimmed?); the backup is left: delete {name}{_PREV} by hand once the map checks out')
             for key in keys:
                 if not matches(prev[key], shelf[key]):
                     raise RuntimeError(f'{name}: entry {key} reads back wrong through TinyNavDB; '
@@ -289,6 +309,10 @@ def _read_back(map_dir: str, name: str) -> None:
 
 
 def slim(map_dir: str, dry_run: bool, safe) -> None:
+    stale = os.path.join(map_dir, '.slim-tmp')   # an earlier version's half-written stores
+    if not dry_run and os.path.isdir(stale):
+        shutil.rmtree(stale)
+        print('  removed .slim-tmp an earlier, stopped run left')
     for name in STORES:
         if not dry_run and _recover(map_dir, name):
             _read_back(map_dir, name)
@@ -302,6 +326,9 @@ def slim(map_dir: str, dry_run: bool, safe) -> None:
         print(f'  {name}: {todo}/{total} entries to re-encode, ~{saved / 2**30:.2f} of {before / 2**30:.2f} GiB saved')
         if not todo or dry_run:
             continue
+        if len(_files(map_dir, name)) != 1:
+            raise RuntimeError(f'{name}: a dbm backend with several files per store cannot be swapped '
+                               'in one step; the map is unchanged')
         free = shutil.disk_usage(map_dir).free
         if free < before - saved + (1 << 30):
             raise RuntimeError(f'{name}: {free / 2**30:.1f} GiB free, the rewrite needs '
@@ -332,6 +359,11 @@ def restore(map_dir: str) -> None:
         if not _recover(map_dir, name):
             print(f'  {name}: no backup, left as it is')
             continue
+        with shelve.open(os.path.join(map_dir, name), flag='r') as cur, \
+                shelve.open(os.path.join(map_dir, name + _PREV), flag='r') as prev:
+            if sorted(cur.keys()) != sorted(prev.keys()):
+                raise RuntimeError(f'{name}: keyframes were added or removed since it was slimmed, and putting the '
+                                   f'backup back would undo that; if that is wanted, move {name}{_PREV} over it by hand')
         _remove(map_dir, name)
         _rename(map_dir, name + _PREV, name)
         _fsync(map_dir)

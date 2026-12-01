@@ -12,7 +12,6 @@ from typing import Callable, Dict, Literal, Optional
 
 import cv2
 import einops
-import lz4.frame
 import numpy as np
 import rclpy
 import tyro
@@ -53,7 +52,8 @@ DEPTH_SCALE = np.float32(1000.0)
 _DEPTH_MAX_MM = np.iinfo(np.uint16).max
 #: The uint16 millimetres are stored lz4-compressed under this tag: losslessly, about 0.56x of
 #: the plain uint16 on Go2 maps (386 vs 688 KB a 640x544 keyframe, decode +0.2 ms on Orin).
-#: A packed entry is a dict, so code that predates it fails on it rather than reading mm as m.
+#: A packed entry is a dict, so code that predates it fails where it uses the depth rather than
+#: reading mm as m.
 DEPTH_LZ4 = 'u16mm-lz4'
 
 
@@ -459,12 +459,14 @@ class TinyNavDB:
         mm = np.asarray(depth)
         if mm.dtype != np.uint16:
             mm = TinyNavDB.encode_depth(mm)
+        import lz4.frame  # here, not at the top: an image without lz4 still reads older maps
         return {'codec': DEPTH_LZ4, 'shape': mm.shape, 'data': lz4.frame.compress(np.ascontiguousarray(mm).tobytes())}
 
     @staticmethod
     def unpack_depth(stored):
         """A packed entry back to uint16 millimetres; anything else as it is."""
         if TinyNavDB.is_packed_depth(stored):
+            import lz4.frame
             return np.frombuffer(lz4.frame.decompress(stored['data']), np.uint16).reshape(stored['shape'])
         return stored
 
