@@ -34,17 +34,11 @@ class _Stub(FlexGlueTRT):
 
     def __init__(self, value, basis_path):
         self._cache = {}
+        self._basis_path = basis_path
         self._basis = None
         self._warned_basis = False
         self.value = value
         self.described = 0
-        self.basis_path = basis_path
-
-    @property
-    def basis(self):
-        if self._basis is None:
-            self._basis = load_basis(self.basis_path)
-        return self._basis
 
     def describe(self, image):
         self.described += 1
@@ -80,6 +74,15 @@ class RoundTrip(unittest.TestCase):
         self.assertEqual(record['basis'], self.basis.id)
         self.assertLess(record['q'].nbytes + record['scale'].nbytes, 132 * 1024)
 
+    def test_the_fp16_scale_never_clips_the_largest_coordinate(self):
+        for seed in range(1, 6):
+            F = _features_in_span(self.basis, seed=seed, noise=0.3)
+            record = compress_description({'features': F, 'image_size': (544, 640)}, self.basis)
+            cells = F[0].reshape(F.shape[1], -1).T
+            coords = (cells - self.basis.mean) @ self.basis.components.T
+            reach = 127 * record['scale'].astype(np.float32)
+            self.assertTrue((np.abs(coords).max(axis=0) <= reach * (1 + 1e-6)).all())
+
     def test_a_constant_component_does_not_divide_by_zero(self):
         F = np.broadcast_to(self.basis.mean[None, :, None, None], (1, 256, 64, 64)).astype(np.float32)
         record = compress_description({'features': F, 'image_size': (544, 640)}, self.basis)
@@ -91,6 +94,31 @@ class RoundTrip(unittest.TestCase):
         self.assertNotEqual(other.id, self.basis.id)
         with self.assertRaises(ValueError):
             expand_description(record, other)
+
+
+class BasisPath(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.env = os.environ.pop('TINYNAV_FLEXGLUE_BASIS', None)
+
+    def tearDown(self):
+        self.dir.cleanup()
+        os.environ.pop('TINYNAV_FLEXGLUE_BASIS', None)
+        if self.env is not None:
+            os.environ['TINYNAV_FLEXGLUE_BASIS'] = self.env
+
+    def test_the_basis_beside_the_engines_wins_over_the_packaged_one(self):
+        beside = os.path.join(self.dir.name, flexglue.BASIS_FILE.name)
+        open(beside, 'wb').close()
+        self.assertEqual(str(flexglue.basis_path(self.dir.name)), beside)
+
+    def test_no_basis_beside_the_engines_uses_the_packaged_one(self):
+        self.assertEqual(flexglue.basis_path(self.dir.name), flexglue.BASIS_FILE)
+        self.assertEqual(flexglue.basis_path(None), flexglue.BASIS_FILE)
+
+    def test_the_environment_overrides_both(self):
+        os.environ['TINYNAV_FLEXGLUE_BASIS'] = '/somewhere/else.npz'
+        self.assertEqual(str(flexglue.basis_path(self.dir.name)), '/somewhere/else.npz')
 
 
 class WhichDescription(unittest.TestCase):
@@ -143,6 +171,24 @@ class WhichDescription(unittest.TestCase):
         with self.assertLogs(flexglue.log, 'WARNING'):
             fg._description({COMPACT_KEY: record}, np.zeros((4, 4), np.uint8))
         self.assertEqual(fg.described, 1)
+
+    def test_a_damaged_basis_file_falls_back_and_is_read_only_once(self):
+        broken = os.path.join(self.dir.name, 'broken.npz')
+        with open(broken, 'wb') as f:
+            f.write(b'PK\x03\x04 cut short')
+        fg = _Stub(self.value, broken)
+        record = compress_description(self.value, self.basis)
+        loads = []
+        real = flexglue.load_basis
+        flexglue.load_basis = lambda path=None: loads.append(path) or real(path)
+        try:
+            with self.assertLogs(flexglue.log, 'WARNING'):
+                fg._description({COMPACT_KEY: record}, np.zeros((4, 4), np.uint8))
+            fg._description({COMPACT_KEY: record}, np.zeros((4, 4), np.uint8))
+        finally:
+            flexglue.load_basis = real
+        self.assertEqual(fg.described, 2)
+        self.assertEqual(len(loads), 1)
 
     def test_add_features_compact_stores_only_the_compact_key(self):
         fg = _Stub(self.value, self.path)
