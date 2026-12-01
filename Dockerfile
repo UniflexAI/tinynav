@@ -1,16 +1,19 @@
 # FROM nvidia/cuda:12.2.2-devel-ubuntu22.04 for amd64
 # FROM nvcr.io/nvidia/l4t-jetpack:r36.4.0 for arm64
 #
-# HOST_GPU=1 builds a smaller image for Jetson that reuses the host's JetPack: CUDA,
-# cuDNN and TensorRT (libraries, Python binding, trtexec) are left out and mounted
-# read-only from the host at run time, so they always match the host's versions.
-# Use docker/jetson-host-gpu/build.sh, which also sets BASE=ros:humble.
-# See docker/jetson-host-gpu/README.md.
+# HOST_GPU=1 builds a smaller image that reuses the host's NVIDIA stack (a Jetson's
+# JetPack, or CUDA/cuDNN/TensorRT installed on an x86_64 Ubuntu 22.04 host): CUDA, cuDNN
+# and TensorRT (libraries, Python binding, trtexec) are left out and mounted read-only
+# from the host at run time, so they always match the host's versions.
+# Use docker/host-gpu/build.sh: it checks the host, sets BASE=ros:humble, HOST_ARCH and
+# HOST_GPU_CUDA, and builds the default image when the host does not match.
+# See docker/host-gpu/README.md.
 ARG BASE=uniflexai/base_image:latest
 ARG HOST_GPU=0
 FROM ${BASE} AS build
-# the HOST_GPU base (ros:humble) does not set ARCH; HOST_GPU=1 is Jetson only
-ENV ARCH=${ARCH:-aarch64}
+# the HOST_GPU base (ros:humble) does not set ARCH: build.sh passes HOST_ARCH
+ARG HOST_ARCH=
+ENV ARCH=${ARCH:-$HOST_ARCH}
 RUN echo "ARCH is $ARCH"
 
 # Configure image
@@ -36,7 +39,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 RUN ln -sf /usr/bin/python3 /usr/bin/python
 
 # Install TensorRT based on architecture
-# HOST_GPU=1: nothing; TensorRT comes from the host (docker/jetson-host-gpu/run.sh)
+# HOST_GPU=1: nothing; TensorRT comes from the host (docker/host-gpu/run.sh)
 ARG HOST_GPU
 RUN if [ "$HOST_GPU" = "1" ]; then \
         echo "HOST_GPU=1: TensorRT is mounted from the host at run time"; \
@@ -240,11 +243,11 @@ RUN cat > /usr/local/bin/entrypoint.sh <<'EOF'
 set -e
 
 # HOST_GPU=1 image: the host's CUDA, cuDNN and TensorRT must be mounted
-# (docker/jetson-host-gpu/run.sh does it)
+# (docker/host-gpu/run.sh does it)
 if [[ -n "${TINYNAV_HOST_GPU:-}" && "${TINYNAV_SKIP_GPU_CHECK:-0}" != 1 ]]; then
   missing=()
   for lib in libnvinfer.so.10 libnvinfer_plugin.so.10 libnvonnxparser.so.10 libcudnn.so.9; do
-    [[ -e "/usr/lib/aarch64-linux-gnu/$lib" ]] || missing+=("$lib")
+    [[ -e "/usr/lib/$(uname -m)-linux-gnu/$lib" ]] || missing+=("$lib")
   done
   [[ -d "$CUDA_HOME" ]] || missing+=("$CUDA_HOME (CUDA)")
   [[ -e /usr/lib/python3.10/dist-packages/tensorrt/__init__.py ]] || missing+=("TensorRT's Python binding")
@@ -252,7 +255,7 @@ if [[ -n "${TINYNAV_HOST_GPU:-}" && "${TINYNAV_SKIP_GPU_CHECK:-0}" != 1 ]]; then
   if (( ${#missing[@]} )); then
     echo "[entrypoint] This image uses the host's CUDA, cuDNN and TensorRT ($TINYNAV_HOST_GPU)." >&2
     echo "[entrypoint] Not mounted: ${missing[*]}" >&2
-    echo "[entrypoint] Start it with docker/jetson-host-gpu/run.sh, or see docker/jetson-host-gpu/README.md." >&2
+    echo "[entrypoint] Start it with docker/host-gpu/run.sh, or see docker/host-gpu/README.md." >&2
     echo "[entrypoint] TINYNAV_SKIP_GPU_CHECK=1 starts it anyway (no TensorRT: CPU-only use and checks)." >&2
     exit 1
   fi
@@ -313,17 +316,18 @@ ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
 CMD ["bash"]
 
 # The image: as built above, or with HOST_GPU=1 what the host supplies at run time
-# (docker/jetson-host-gpu/run.sh mounts it read-only): CUDA under /usr/local/cuda-<version>,
-# the TensorRT and cuDNN libraries in /usr/lib/aarch64-linux-gnu, TensorRT's Python
+# (docker/host-gpu/run.sh mounts it read-only): CUDA under /usr/local/cuda-<version>,
+# the TensorRT and cuDNN libraries in /usr/lib/<arch>-linux-gnu, TensorRT's Python
 # binding in /usr/lib/python3.10/dist-packages, trtexec in /usr/src/tensorrt/bin, and the
 # driver through the NVIDIA container runtime.
 FROM build AS image-0
 
 FROM build AS image-1
+ARG HOST_ARCH
 ARG HOST_GPU_CUDA=12.6
 ENV CUDA_HOME=/usr/local/cuda-${HOST_GPU_CUDA}
 ENV PATH=$PATH:/usr/local/cuda-${HOST_GPU_CUDA}/bin
-ENV LD_LIBRARY_PATH=/usr/local/cuda-${HOST_GPU_CUDA}/targets/aarch64-linux/lib:/usr/lib/aarch64-linux-gnu/nvidia
+ENV LD_LIBRARY_PATH=/usr/local/cuda-${HOST_GPU_CUDA}/targets/${HOST_ARCH}-linux/lib:/usr/lib/${HOST_ARCH}-linux-gnu/nvidia
 ENV NVIDIA_VISIBLE_DEVICES=all NVIDIA_DRIVER_CAPABILITIES=all
 ENV TINYNAV_HOST_GPU="cuda-${HOST_GPU_CUDA} cudnn-9 tensorrt-10"
 LABEL org.tinynav.host-gpu="cuda-${HOST_GPU_CUDA} cudnn-9 tensorrt-10"

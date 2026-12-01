@@ -1,17 +1,17 @@
-name: Jetson Host GPU Check
+name: Host GPU Check
 
-# docker/jetson-host-gpu holds the scripts for the HOST_GPU=1 build of the root Dockerfile.
+# docker/host-gpu holds the scripts for the HOST_GPU=1 build of the root Dockerfile.
 on:
   push:
     branches: [ main ]
     paths:
-      - docker/jetson-host-gpu/**
-      - .github/workflows/jetson_host_gpu_check.yml
+      - docker/host-gpu/**
+      - .github/workflows/host_gpu_check.yml
   pull_request:
     branches: [ main ]
     paths:
-      - docker/jetson-host-gpu/**
-      - .github/workflows/jetson_host_gpu_check.yml
+      - docker/host-gpu/**
+      - .github/workflows/host_gpu_check.yml
   workflow_dispatch:
     inputs:
       build_arm64:
@@ -30,12 +30,12 @@ jobs:
           python-version: '3.10'
 
       - name: Script tests
-        run: python3 -m unittest discover -s docker/jetson-host-gpu -p 'test_*.py'
+        run: python3 -m unittest discover -s docker/host-gpu -p 'test_*.py'
 
       - name: Shell scripts
         run: |
-          for f in docker/jetson-host-gpu/*.sh; do bash -n "$f"; done
-          shellcheck -S warning docker/jetson-host-gpu/*.sh
+          for f in docker/host-gpu/*.sh; do bash -n "$f"; done
+          shellcheck -S warning docker/host-gpu/*.sh
 
   build-arm64:
     if: github.event_name == 'workflow_dispatch' && inputs.build_arm64
@@ -60,10 +60,12 @@ jobs:
             HOST_GPU=1
             BASE=ros:humble
             WITH_APP=0
+            HOST_ARCH=aarch64
+            HOST_GPU_CUDA=12.6
           load: true
-          tags: tinynav:jetson-host-gpu-check
+          tags: tinynav:host-gpu-check
 
       - name: Imports without a GPU (TensorRT itself needs a Jetson)
         run: |
-          docker run --rm --platform linux/arm64 -e TINYNAV_SKIP_GPU_CHECK=1 tinynav:jetson-host-gpu-check \
+          docker run --rm --platform linux/arm64 -e TINYNAV_SKIP_GPU_CHECK=1 tinynav:host-gpu-check \
             bash -lc 'source /opt/ros/humble/setup.bash && python -c "import gtsam, cv2, numpy, rclpy; print(\"ok\")"'
