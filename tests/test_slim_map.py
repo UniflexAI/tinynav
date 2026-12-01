@@ -121,9 +121,12 @@ def test_unknown_keys_of_a_feature_record_and_unknown_entries_are_kept(tmp_path)
 
 class _Pilot(http.server.BaseHTTPRequestHandler):
     nav_wanted = False
+    #: Answers to give first, in order, before nav_wanted; 'absent' answers without navWanted.
+    answers = []
 
     def do_GET(self):
-        body = json.dumps({'navWanted': self.nav_wanted}).encode()
+        wanted = _Pilot.answers.pop(0) if _Pilot.answers else self.nav_wanted
+        body = json.dumps({} if wanted == 'absent' else {'navWanted': wanted}).encode()
         self.send_response(200)
         self.send_header('Content-Type', 'application/json')
         self.end_headers()
@@ -161,6 +164,62 @@ def test_it_refuses_while_pilot_wants_nav_and_when_pilot_does_not_answer(tmp_pat
     assert _run(tmp_path, '--pilot', url, '--no-open-check') == 0
 
 
+def test_a_pilot_that_does_not_say_navwanted_is_a_refusal(tmp_path, pilot):
+    _write_old_map(tmp_path, np.random.default_rng(31))
+    original = _stores(tmp_path)
+    _Pilot.answers = ['absent']
+    try:
+        assert _run(tmp_path, '--pilot', f'http://127.0.0.1:{pilot.server_address[1]}', '--no-open-check') == 2
+    finally:
+        _Pilot.answers = []
+    assert _stores(tmp_path) == original
+
+
+def test_a_refusal_right_before_the_swap_leaves_no_new_store_behind(tmp_path, pilot):
+    _write_old_map(tmp_path, np.random.default_rng(32))
+    original = _stores(tmp_path)
+    _Pilot.nav_wanted = False
+    _Pilot.answers = [False, True]           # the start's check passes, the one before the swap not
+    try:
+        assert _run(tmp_path, '--pilot', f'http://127.0.0.1:{pilot.server_address[1]}', '--no-open-check') == 2
+    finally:
+        _Pilot.answers = []
+    assert _stores(tmp_path) == original
+    assert not any('_slim_' in f for f in os.listdir(tmp_path))
+
+
+def test_a_dry_run_reports_a_swap_a_stopped_run_left(tmp_path, capsys):
+    _write_old_map(tmp_path, np.random.default_rng(33))
+    for suffix in ('_slim_prev', '_slim_new'):
+        with shelve.open(os.path.join(tmp_path, 'depths'), flag='r') as src, \
+                shelve.open(os.path.join(tmp_path, 'depths' + suffix), flag='c') as dst:
+            for k in src.keys():
+                dst[k] = src[k]
+    for f in os.listdir(tmp_path):
+        if f.startswith('depths') and '_slim_' not in f:
+            os.remove(os.path.join(tmp_path, f))
+    before = sorted(os.listdir(tmp_path))
+    assert _run(tmp_path, '--dry-run', *NO_CHECKS) == 0
+    assert 'a real run finishes it' in capsys.readouterr().out
+    assert sorted(os.listdir(tmp_path)) == before
+
+
+def test_far_legacy_float32_depths_pass_the_round_trip_check():
+    rng = np.random.default_rng(34)
+    original = rng.uniform(33.0, 65.5, size=(200, 500)).astype(np.float32)
+    assert slim_map._depth_matches(original, TinyNavDB.pack_depth(original))
+
+
+def test_without_lz4_a_depth_is_written_as_plain_millimetres(monkeypatch):
+    monkeypatch.setitem(sys.modules, 'lz4', None)
+    monkeypatch.setitem(sys.modules, 'lz4.frame', None)
+    depth = (np.random.default_rng(35).integers(1, 20000, size=(8, 8)) / 1000.0).astype(np.float32)
+    stored = TinyNavDB.pack_depth(depth)
+    assert isinstance(stored, np.ndarray) and stored.dtype == np.uint16
+    np.testing.assert_array_equal(TinyNavDB.decode_depth(stored), depth)
+
+
+@pytest.mark.skipif(os.geteuid() != 0, reason="reads every process's open files: needs root")
 def test_it_refuses_while_a_process_has_the_map_open(tmp_path, monkeypatch, capsys):
     _write_old_map(tmp_path, np.random.default_rng(24))
     original = _stores(tmp_path)

@@ -42,7 +42,6 @@ import numpy as np
 from tinynav.core.build_map_node import DEPTH_SCALE, DepthShelf, IntKeyShelf, TinyNavDB, shelf_files
 
 #: An encoded depth is the original rounded to whole mm (plus float32's rounding).
-_DEPTH_TOL_M = 0.5 / float(DEPTH_SCALE) + 1e-6
 #: Where a store is written before the swap, and where the original is kept after it.
 _NEW, _PREV = '_slim_new', '_slim_prev'
 _BACKUP_HINT = '(--drop-backups once the map checks out, --restore to go back)'
@@ -93,7 +92,10 @@ def _depth_matches(original, new) -> bool:
     kept = got != 0
     mm = np.rint(want.astype(np.float64) * float(DEPTH_SCALE))
     usable = np.isfinite(mm) & (mm > 0) & (mm <= np.iinfo(np.uint16).max)
-    return np.array_equal(kept, usable) and bool(np.all(np.abs(got[kept] - want[kept]) <= _DEPTH_TOL_M))
+    # In millimetres: the stored value must be the original rounded to the mm. (A tolerance in
+    # metres is narrower than float32's step beyond ~32 m and refused right ones there.)
+    return np.array_equal(kept, usable) and np.array_equal(
+        np.rint(got[kept].astype(np.float64) * float(DEPTH_SCALE)), mm[kept])
 
 
 def _same(a, b) -> bool:
@@ -157,12 +159,13 @@ def _fsync(*paths: str) -> None:
 # -- is anything using the map ----------------------------------------------------------
 
 def _nav_wanted(pilot: str):
-    """pilot's navWanted, or None when pilot does not answer."""
+    """pilot's navWanted, or None when pilot does not answer it."""
     try:
         with urllib.request.urlopen(f'{pilot}/device/status', timeout=5) as r:
-            return bool(json.load(r).get('navWanted'))
+            wanted = json.load(r).get('navWanted')
     except (OSError, ValueError, AttributeError):   # AttributeError: an answer that is not an object
         return None
+    return wanted if isinstance(wanted, bool) else None   # no navWanted: not a pilot that says
 
 
 def _sees_all_processes() -> bool:
@@ -292,7 +295,7 @@ def _write_new(map_dir: str, name: str) -> None:
 def _read_back(map_dir: str, name: str) -> None:
     """Every entry of the backup, read through the shelf TinyNavDB uses, matches."""
     _, matches, shelf_class = STORES[name]
-    shelf = shelf_class(os.path.join(map_dir, name))
+    shelf = shelf_class(os.path.join(map_dir, name), flag='r')
     try:
         with shelve.open(os.path.join(map_dir, name + _PREV), flag='r') as prev:
             keys = list(prev.keys())
@@ -314,6 +317,10 @@ def slim(map_dir: str, dry_run: bool, safe) -> None:
         shutil.rmtree(stale)
         print('  removed .slim-tmp an earlier, stopped run left')
     for name in STORES:
+        if dry_run and (_files(map_dir, name + _NEW) or
+                        (_files(map_dir, name + _PREV) and not _files(map_dir, name))):
+            print(f'  {name}: a stopped run left {name}{_NEW} or only {name}{_PREV}; a real run finishes it')
+            continue
         if not dry_run and _recover(map_dir, name):
             _read_back(map_dir, name)
             print(f'  {name}: slimmed; the original is kept as {name}{_PREV} {_BACKUP_HINT}')
@@ -334,7 +341,11 @@ def slim(map_dir: str, dry_run: bool, safe) -> None:
             raise RuntimeError(f'{name}: {free / 2**30:.1f} GiB free, the rewrite needs '
                                f'{(before - saved) / 2**30:.1f} GiB beside the map, which keeps its original')
         _write_new(map_dir, name)
-        safe()                                   # again, right before the swap
+        try:
+            safe()                               # again, right before the swap
+        except BaseException:
+            _remove(map_dir, name + _NEW)        # not left on the disk, several GB
+            raise
         _rename(map_dir, name, name + _PREV)
         _rename(map_dir, name + _NEW, name)
         _fsync(map_dir)

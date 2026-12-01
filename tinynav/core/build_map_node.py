@@ -314,9 +314,9 @@ def shelf_files(path: str) -> list:
 
 
 class IntKeyShelf:
-    def __init__(self, filename, *, defer_create=False):
+    def __init__(self, filename, *, defer_create=False, flag='c'):
         self._pending_path = filename if defer_create else None
-        self.db = shelve.Shelf({}) if defer_create else shelve.open(filename)
+        self.db = shelve.Shelf({}) if defer_create else shelve.open(filename, flag=flag)
 
     def __getitem__(self, key: int):
         return self.db[str(key)]
@@ -459,7 +459,10 @@ class TinyNavDB:
         mm = np.asarray(depth)
         if mm.dtype != np.uint16:
             mm = TinyNavDB.encode_depth(mm)
-        import lz4.frame  # here, not at the top: an image without lz4 still reads older maps
+        try:
+            import lz4.frame  # here, not at the top: an image without lz4 still reads older maps
+        except ImportError:
+            return mm         # plain uint16 mm, which decode_depth reads as well -- only larger
         return {'codec': DEPTH_LZ4, 'shape': mm.shape, 'data': lz4.frame.compress(np.ascontiguousarray(mm).tobytes())}
 
     @staticmethod
