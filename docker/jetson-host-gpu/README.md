@@ -10,7 +10,7 @@ This directory holds the scripts to check a host, build and run it.
 | | Default image | `HOST_GPU=1` image |
 |---|---|---|
 | CUDA, cuDNN, TensorRT libraries | inside the image | from the host, mounted read-only |
-| TensorRT Python binding, `trtexec` | inside | inside, pinned to the host's exact version |
+| TensorRT Python binding, `trtexec` | inside | from the host, mounted read-only |
 | Base | JetPack base image | `ros:humble` |
 | Web app (Flutter) | inside | inside by default; `--no-app` leaves it out |
 | Platforms | x86_64 and Jetson | Jetson only |
@@ -24,8 +24,8 @@ dependency-only change rebuilds only the last layers.
 | | Needed |
 |---|---|
 | Device | NVIDIA Jetson Orin (Nano, NX, AGX) |
-| JetPack | **6.1 – 6.2.x**: L4T R36.4 or a later R36 release, i.e. CUDA 12.6, cuDNN 9, TensorRT 10.3 (or 10.4 – 10.7 installed from the CUDA repository) |
-| Host packages | the JetPack runtime (`sudo apt install nvidia-jetpack`), so that `/usr/local/cuda-12.6` and the TensorRT and cuDNN libraries exist |
+| JetPack | **6.1 – 6.2.x**: L4T R36.4 or a later R36 release, i.e. CUDA 12.6, cuDNN 9, TensorRT 10 (10.3 from JetPack, or a later 10.x installed from the CUDA repository) |
+| Host packages | the JetPack runtime (`sudo apt install nvidia-jetpack`), so that `/usr/local/cuda-12.6`, the TensorRT and cuDNN libraries, TensorRT's Python binding (`python3-libnvinfer`) and `trtexec` (`libnvinfer-bin`) exist |
 | Docker | with the NVIDIA container runtime (`docker info` lists `nvidia` under Runtimes) |
 
 Not supported: JetPack 5.x (L4T R35) and 6.0 (R36.3, TensorRT 8.6), JetPack 7, x86_64
@@ -40,6 +40,8 @@ bash docker/jetson-host-gpu/host_check.sh
 ```text
 ✅ L4T R36.4.3
 ✅ TensorRT 10.3.0.30-1+cuda12.5
+✅ TensorRT Python binding
+✅ trtexec
 ✅ CUDA 12.6
 ✅ libnvinfer.so.10
 ...
@@ -51,7 +53,7 @@ Each failed line says what is missing and how to fix it.
 
 ## Build
 
-On the Jetson itself (the TensorRT version is read from the host):
+On the Jetson itself (the host is checked first):
 
 ```bash
 git lfs pull
@@ -59,19 +61,21 @@ bash docker/jetson-host-gpu/build.sh            # tags tinynav:jetson-host-gpu
 bash docker/jetson-host-gpu/build.sh --no-app   # without the web app, smaller and faster
 ```
 
-On an x86_64 machine through arm64 emulation (`qemu-user-static` / binfmt), naming the
-TensorRT version of the Jetsons the image is for (`dpkg-query -W libnvinfer10` on one of
-them). Expect hours: gtsam and several other packages compile under emulation.
+On an x86_64 machine through arm64 emulation (`qemu-user-static` / binfmt). Expect
+hours: gtsam and several other packages compile under emulation.
 
 ```bash
-bash docker/jetson-host-gpu/build.sh --cross --trt-version 10.3.0.30-1+cuda12.5
+bash docker/jetson-host-gpu/build.sh --cross
 ```
+
+The image carries no TensorRT at all, so the same image runs on any supported host,
+whatever its TensorRT 10 version.
 
 Or plain Docker, from the repository root:
 
 ```bash
 docker build --build-arg HOST_GPU=1 --build-arg BASE=ros:humble \
-  --build-arg TRT_VERSION=10.3.0.30-1+cuda12.5 -t tinynav:jetson-host-gpu .
+  -t tinynav:jetson-host-gpu .
 ```
 
 ## Run
@@ -91,6 +95,8 @@ the NVIDIA runtime, and these read-only mounts from the host:
   `/usr/lib/aarch64-linux-gnu` (cuDNN 9 is split into several libraries, and TensorRT
   loads its builder resource when building engines), file by file, so the container
   keeps its own system libraries;
+- TensorRT's Python packages (`tensorrt`, `tensorrt_lean`, `tensorrt_dispatch`) in
+  `/usr/lib/python3.10/dist-packages`, and `/usr/src/tensorrt/bin` (`trtexec`);
 - `/usr/lib/aarch64-linux-gnu/nvidia`, only when the NVIDIA runtime does not provide it
   itself (newer runtimes do, and write into it).
 
@@ -117,19 +123,16 @@ them, exactly as with the root image.
 
 ## When the host changes
 
-The image is tied to the host's JetPack. After upgrading JetPack on the device, run
-`host_check.sh` again and rebuild the image. If the new JetPack has a different
-TensorRT, CUDA or cuDNN series, this image does not apply to it until the `HOST_GPU`
+Everything GPU-related comes from the host when the container starts, so upgrading
+TensorRT within 10.x (for example to 10.7 from NVIDIA's CUDA repository) needs no
+rebuild: run `host_check.sh` again and rebuild the TensorRT engines. A JetPack with a
+different CUDA or cuDNN series, or Ubuntu release, is not covered until the `HOST_GPU`
 parts of the root Dockerfile and this directory are updated for it.
-
-TensorRT 10.3 comes with JetPack 6.1/6.2; the image takes its binding from NVIDIA's Jetson
-repository. A host upgraded to TensorRT 10.4 – 10.7 from NVIDIA's CUDA repository gets
-the binding of that version from the CUDA repository.
 
 ## In the root Dockerfile
 
 `HOST_GPU=1` changes these steps, each marked there: the base (`BASE=ros:humble`, set by
-`build.sh`), TensorRT (binding and `trtexec` only), ROS's apt key and source (already in
+`build.sh`), TensorRT (not installed), ROS's apt key and source (already in
 `ros:humble`), `colcon-override-check` (missing in `ros:humble`), the entrypoint's mount
 check, and the final environment (`image-1`: CUDA paths and `TINYNAV_HOST_GPU`).
 `WITH_APP=0` leaves out the web app in either build.

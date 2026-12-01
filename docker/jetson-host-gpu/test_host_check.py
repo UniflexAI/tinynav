@@ -40,6 +40,14 @@ class HostCheck(unittest.TestCase):
                      'libnvinfer.so.10.bak-old'):
             (lib / name).touch()
         (self.root / 'usr/local/cuda-12.6').mkdir(parents=True)
+        site = self.root / 'usr/lib/python3.10/dist-packages'
+        for name in ('tensorrt', 'tensorrt_lean', 'tensorrt_dispatch', 'tensorrt-10.3.0.dist-info', 'tensorrt_old'):
+            (site / name).mkdir(parents=True)
+        (site / 'tensorrt/__init__.py').touch()
+        (site / 'numpy').mkdir()
+        bin_dir = self.root / 'usr/src/tensorrt/bin'
+        bin_dir.mkdir(parents=True)
+        (bin_dir / 'trtexec').touch(mode=0o755)
         (self.root / 'etc').mkdir()
         self.release('# R36 (release), REVISION: 4.3, GCID: 38968081, BOARD: generic, EABI: aarch64, DATE: x')
         self.dpkg = Path(self.tmp.name) / 'dpkg-query'
@@ -64,30 +72,35 @@ class HostCheck(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn('✅ L4T R36.4.3', result.stdout)
         self.assertEqual(self.run_check('--build-args').stdout.split(),
-                         ['--build-arg', 'TRT_VERSION=10.3.0.30-1+cuda12.5', '--build-arg', 'HOST_GPU_CUDA=12.6'])
+                         ['--build-arg', 'HOST_GPU_CUDA=12.6'])
 
-    def test_tensorrt_from_the_cuda_repository(self):
+    def test_any_tensorrt_10_since_everything_comes_from_the_host(self):
         self.trt('10.7.0.23-1+cuda12.6')
         self.assertEqual(self.run_check('--no-docker').returncode, 0)
-        self.assertIn('TRT_VERSION=10.7.0.23-1+cuda12.6', self.run_check('--build-args').stdout)
 
-    def test_mounts_are_every_tensorrt_and_cudnn_library_read_only(self):
+    def test_mounts_are_the_host_tensorrt_cudnn_and_cuda_read_only(self):
         mounts = self.run_check('--mounts').stdout.split()
         lib = '/usr/lib/aarch64-linux-gnu/'
+        site = '/usr/lib/python3.10/dist-packages/'
         self.assertEqual(mounts[0], '/usr/local/cuda-12.6:/usr/local/cuda-12.6:ro')
-        names = sorted(m.split(':')[0].removeprefix(lib) for m in mounts[1:])
-        self.assertEqual(names, ['libcudnn.so.9', 'libcudnn_engines_precompiled.so.9.3.0', 'libcudnn_ops.so.9',
-                                 'libnvinfer.so', 'libnvinfer.so.10', 'libnvinfer.so.10.3.0',
-                                 'libnvinfer_builder_resource.so.10.3.0', 'libnvinfer_plugin.so.10',
-                                 'libnvonnxparser.so.10'])
+        paths = [m.split(':')[0] for m in mounts[1:]]
+        self.assertEqual(sorted(p.removeprefix(lib) for p in paths if p.startswith(lib)),
+                         ['libcudnn.so.9', 'libcudnn_engines_precompiled.so.9.3.0', 'libcudnn_ops.so.9',
+                          'libnvinfer.so', 'libnvinfer.so.10', 'libnvinfer.so.10.3.0',
+                          'libnvinfer_builder_resource.so.10.3.0', 'libnvinfer_plugin.so.10',
+                          'libnvonnxparser.so.10'])
+        self.assertEqual(sorted(p.removeprefix(site) for p in paths if p.startswith(site)),
+                         ['tensorrt', 'tensorrt-10.3.0.dist-info', 'tensorrt_dispatch', 'tensorrt_lean'])
+        self.assertIn('/usr/src/tensorrt/bin', paths)
         self.assertTrue(all(m.endswith(':ro') and str(self.root) not in m for m in mounts))
 
     def test_unsupported_hosts_say_why(self):
         cases = [
             (lambda: self.release('# R35 (release), REVISION: 6.0, GCID: 1'), 'needs R36.4'),
             (lambda: self.release('# R36 (release), REVISION: 3.0, GCID: 1'), 'needs R36.4'),
-            (lambda: self.trt('8.6.2.3-1+cuda12.2'), 'needs 10.3 - 10.7'),
-            (lambda: self.trt('10.8.0.43-1+cuda12.8'), 'needs 10.3 - 10.7'),
+            (lambda: (self.root / 'usr/lib/python3.10/dist-packages/tensorrt/__init__.py').unlink(),
+             'sudo apt install python3-libnvinfer'),
+            (lambda: (self.root / 'usr/src/tensorrt/bin/trtexec').unlink(), 'sudo apt install libnvinfer-bin'),
             (lambda: self.trt(''), 'libnvinfer10) is not installed'),
             (lambda: (self.root / 'usr/lib/aarch64-linux-gnu/libcudnn.so.9').unlink(), 'no /usr/lib/aarch64-linux-gnu/libcudnn.so.9'),
             (lambda: (self.root / 'usr/local/cuda-12.6').rmdir(), 'CUDA 12.6'),

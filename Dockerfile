@@ -2,13 +2,12 @@
 # FROM nvcr.io/nvidia/l4t-jetpack:r36.4.0 for arm64
 #
 # HOST_GPU=1 builds a smaller image for Jetson that reuses the host's JetPack: CUDA,
-# cuDNN and the TensorRT libraries are left out and mounted read-only from the host at
-# run time; only the TensorRT Python binding and trtexec are added, at the host's
-# version. Use docker/jetson-host-gpu/build.sh, which also sets BASE=ros:humble.
+# cuDNN and TensorRT (libraries, Python binding, trtexec) are left out and mounted
+# read-only from the host at run time, so they always match the host's versions.
+# Use docker/jetson-host-gpu/build.sh, which also sets BASE=ros:humble.
 # See docker/jetson-host-gpu/README.md.
 ARG BASE=uniflexai/base_image:latest
 ARG HOST_GPU=0
-ARG TRT_VERSION=10.3.0.30-1+cuda12.5
 FROM ${BASE} AS build
 # the HOST_GPU base (ros:humble) does not set ARCH; HOST_GPU=1 is Jetson only
 ENV ARCH=${ARCH:-aarch64}
@@ -37,28 +36,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 RUN ln -sf /usr/bin/python3 /usr/bin/python
 
 # Install TensorRT based on architecture
-# HOST_GPU=1: the Python binding and trtexec only, unpacked without their library
-# dependencies (the host's libraries are mounted at run time). TensorRT 10.3 comes from
-# the Jetson repository, 10.4 - 10.7 (installed on the host from the CUDA repository)
-# from the CUDA repository.
+# HOST_GPU=1: nothing; TensorRT comes from the host (docker/jetson-host-gpu/run.sh)
 ARG HOST_GPU
-ARG TRT_VERSION
-ARG JETSON_REPO=https://repo.download.nvidia.com/jetson
-ARG CUDA_REPO=https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/arm64
 RUN if [ "$HOST_GPU" = "1" ]; then \
-        case "$TRT_VERSION" in \
-            10.3.*) key=${JETSON_REPO}/jetson-ota-public.asc; src="${JETSON_REPO}/common r36.4 main" ;; \
-            10.[4-7].*) key=${CUDA_REPO}/3bf863cc.pub; src="${CUDA_REPO}/ /" ;; \
-            *) echo "HOST_GPU=1 supports TensorRT 10.3 - 10.7, not '$TRT_VERSION'"; exit 1 ;; \
-        esac \
-        && apt-get update && apt-get install -y --no-install-recommends gnupg ca-certificates \
-        && curl -fsSL "$key" | gpg --dearmor -o /usr/share/keyrings/tensorrt-host-gpu.gpg \
-        && echo "deb [signed-by=/usr/share/keyrings/tensorrt-host-gpu.gpg] $src" > /etc/apt/sources.list.d/tensorrt-host-gpu.list \
-        && apt-get update && cd /tmp \
-        && apt-get download python3-libnvinfer=${TRT_VERSION} libnvinfer-bin=${TRT_VERSION} \
-        && dpkg -x python3-libnvinfer_*.deb / && dpkg -x libnvinfer-bin_*.deb / \
-        && rm -f /tmp/*.deb /etc/apt/sources.list.d/tensorrt-host-gpu.list /usr/share/keyrings/tensorrt-host-gpu.gpg \
-        && rm -rf /var/lib/apt/lists/*; \
+        echo "HOST_GPU=1: TensorRT is mounted from the host at run time"; \
     elif [ "$ARCH" = "x86_64" ]; then \
         echo "Installing TensorRT 10.13.0.35-1+cuda12.9 for x86_64"; \
         apt-get update && apt-get install -y --no-install-recommends \
@@ -266,6 +247,8 @@ if [[ -n "${TINYNAV_HOST_GPU:-}" && "${TINYNAV_SKIP_GPU_CHECK:-0}" != 1 ]]; then
     [[ -e "/usr/lib/aarch64-linux-gnu/$lib" ]] || missing+=("$lib")
   done
   [[ -d "$CUDA_HOME" ]] || missing+=("$CUDA_HOME (CUDA)")
+  [[ -e /usr/lib/python3.10/dist-packages/tensorrt/__init__.py ]] || missing+=("TensorRT's Python binding")
+  [[ -x /usr/src/tensorrt/bin/trtexec ]] || missing+=("trtexec")
   if (( ${#missing[@]} )); then
     echo "[entrypoint] This image uses the host's CUDA, cuDNN and TensorRT ($TINYNAV_HOST_GPU)." >&2
     echo "[entrypoint] Not mounted: ${missing[*]}" >&2
@@ -331,18 +314,18 @@ CMD ["bash"]
 
 # The image: as built above, or with HOST_GPU=1 what the host supplies at run time
 # (docker/jetson-host-gpu/run.sh mounts it read-only): CUDA under /usr/local/cuda-<version>,
-# the TensorRT and cuDNN libraries in /usr/lib/aarch64-linux-gnu, and the driver through
-# the NVIDIA container runtime.
+# the TensorRT and cuDNN libraries in /usr/lib/aarch64-linux-gnu, TensorRT's Python
+# binding in /usr/lib/python3.10/dist-packages, trtexec in /usr/src/tensorrt/bin, and the
+# driver through the NVIDIA container runtime.
 FROM build AS image-0
 
 FROM build AS image-1
-ARG TRT_VERSION
 ARG HOST_GPU_CUDA=12.6
 ENV CUDA_HOME=/usr/local/cuda-${HOST_GPU_CUDA}
 ENV PATH=$PATH:/usr/local/cuda-${HOST_GPU_CUDA}/bin
 ENV LD_LIBRARY_PATH=/usr/local/cuda-${HOST_GPU_CUDA}/targets/aarch64-linux/lib:/usr/lib/aarch64-linux-gnu/nvidia
 ENV NVIDIA_VISIBLE_DEVICES=all NVIDIA_DRIVER_CAPABILITIES=all
-ENV TINYNAV_HOST_GPU="cuda-${HOST_GPU_CUDA} cudnn-9 tensorrt-${TRT_VERSION}"
-LABEL org.tinynav.host-gpu="cuda-${HOST_GPU_CUDA} cudnn-9 tensorrt-${TRT_VERSION}"
+ENV TINYNAV_HOST_GPU="cuda-${HOST_GPU_CUDA} cudnn-9 tensorrt-10"
+LABEL org.tinynav.host-gpu="cuda-${HOST_GPU_CUDA} cudnn-9 tensorrt-10"
 
 FROM image-${HOST_GPU}

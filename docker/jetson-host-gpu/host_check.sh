@@ -7,7 +7,8 @@
 #   bash docker/jetson-host-gpu/host_check.sh --mounts      # docker run -v arguments, one per line
 #
 # Supported: Jetson Orin, JetPack 6.1 - 6.2.x (L4T R36.4 or later in R36): CUDA 12.6,
-# cuDNN 9, TensorRT 10.3 - 10.7. Nothing on the host is changed.
+# cuDNN 9, TensorRT 10 (10.3 from JetPack, or a later 10.x from the CUDA repository) with
+# its Python binding and trtexec. Nothing on the host is changed.
 #
 # TINYNAV_HOST_ROOT (default empty) prefixes every host path, and DPKG_QUERY names the
 # dpkg-query to use; both exist for testing this script off a Jetson.
@@ -17,9 +18,10 @@ ROOT="${TINYNAV_HOST_ROOT:-}"
 DPKG_QUERY="${DPKG_QUERY:-dpkg-query}"
 LIB=/usr/lib/aarch64-linux-gnu
 CUDA_VERSION=12.6
-# TensorRT 10.3 ships with JetPack 6.1/6.2; 10.4 - 10.7 can be installed from the CUDA repository
-TRT_SUPPORTED='^10\.[3-7]\.'
-TRT_RANGE='10.3 - 10.7'
+# TensorRT's Python binding (python3-libnvinfer) and trtexec (libnvinfer-bin), mounted
+# as they are, so they always match the host's TensorRT
+PYSITE=/usr/lib/python3.10/dist-packages
+TRTEXEC_DIR=/usr/src/tensorrt/bin
 # The libraries the image takes from the host: every TensorRT (libnvinfer*, including
 # the builder resource trtexec loads), ONNX parser and cuDNN library (cuDNN 9 is split
 # into libcudnn_ops, libcudnn_cnn, libcudnn_engines_* ...), with their version links.
@@ -61,14 +63,22 @@ else
   fi
 fi
 
-# 2. TensorRT 10.3 - 10.7 (the binding baked into the image must match it exactly).
+# 2. TensorRT 10, with its Python binding and trtexec (all three are used from the host).
 trt=$("$DPKG_QUERY" -W -f='${Version}' libnvinfer10 2>/dev/null || true)
 if [ -z "$trt" ]; then
   fail "TensorRT (package libnvinfer10) is not installed: install the JetPack runtime (sudo apt install nvidia-jetpack)"
-elif [[ ! "$trt" =~ $TRT_SUPPORTED ]]; then
-  fail "TensorRT $trt: needs $TRT_RANGE"
 else
   note "✅ TensorRT $trt"
+fi
+if [ -e "$ROOT$PYSITE/tensorrt/__init__.py" ]; then
+  note "✅ TensorRT Python binding"
+else
+  fail "no TensorRT Python binding in $PYSITE: sudo apt install python3-libnvinfer"
+fi
+if [ -x "$ROOT$TRTEXEC_DIR/trtexec" ]; then
+  note "✅ trtexec"
+else
+  fail "no $TRTEXEC_DIR/trtexec: sudo apt install libnvinfer-bin"
 fi
 
 # 3. CUDA and the libraries themselves.
@@ -102,7 +112,6 @@ fi
 
 case "$mode" in
   build-args)
-    echo "--build-arg TRT_VERSION=$trt"
     echo "--build-arg HOST_GPU_CUDA=$CUDA_VERSION"
     ;;
   mounts)
@@ -116,6 +125,15 @@ case "$mode" in
         echo "$f:$f:ro"
       done
     done
+    # TensorRT's Python packages (tensorrt, tensorrt_lean, tensorrt_dispatch and their
+    # dist-info) and trtexec
+    for d in "$ROOT$PYSITE"/tensorrt*; do
+      [ -d "$d" ] || continue
+      [[ "$(basename "$d")" =~ ^tensorrt(_lean|_dispatch)?(-[0-9][0-9.]*\.dist-info)?$ ]] || continue
+      d=${d#"$ROOT"}
+      echo "$d:$d:ro"
+    done
+    echo "$TRTEXEC_DIR:$TRTEXEC_DIR:ro"
     ;;
   *)
     echo "This host can run the host-GPU image."
