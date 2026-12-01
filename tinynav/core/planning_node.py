@@ -782,15 +782,6 @@ def route_on_grid(route_xy, shape, origin, resolution):
 #: the lane is LANE_SLACK_M wider than that, so it is never walled out of where it is.
 LANE_HALF_M = 1.5
 LANE_SLACK_M = 0.5
-#: Yield: the side of the route the plan is on -- its point LANE_SIDE_AHEAD_M along, at least
-#: LANE_SIDE_M off the route -- flipping LANE_FLIPS times within LANE_FLIP_S stands the robot
-#: LANE_YIELD_S: two walkers stepping the same way in turn go on until one stands, and a
-#: robot that stands is walked round.
-LANE_SIDE_AHEAD_M = 1.0
-LANE_SIDE_M = 0.2
-LANE_FLIPS = 2
-LANE_FLIP_S = 4.0
-LANE_YIELD_S = 1.5
 
 
 def route_offset(route_xy, xy):
@@ -1005,12 +996,8 @@ class PlanningNode(Node):
         self.brake_pub = self.create_publisher(Float32, '/planning/brake_speed', 10)
         self._brake = Brake(ROBOT_CONFIG.max_linear_decel)
         self._brake_last = None     # (t, control centre xy) of the last frame braked on
-        # The lane (lane_mask) this frame, and the yield: the side of the route the plan was
-        # last on (+1 left, -1 right), when it flipped, and until when the robot stands.
+        # The lane (lane_mask) this frame.
         self._lane = None
-        self._lane_side = 0
-        self._lane_flips = []
-        self._yield_until = -np.inf
         # **The newest ready depth frame, never a queue of them** (_take_ready). A frame
         # that waited while the one before it was planned is planned on a world that has
         # moved on, and once the loop runs near the frame period a FIFO keeps every frame
@@ -1492,8 +1479,7 @@ class PlanningNode(Node):
         self._escape_said = None
         if route_blocked or here_arrived:
             row = np.repeat(pose7_from(init_p[None, :2], [theta0], init_p[2])[None], n, axis=1)
-            why = ('yield' if now < self._yield_until else 'blocked') if route_blocked else 'arrived'
-            p, said = np.zeros((1, 3)), f'scan=stand ({why})'
+            p, said = np.zeros((1, 3)), 'scan=stand (' + ('blocked' if route_blocked else 'arrived') + ')'
             self._scan_traj = self._scan_back = None
             # Standing is what the controller tracks too: the last frame's dense trajectory
             # sent again would keep it driving that one.
@@ -2695,9 +2681,6 @@ class PlanningNode(Node):
                 route_blocked = stands and route_blocked_ahead(
                     route_esdf, path_dist_map, remaining_map, rem_here, stop_rem, half_w)
                 target = np.array([self._stop_xy[0], self._stop_xy[1], target[2]])
-            # Yielding (_lane_yield) stands as a blocked route does.
-            if now < self._yield_until:
-                route_blocked = True
             # One value for the log and the gate topic: 0 the carrot, 1 the stop pose,
             # 2 standing.
             follow = 2 if route_blocked else int(aim_stop)
@@ -2718,32 +2701,6 @@ class PlanningNode(Node):
 
         with Timer(text="[brake] Elapsed time: {milliseconds:.0f} ms"):
             self._publish_brake(depth, T, init_p, now)
-        if not route_blocked:
-            self._lane_yield(route_xy, now)
-
-    def _lane_yield(self, route_xy, now):
-        """After a frame that planned: note which side of the route the dense trajectory
-        is on (LANE_SIDE_AHEAD_M along it, LANE_SIDE_M off the route at least), and set the
-        robot standing LANE_YIELD_S when that flipped LANE_FLIPS times within LANE_FLIP_S."""
-        dense = self._scan_dense
-        if dense is None or route_xy is None or len(route_xy) < 2:
-            return
-        xy = dense[0][:, :2]
-        s = np.concatenate([[0.0], np.cumsum(np.hypot(*np.diff(xy, axis=0).T))])
-        if s[-1] < LANE_SIDE_M:
-            return
-        off = route_offset(route_xy, xy[min(int(np.searchsorted(s, LANE_SIDE_AHEAD_M)), len(xy) - 1)])
-        if abs(off) < LANE_SIDE_M:
-            return
-        side = 1 if off > 0 else -1
-        if self._lane_side and side != self._lane_side:
-            self._lane_flips = [t for t in self._lane_flips if now - t < LANE_FLIP_S] + [now]
-            if len(self._lane_flips) >= LANE_FLIPS:
-                self._yield_until = now + LANE_YIELD_S
-                self._lane_flips, side = [], 0
-                frame_log('INFO', f'lane: the plan changed sides {LANE_FLIPS} times in '
-                                  f'{LANE_FLIP_S:.0f} s; yield {LANE_YIELD_S:.1f} s')
-        self._lane_side = side
 
     def _publish_brake(self, depth, T, init_p, now):
         """/planning/brake_speed for this frame: the depth brake (brake.py) along the dense

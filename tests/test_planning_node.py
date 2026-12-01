@@ -992,7 +992,7 @@ def test_the_depth_brake_brakes_nothing_scan_plans_past():
 
 
 class TestLane:
-    """lane_mask / route_offset / PlanningNode._lane_yield: how far aside a detour may go."""
+    """lane_mask / route_offset: how far aside a detour may go."""
     from tinynav.core import planning_node as _pn
     SHAPE, ORIGIN, RES = (100, 100), np.array([-2.5, -2.5, 0.0]), 0.05
     ROUTE = np.c_[np.linspace(-3.0, 3.0, 61), np.zeros(61)]          # along x through the grid
@@ -1027,34 +1027,3 @@ class TestLane:
     def test_left_of_the_route_is_positive(self):
         assert self._pn.route_offset(self.ROUTE, (1.0, 0.4)) == pytest.approx(0.4)
         assert self._pn.route_offset(self.ROUTE, (1.0, -0.4)) == pytest.approx(-0.4)
-
-    def _yielder(self):
-        return types.SimpleNamespace(_scan_dense=None, _lane_side=0, _lane_flips=[], _yield_until=-np.inf)
-
-    def _plan_to(self, n, side, now):
-        xy = np.c_[np.linspace(0, 1.5, 16), np.linspace(0, side * 0.6, 16)]
-        n._scan_dense = np.c_[xy, np.zeros((16, 5))][None]
-        self._pn.PlanningNode._lane_yield(n, self.ROUTE, now)
-
-    def test_a_plan_that_changes_sides_twice_yields(self):
-        n = self._yielder()
-        self._plan_to(n, 1, 0.0)
-        self._plan_to(n, -1, 1.0)
-        assert n._yield_until == -np.inf
-        self._plan_to(n, 1, 2.0)
-        assert n._yield_until == pytest.approx(2.0 + self._pn.LANE_YIELD_S)
-
-    def test_sides_changed_slowly_do_not_yield(self):
-        n = self._yielder()
-        for k, side in enumerate((1, -1, 1)):
-            self._plan_to(n, side, k * self._pn.LANE_FLIP_S)
-        assert n._yield_until == -np.inf
-
-    def test_a_plan_along_the_route_has_no_side(self):
-        n = self._yielder()
-        for k, side in enumerate((1, 0, -1, 0, 1)):
-            self._plan_to(n, side, 0.5 * k)
-        assert n._yield_until > 0          # the flips counted across plans on the route
-        n = self._yielder()
-        self._plan_to(n, 0, 0.0)
-        assert n._lane_side == 0
