@@ -28,8 +28,16 @@ class Basis(NamedTuple):
     components: np.ndarray  # (k, C), orthonormal rows
 
 
+def basis_path(model_dir=None) -> Path:
+    """TINYNAV_FLEXGLUE_BASIS, else the basis beside the engines' model_dir, else the package's."""
+    if os.environ.get('TINYNAV_FLEXGLUE_BASIS'):
+        return Path(os.environ['TINYNAV_FLEXGLUE_BASIS'])
+    beside = Path(model_dir) / BASIS_FILE.name if model_dir else None
+    return beside if beside is not None and beside.is_file() else BASIS_FILE
+
+
 def load_basis(path=None) -> Basis:
-    with np.load(path or os.environ.get('TINYNAV_FLEXGLUE_BASIS', BASIS_FILE)) as z:
+    with np.load(path or basis_path()) as z:
         mean = np.ascontiguousarray(z['mean'], dtype=np.float32)
         components = np.ascontiguousarray(z['components'], dtype=np.float32)
     digest = hashlib.sha256(mean.tobytes() + components.tobytes()).hexdigest()[:12]
@@ -42,7 +50,10 @@ def compress_description(value, basis: Basis) -> dict:
     features = np.asarray(value['features'], dtype=np.float32)
     cells = features[0].reshape(features.shape[1], -1).T
     coords = (cells - basis.mean) @ basis.components.T
-    scale = np.maximum(np.abs(coords).max(axis=0) / 127, 1e-6).astype(np.float16)
+    exact = np.maximum(np.abs(coords).max(axis=0) / 127, 1e-6).astype(np.float32)
+    scale = exact.astype(np.float16)
+    # FP16 rounding down would push the largest coordinate past 127: round those up instead.
+    scale = np.where(scale.astype(np.float32) < exact, np.nextafter(scale, np.float16(np.inf)), scale)
     q = np.clip(np.rint(coords / scale.astype(np.float32)), -127, 127).astype(np.int8)
     return {'q': q, 'scale': scale, 'shape': tuple(features.shape),
             'image_size': tuple(value['image_size']), 'basis': basis.id}
@@ -66,13 +77,20 @@ class FlexGlueTRT:
         self.descriptor = Session(root / f'flexglue_descriptor_{arch}.plan')
         self.matcher = Session(root / f'flexglue_matcher_prescale_cuda_{arch}.plan')
         self._cache = OrderedDict()
-        self._basis = None
+        self._basis_path = basis_path(root)
+        self._basis = None  # a Basis once loaded; the exception if it would not load
         self._warned_basis = False
 
     @property
     def basis(self) -> Basis:
+        """The shipped PCA basis; raises (every time, without rereading) if it would not load."""
         if self._basis is None:
-            self._basis = load_basis()
+            try:
+                self._basis = load_basis(self._basis_path)
+            except Exception as e:  # noqa: BLE001 -- a missing, cut-short or malformed file alike
+                self._basis = e
+        if isinstance(self._basis, Exception):
+            raise self._basis
         return self._basis
 
     def describe(self, image):
@@ -119,9 +137,9 @@ class FlexGlueTRT:
         if COMPACT_KEY in features:
             try:
                 return expand_description(features[COMPACT_KEY], self.basis)
-            except (OSError, KeyError, ValueError) as e:
-                # No basis file, or another basis than the record's: describe the image as
-                # a map with no stored description would -- slower, the same answer.
+            except Exception as e:  # noqa: BLE001 -- no usable basis, or another basis than the record's
+                # Describe the image as a map with no stored description would: slower, and the
+                # exact description rather than the compact one.
                 if not self._warned_basis:
                     log.warning('FlexGlue: stored compact description unusable (%s); describing images', e)
                     self._warned_basis = True
