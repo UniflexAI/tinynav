@@ -40,6 +40,17 @@ SIGLIP_IMAGE_ENGINE := $(basename $(SIGLIP_IMAGE_ONNX))_$(ARCH).plan
 SIGLIP_TEXT_ENGINE  := $(basename $(SIGLIP_TEXT_ONNX))_$(ARCH).plan
 YOLOE26N_SEG_ENGINE := $(basename $(YOLOE26N_SEG_ONNX))_$(ARCH).plan
 
+# LightGlue takes and SuperPoint gives the descriptors in FP16 (map descriptors are stored
+# FP16), and both plans follow this Makefile's flags. PLAN_IO_FP16=0 (environment or make
+# argument) keeps FP32 I/O and no rebuild on a Makefile change: for a rig whose deployed plans
+# predate FP16 I/O -- FP16 descriptors reach FP32 bindings through np.copyto's cast.
+PLAN_IO_FP16 ?= 1
+ifeq ($(PLAN_IO_FP16),1)
+PLAN_IO_DEP   := Makefile
+LIGHTGLUE_IO  := --inputIOFormats=fp32:chw,fp32:chw,fp16:chw,fp16:chw,bool:chw,bool:chw,int32:chw,int32:chw,fp32:chw
+SUPERPOINT_IO := --outputIOFormats=fp32:chw,fp32:chw,fp16:chw,bool:chw
+endif
+
 FLEX_DESC := flexglue_descriptor_$(ARCH).plan
 FLEX_MATCH := flexglue_matcher_prescale_cuda_$(ARCH).plan
 
@@ -88,17 +99,17 @@ $(DINO_ENGINE): $(DINO_ONNX)
         --shapes='pixel_values':1x3x224x224 --fp16
 
 
-$(LIGHTGLUE_ENGINE): $(LIGHTGLUE_ONNX) Makefile
+$(LIGHTGLUE_ENGINE): $(LIGHTGLUE_ONNX) $(PLAN_IO_DEP)
 	$(TRTEXEC) --onnx=$< --saveEngine=$@ \
-        --inputIOFormats=fp32:chw,fp32:chw,fp16:chw,fp16:chw,bool:chw,bool:chw,int32:chw,int32:chw,fp32:chw \
+        $(LIGHTGLUE_IO) \
         --precisionConstraints=obey \
         --layerPrecisions="/backbone/self_attn.0/inner_attn/Einsum:fp16","/backbone/self_attn.0/inner_attn_1/Einsum:fp16" \
         --fp16
 
 # SuperPoint: one plan, dynamic (RealSense 240x424 + Looper 320x272).
-$(SUPERPOINT_ENGINE): $(SUPERPOINT_ONNX) Makefile
+$(SUPERPOINT_ENGINE): $(SUPERPOINT_ONNX) $(PLAN_IO_DEP)
 	$(TRTEXEC) --onnx=$< --saveEngine=$@ \
-        --outputIOFormats=fp32:chw,fp32:chw,fp16:chw,bool:chw \
+        $(SUPERPOINT_IO) \
         --minShapes=image:1x1x240x272 \
         --optShapes=image:1x1x320x424 \
         --maxShapes=image:1x1x320x424 \
