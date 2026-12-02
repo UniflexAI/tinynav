@@ -71,9 +71,9 @@ class BuildMapArgs:
     # rather than in full; loop closures then match on the compact form.
     flexglue_compact: bool = False
     # Keep the RGB video (rgb_images_db). Nothing a map is navigated with reads it; the colmap/NeRF
-    # export, bundle adjustment and clean_keyframes do. Off unless TINYNAV_MAP_SAVE_RGB=1, for a
-    # rig whose launcher passes no flag but keeps its maps' RGB.
-    save_rgb: bool = os.environ.get("TINYNAV_MAP_SAVE_RGB", "0") == "1"
+    # export, bundle adjustment and clean_keyframes do. Kept unless TINYNAV_MAP_SAVE_RGB=0: the
+    # fleet's launcher passes no flag and every rig keeps its maps' RGB.
+    save_rgb: bool = os.environ.get("TINYNAV_MAP_SAVE_RGB", "1") == "1"
 
 
 def check_global_frames_ratio(num_frames: int, prev_num_frames: int, frames_ratio: float) -> bool:
