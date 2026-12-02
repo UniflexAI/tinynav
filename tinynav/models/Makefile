@@ -59,6 +59,14 @@ FLEX_MATCH := flexglue_matcher_prescale_cuda_$(ARCH).plan
 ENGINES := $(DINO_ENGINE) $(LIGHTGLUE_ENGINE) $(SUPERPOINT_ENGINE) $(RETINIFY_ENGINE) $(SIGLIP_IMAGE_ENGINE) $(SIGLIP_TEXT_ENGINE) \
            $(YOLOE26N_SEG_ENGINE)
 
+# A model the checkout holds only as its git-lfs pointer (never `git lfs pull`ed) cannot be built:
+# `all` leaves its engine out with a warning instead of failing, so the other engines still build.
+# Naming that engine (`make yoloe26n_seg`) still fails on it.
+lfs_pointer = $(shell head -c 64 '$(1)' 2>/dev/null | grep -q git-lfs && echo y)
+LFS_POINTER_ENGINES := $(foreach e,$(ENGINES),$(if $(call lfs_pointer,$(e:_$(ARCH).plan=.onnx)),$(e)))
+$(foreach e,$(LFS_POINTER_ENGINES),$(warning $(e:_$(ARCH).plan=.onnx) is a git-lfs pointer (git lfs pull): $(e) is not built))
+ENGINES := $(filter-out $(LFS_POINTER_ENGINES),$(ENGINES))
+
 .PHONY: flexglue help all dinov2 superpoint lightglue retinify foundation_stereo siglip yoloe26n_seg clean
 
 help: ## Show this help
