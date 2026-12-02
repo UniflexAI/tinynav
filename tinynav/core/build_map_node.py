@@ -57,6 +57,9 @@ class BuildMapArgs:
     # Mirrors COLMAP IncrementalPipeline::ba_global_frames_ratio (default 1.1).
     global_frames_ratio: float = 1.1
     feature_matcher: Literal["lightglue", "flexglue"] = "lightglue"
+    # With flexglue: store each keyframe's description compactly (flexglue.COMPACT_KEY)
+    # rather than in full; loop closures then match on the compact form.
+    flexglue_compact: bool = False
 
 
 def check_global_frames_ratio(num_frames: int, prev_num_frames: int, frames_ratio: float) -> bool:
@@ -613,6 +616,7 @@ class BuildMapNode(Node):
         verbose_timer: bool = True,
         global_frames_ratio: float = 1.1,
         feature_matcher: str = "lightglue",
+        flexglue_compact: bool = False,
     ):
         super().__init__('build_map_node')
         if global_frames_ratio < 1.0:
@@ -629,6 +633,11 @@ class BuildMapNode(Node):
         if feature_matcher not in ('lightglue', 'flexglue'):
             raise ValueError(f'Unknown feature matcher: {feature_matcher}')
         self.flex_glue_matcher = FlexGlueTRT() if feature_matcher == 'flexglue' else None
+        if flexglue_compact:
+            if self.flex_glue_matcher is None:
+                raise ValueError('flexglue_compact needs feature_matcher flexglue')
+            _ = self.flex_glue_matcher.basis  # an unusable basis fails here, not at the first keyframe
+        self.flexglue_compact = flexglue_compact
         self.light_glue_matcher = LightGlueTRT() if self.flex_glue_matcher is None else None
         self.dinov2_model = Dinov2TRT()
         self.semantic_embedder = SigLIPTRT()
@@ -791,7 +800,7 @@ class BuildMapNode(Node):
         with self.stage_timer.timed("super_point_extractor"):
             features = asyncio.run(self.super_point_extractor.infer(infra1_image))
             if self.flex_glue_matcher is not None:
-                features = self.flex_glue_matcher.add_features(features, infra1_image)
+                features = self.flex_glue_matcher.add_features(features, infra1_image, compact=self.flexglue_compact)
             self.db.set_entry(keyframe_image_timestamp, features = features)
 
         if len(self.odom) == 0 and self.last_keyframe_timestamp is None:
@@ -1103,6 +1112,7 @@ if __name__ == '__main__':
         verbose_timer=parsed_args.verbose_timer,
         global_frames_ratio=parsed_args.global_frames_ratio,
         feature_matcher=parsed_args.feature_matcher,
+        flexglue_compact=parsed_args.flexglue_compact,
     )
     image_transports_node = ImageTransportsNode()
     exec_.add_node(player_node)

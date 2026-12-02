@@ -90,6 +90,10 @@ class RobotConfig:
     #: A margin (m) no check reads: the planner logs it and pilot's device router reports it.
     #: The planner's clearances are its own (planning_node's SCAN_MARGIN_M, _circle_margin()).
     safety_radius: float = 0.1
+    #: The spacing of the footprint samples collision is checked at: every point of the
+    #: footprint lies within this of one. 0 is safety_radius's; a wider margin sets it
+    #: smaller, so an obstacle inside the body cannot sit between samples.
+    lattice_radius: float = 0.0
     #: What collision checking multiplies front_len, rear_len and half_width by, one
     #: factor each (front, rear, width -- FOOTPRINT_SCALE_DIRECTIONS; collision_footprint),
     #: so a rig can be let through a passage its outline says it does not fit, on the
@@ -176,6 +180,11 @@ class RobotConfig:
     def arrival_radius(self):
         """Radius of the two arrival circles (arrival_distance): two half-widths."""
         return 2.0 * self.half_width
+
+    @property
+    def sample_radius(self):
+        """footprint_lattice's radius: lattice_radius, or safety_radius when unset."""
+        return self.lattice_radius or self.safety_radius
 
     @property
     def planned_arrival_radius(self):
@@ -290,7 +299,10 @@ B2_CONFIG = RobotConfig(
     # the camera without its lens windows: the glass centre, the left lens assumed at
     # the insight9's 0.05; +-0.01.
     camera_fwd=0.40, camera_left=0.050,
-    safety_radius=0.05,
+    # The operator's call, 2026-11-30: 0.05 let it run along walls; at 0.2 a forward row
+    # through a narrow passage cost more than spinning in place. The samples stay as
+    # dense as at 0.05.
+    safety_radius=0.1, lattice_radius=0.05,
     max_linear_decel=QUADRUPED_DECEL,
     # The operator's call, 2026-10-13, as go2's: a 15-degree turn row reaches the chassis
     # as 0.1-0.26 rad/s, and b2 yawed 0.06 rad/s on those (122, round r11, 90s stuck).
