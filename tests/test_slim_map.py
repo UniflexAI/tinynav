@@ -1,6 +1,7 @@
 """tool/slim_map.py on a robot: it keeps the original until the slimmed store reads back right,
 can put it back, survives being stopped anywhere, refuses while the map is in use, and
 leaves alone what it does not own."""
+import dbm.dumb
 import http.server
 import json
 import os
@@ -121,12 +122,11 @@ def test_unknown_keys_of_a_feature_record_and_unknown_entries_are_kept(tmp_path)
 
 class _Pilot(http.server.BaseHTTPRequestHandler):
     nav_wanted = False
-    #: Answers to give first, in order, before nav_wanted; 'absent' answers without navWanted.
+    #: JSON answers to give first, in order, before {'navWanted': nav_wanted}.
     answers = []
 
     def do_GET(self):
-        wanted = _Pilot.answers.pop(0) if _Pilot.answers else self.nav_wanted
-        body = json.dumps({} if wanted == 'absent' else {'navWanted': wanted}).encode()
+        body = json.dumps(_Pilot.answers.pop(0) if _Pilot.answers else {'navWanted': self.nav_wanted}).encode()
         self.send_response(200)
         self.send_header('Content-Type', 'application/json')
         self.end_headers()
@@ -138,10 +138,13 @@ class _Pilot(http.server.BaseHTTPRequestHandler):
 
 @pytest.fixture
 def pilot():
+    """A fake pilot's URL; it says nav is off unless a test sets _Pilot otherwise."""
+    _Pilot.nav_wanted, _Pilot.answers = False, []
     server = http.server.HTTPServer(('127.0.0.1', 0), _Pilot)
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    yield server
+    yield f'http://127.0.0.1:{server.server_address[1]}'
     server.shutdown()
+    _Pilot.nav_wanted, _Pilot.answers = False, []
 
 
 def _free_port():
@@ -153,51 +156,38 @@ def _free_port():
 def test_it_refuses_while_pilot_wants_nav_and_when_pilot_does_not_answer(tmp_path, pilot):
     _write_old_map(tmp_path, np.random.default_rng(23))
     original = _stores(tmp_path)
-    url = f'http://127.0.0.1:{pilot.server_address[1]}'
 
     _Pilot.nav_wanted = True
-    assert _run(tmp_path, '--pilot', url, '--no-open-check') == 2
+    assert _run(tmp_path, '--pilot', pilot, '--no-open-check') == 2
     assert _run(tmp_path, '--pilot', f'http://127.0.0.1:{_free_port()}', '--no-open-check') == 2
     assert _stores(tmp_path) == original and not any('_slim_' in f for f in os.listdir(tmp_path))
 
     _Pilot.nav_wanted = False
-    assert _run(tmp_path, '--pilot', url, '--no-open-check') == 0
+    assert _run(tmp_path, '--pilot', pilot, '--no-open-check') == 0
 
 
 def test_a_pilot_that_does_not_say_navwanted_is_a_refusal(tmp_path, pilot):
     _write_old_map(tmp_path, np.random.default_rng(31))
     original = _stores(tmp_path)
-    _Pilot.answers = ['absent']
-    try:
-        assert _run(tmp_path, '--pilot', f'http://127.0.0.1:{pilot.server_address[1]}', '--no-open-check') == 2
-    finally:
-        _Pilot.answers = []
+    _Pilot.answers = [{}]
+    assert _run(tmp_path, '--pilot', pilot, '--no-open-check') == 2
     assert _stores(tmp_path) == original
 
 
 def test_a_refusal_right_before_the_swap_leaves_no_new_store_behind(tmp_path, pilot):
     _write_old_map(tmp_path, np.random.default_rng(32))
     original = _stores(tmp_path)
-    _Pilot.nav_wanted = False
-    _Pilot.answers = [False, True]           # the start's check passes, the one before the swap not
-    try:
-        assert _run(tmp_path, '--pilot', f'http://127.0.0.1:{pilot.server_address[1]}', '--no-open-check') == 2
-    finally:
-        _Pilot.answers = []
+    # The start's check passes, the one before the swap not.
+    _Pilot.answers = [{'navWanted': False}, {'navWanted': True}]
+    assert _run(tmp_path, '--pilot', pilot, '--no-open-check') == 2
     assert _stores(tmp_path) == original
     assert not any('_slim_' in f for f in os.listdir(tmp_path))
 
 
 def test_a_dry_run_reports_a_swap_a_stopped_run_left(tmp_path, capsys):
     _write_old_map(tmp_path, np.random.default_rng(33))
-    for suffix in ('_slim_prev', '_slim_new'):
-        with shelve.open(os.path.join(tmp_path, 'depths'), flag='r') as src, \
-                shelve.open(os.path.join(tmp_path, 'depths' + suffix), flag='c') as dst:
-            for k in src.keys():
-                dst[k] = src[k]
-    for f in os.listdir(tmp_path):
-        if f.startswith('depths') and '_slim_' not in f:
-            os.remove(os.path.join(tmp_path, f))
+    _stopped_while_writing(tmp_path)
+    _stopped_with_only_the_backup(tmp_path)
     before = sorted(os.listdir(tmp_path))
     assert _run(tmp_path, '--dry-run', *NO_CHECKS) == 0
     assert 'a real run finishes it' in capsys.readouterr().out
@@ -245,22 +235,10 @@ def test_it_refuses_where_other_containers_processes_cannot_be_seen(tmp_path, mo
     assert not any('_slim_' in f for f in os.listdir(tmp_path))
 
 
-class _NotAnObject(_Pilot):
-    def do_GET(self):
-        body = b'["not", "an", "object"]'
-        self.send_response(200)
-        self.end_headers()
-        self.wfile.write(body)
-
-
-def test_an_answer_that_is_not_pilots_is_a_refusal_not_a_crash(tmp_path):
+def test_an_answer_that_is_not_pilots_is_a_refusal_not_a_crash(tmp_path, pilot):
     _write_old_map(tmp_path, np.random.default_rng(26))
-    server = http.server.HTTPServer(('127.0.0.1', 0), _NotAnObject)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    try:
-        assert _run(tmp_path, '--pilot', f'http://127.0.0.1:{server.server_address[1]}', '--no-open-check') == 2
-    finally:
-        server.shutdown()
+    _Pilot.answers = [['not', 'an', 'object']]
+    assert _run(tmp_path, '--pilot', pilot, '--no-open-check') == 2
 
 
 def test_an_open_file_it_cannot_read_is_a_refusal_not_a_pass(tmp_path, monkeypatch):
@@ -296,7 +274,6 @@ def test_restore_refuses_once_keyframes_changed_after_slimming(tmp_path):
 
 
 def test_an_earlier_versions_leftover_is_cleared_and_the_dbm_format_is_kept(tmp_path):
-    import dbm
     _write_old_map(tmp_path, np.random.default_rng(29))
     kind = dbm.whichdb(str(tmp_path / 'depths'))
     os.makedirs(tmp_path / '.slim-tmp')
@@ -319,7 +296,6 @@ def test_nan_in_a_feature_record_does_not_stop_it(tmp_path):
 
 
 def test_a_store_in_several_files_is_refused(tmp_path):
-    import dbm.dumb
     _write_old_map(tmp_path, np.random.default_rng(31))
     with shelve.open(str(tmp_path / 'depths'), flag='r') as src:
         entries = {k: src[k] for k in src.keys()}

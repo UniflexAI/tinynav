@@ -26,7 +26,6 @@ right to read their open files, and pilot's port:
 """
 import argparse
 import dbm
-import errno
 import importlib
 import json
 import os
@@ -41,7 +40,6 @@ import numpy as np
 
 from tinynav.core.build_map_node import DEPTH_SCALE, DepthShelf, IntKeyShelf, TinyNavDB, shelf_files
 
-#: An encoded depth is the original rounded to whole mm (plus float32's rounding).
 #: Where a store is written before the swap, and where the original is kept after it.
 _NEW, _PREV = '_slim_new', '_slim_prev'
 _BACKUP_HINT = '(--drop-backups once the map checks out, --restore to go back)'
@@ -89,12 +87,10 @@ def _depth_matches(original, new) -> bool:
         return True
     if TinyNavDB.is_packed_depth(original) or original.dtype == np.uint16:
         return False                             # millimetres already: only bit for bit will do
-    kept = got != 0
-    mm = np.rint(want.astype(np.float64) * float(DEPTH_SCALE))
-    usable = np.isfinite(mm) & (mm > 0) & (mm <= np.iinfo(np.uint16).max)
+    kept, mm = got != 0, TinyNavDB.encode_depth(want)
     # In millimetres: the stored value must be the original rounded to the mm. (A tolerance in
     # metres is narrower than float32's step beyond ~32 m and refused right ones there.)
-    return np.array_equal(kept, usable) and np.array_equal(
+    return np.array_equal(kept, mm != 0) and np.array_equal(
         np.rint(got[kept].astype(np.float64) * float(DEPTH_SCALE)), mm[kept])
 
 
@@ -192,14 +188,11 @@ def _holders(paths: list[str]) -> set[int]:
         if int(pid) == os.getpid():
             continue
         try:
-            fds = os.listdir(f'/proc/{pid}/fd')
-            for fd in fds:
+            for fd in os.listdir(f'/proc/{pid}/fd'):
                 try:
                     st = os.stat(f'/proc/{pid}/fd/{fd}')
-                except OSError as e:
-                    if e.errno in (errno.ENOENT, errno.ESRCH):   # closed, or the process ended
-                        continue
-                    raise
+                except (FileNotFoundError, ProcessLookupError):   # closed, or the process ended
+                    continue
                 if (st.st_dev, st.st_ino) in wanted:
                     found.add(int(pid))
         except (FileNotFoundError, ProcessLookupError):
@@ -264,6 +257,8 @@ def _recover(map_dir: str, name: str) -> bool:
 
 
 def _write_new(map_dir: str, name: str) -> None:
+    """The store re-encoded as `<name>_slim_new` and checked entry by entry against the
+    original. A failure leaves what it wrote: the caller removes it."""
     encode, matches, _ = STORES[name]
     src_path, dst_path = os.path.join(map_dir, name), os.path.join(map_dir, name + _NEW)
     # The new store in the original's dbm format, whatever this Python's default is.
@@ -271,24 +266,21 @@ def _write_new(map_dir: str, name: str) -> None:
     if not kind:
         raise RuntimeError(f'{name}: cannot tell which dbm format the store is in; the map is unchanged')
     backend = importlib.import_module(kind)
-    try:
-        started = time.monotonic()
-        with shelve.open(src_path, flag='r') as src, shelve.Shelf(backend.open(dst_path, 'n')) as dst:
-            keys = list(src.keys())
-            for i, key in enumerate(keys, 1):
-                dst[key] = encode(src[key])
-                if i % 500 == 0:
-                    print(f'    {name}: {i}/{len(keys)} written in {time.monotonic() - started:.0f}s', flush=True)
-        _fsync(*_files(map_dir, name + _NEW))
-        with shelve.open(src_path, flag='r') as src, shelve.open(dst_path, flag='r') as dst:
-            if sorted(src.keys()) != sorted(dst.keys()):
-                raise RuntimeError(f'{name}: the rewritten store has other keys; the map is unchanged')
-            for key in src.keys():
-                if not matches(src[key], dst[key]):
-                    raise RuntimeError(f'{name}: entry {key} does not round-trip; the map is unchanged')
-    except BaseException:
-        _remove(map_dir, name + _NEW)
-        raise
+    started = time.monotonic()
+    with shelve.open(src_path, flag='r') as src, shelve.Shelf(backend.open(dst_path, 'n')) as dst:
+        keys = list(src.keys())
+        for i, key in enumerate(keys, 1):
+            dst[key] = encode(src[key])
+            if i % 500 == 0:
+                print(f'    {name}: {i}/{len(keys)} written in {time.monotonic() - started:.0f}s', flush=True)
+    _fsync(*_files(map_dir, name + _NEW))
+    with shelve.open(src_path, flag='r') as src, shelve.open(dst_path, flag='r') as dst:
+        src_keys = list(src.keys())                # listed once: a dbm's keys() can read the whole store
+        if sorted(src_keys) != sorted(dst.keys()):
+            raise RuntimeError(f'{name}: the rewritten store has other keys; the map is unchanged')
+        for key in src_keys:
+            if not matches(src[key], dst[key]):
+                raise RuntimeError(f'{name}: entry {key} does not round-trip; the map is unchanged')
     print(f'    {name}: {len(keys)} entries rewritten and checked in {time.monotonic() - started:.0f}s')
 
 
@@ -340,8 +332,8 @@ def slim(map_dir: str, dry_run: bool, safe) -> None:
         if free < before - saved + (1 << 30):
             raise RuntimeError(f'{name}: {free / 2**30:.1f} GiB free, the rewrite needs '
                                f'{(before - saved) / 2**30:.1f} GiB beside the map, which keeps its original')
-        _write_new(map_dir, name)
         try:
+            _write_new(map_dir, name)
             safe()                               # again, right before the swap
         except BaseException:
             _remove(map_dir, name + _NEW)        # not left on the disk, several GB

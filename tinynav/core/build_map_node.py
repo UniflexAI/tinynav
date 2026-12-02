@@ -451,9 +451,10 @@ class TinyNavDB:
         return isinstance(stored, dict) and stored.get('codec') == DEPTH_LZ4
 
     @staticmethod
-    def pack_depth(depth) -> dict:
-        """A depth as the shelf stores it: `encode_depth`'s uint16 mm, lz4-compressed.
-        Takes metres, uint16 mm, or an entry that is packed already."""
+    def pack_depth(depth) -> dict | np.ndarray:
+        """A depth as the shelf stores it: `encode_depth`'s uint16 mm, lz4-compressed (plain
+        uint16 mm in an image without lz4). Takes metres, uint16 mm, or an entry that is
+        packed already."""
         if TinyNavDB.is_packed_depth(depth):
             return depth
         mm = np.asarray(depth)
@@ -463,7 +464,7 @@ class TinyNavDB:
             import lz4.frame  # here, not at the top: an image without lz4 still reads older maps
         except ImportError:
             return mm         # plain uint16 mm, which decode_depth reads as well -- only larger
-        return {'codec': DEPTH_LZ4, 'shape': mm.shape, 'data': lz4.frame.compress(np.ascontiguousarray(mm).tobytes())}
+        return {'codec': DEPTH_LZ4, 'shape': mm.shape, 'data': lz4.frame.compress(np.ascontiguousarray(mm))}
 
     @staticmethod
     def unpack_depth(stored):
