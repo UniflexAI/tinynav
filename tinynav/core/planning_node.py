@@ -300,7 +300,7 @@ def _hold_to(trajectories, num_steps):
 #: is in collision, straight back at REVERSE_CAREFUL_SPEED for REVERSE_CAREFUL_M and
 #: then holding. cmd_vel_control drives a reverse at the planned speed, capped at its
 #: max_reverse_speed.
-REVERSE_SPEED = 0.3
+REVERSE_SPEED = 0.40
 REVERSE_CAREFUL_SPEED = 0.15
 REVERSE_CAREFUL_M = 0.3
 
@@ -368,8 +368,8 @@ def angle_between(a, b):
 #: How short the way forward has to be for the reverse family to be armed, and how
 #: far it has to open back up before it disengages. Upstream's pair is 0.30/0.45;
 #: the entry is 0.10 here, and the exit keeps upstream's 1.5x so the band is a band.
-REVERSE_ENTER_M = 0.10
-REVERSE_EXIT_M = 0.15
+REVERSE_ENTER_M = 0.30
+REVERSE_EXIT_M = 0.40
 
 
 def reverse_armed(front_clearance, resolution, engaged=False):

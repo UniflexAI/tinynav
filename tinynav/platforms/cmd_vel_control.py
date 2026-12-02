@@ -86,7 +86,7 @@ class CmdVelControlNode(Node):
         # Below the planner's smallest turn (0.107 rad/s), so every turn it asks for
         # is raised to what the chassis executes rather than read as a stop.
         self.angular_engage_threshold = 0.05
-        self.max_reverse_speed = 0.3
+        self.max_reverse_speed = 0.40
         # How far back the differenced path has to point before it reads as reverse.
         # A turn-in-place rollout barely translates, so the sign of `raw_vx` there is
         # noise -- and answering it took the robot backwards at full speed with the

@@ -858,6 +858,9 @@ class MapNode(Node):
         estimated_remaining_s = remaining_length / self._speed_estimate if self._speed_estimate else -1.0
         return percent, estimated_remaining_s
 
+    def target_lookahead(self, speed_cap_mps, gain):
+        return lookahead_distance_m(speed_cap_mps, gain)
+
     def select_target_position(self, paths, closest_idx, pos, lookahead_m):
         accumulated_distance = 0.0
         start_point = pos[:3]
@@ -958,7 +961,7 @@ class MapNode(Node):
                                   round(estimated_remaining_s, 1), False)
 
         target_position = self.select_target_position(paths, closest_idx, pos,
-                                                      lookahead_distance_m(cap, gain))
+                                                      self.target_lookahead(cap, gain))
         stop_position = self.select_target_position(paths, closest_idx, pos,
                                                     stop_distance_m(cap, gain))
 
