@@ -1,6 +1,7 @@
 """A build that cannot make a map says why and saves nothing, rather than exiting 0 with an
 empty map (no camera_info in the bag) or dying in VLAD on a TypeError (no colour stream)."""
 import os
+import types
 
 import numpy as np
 import pytest
@@ -55,3 +56,46 @@ def test_fsync_tree_syncs_every_file_and_directory(tmp_path, monkeypatch):
         want.append(up)
     assert sorted(synced) == sorted(want)
     assert synced[-1] == "/"
+
+
+def _unbuilt_node():
+    """A BuildMapNode with no ROS behind it: only what save_mapping reads before it
+    finds there is nothing to save."""
+    from tinynav.core.build_map_node import BuildMapNode
+    node = BuildMapNode.__new__(BuildMapNode)
+    node.__dict__.update(_save_completed=False, _failure_said=False, K=None,
+                         pose_graph_used_pose={})
+    said = []
+    node.get_logger = lambda: types.SimpleNamespace(error=said.append, info=lambda *_: None)
+    return node, said
+
+
+def test_a_build_that_cannot_make_a_map_says_why_once(monkeypatch):
+    """The __main__ path and destroy_node both save: one "Map build failed" line."""
+    from rclpy.node import Node
+    monkeypatch.setattr(Node, "destroy_node", lambda self: None)
+    node, said = _unbuilt_node()
+    with pytest.raises(MapBuildError):
+        node.save_mapping()
+    node.destroy_node()
+    assert said == ["Map build failed: " + str(_no_intrinsics())]
+
+
+def test_destroy_node_lets_another_error_through_and_still_destroys(monkeypatch):
+    from rclpy.node import Node
+    destroyed = []
+    monkeypatch.setattr(Node, "destroy_node", lambda self: destroyed.append(self))
+    node, said = _unbuilt_node()
+
+    def broken():
+        raise OSError("disk full")
+    node.save_mapping = broken
+    with pytest.raises(OSError, match="disk full"):
+        node.destroy_node()
+    assert destroyed == [node] and said == []
+
+
+def _no_intrinsics():
+    with pytest.raises(MapBuildError) as e:
+        check_buildable(None, 3)
+    return e.value

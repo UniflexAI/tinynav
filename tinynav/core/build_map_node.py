@@ -6,7 +6,7 @@ import shelve
 import shutil
 import sys
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from math import inf
 from typing import Callable, Dict, Literal, Optional
@@ -810,6 +810,8 @@ class BuildMapNode(Node):
 
         self.map_save_path = map_save_path
         self._save_completed = False
+        #: "Map build failed: ..." is said: once, whoever asks to save again.
+        self._failure_said = False
         self.tf_sub = Subscriber(self, TFMessage, "/tf")
         self.tf_sub.registerCallback(self.tf_callback)
         self.tf_static_sub = Subscriber(self, TFMessage, "/tf_static")
@@ -1032,7 +1034,13 @@ class BuildMapNode(Node):
             self.get_logger().info("Mapping data already saved, skipping duplicate save")
             return
 
-        check_buildable(self.K, len(self.pose_graph_used_pose))
+        try:
+            check_buildable(self.K, len(self.pose_graph_used_pose))
+        except MapBuildError as e:
+            if not self._failure_said:      # the last ERROR line pilot reads as the reason
+                self._failure_said = True
+                self.get_logger().error(f"Map build failed: {e}")
+            raise
         self.get_logger().info("Saving mapping data...")
 
         # Save continuous poses
@@ -1193,17 +1201,15 @@ class BuildMapNode(Node):
         
 
     def destroy_node(self):
+        """Save what is not saved yet, then destroy the node whatever happened. A map
+        that cannot be built was said by save_mapping; any other error goes on up."""
         try:
             self.save_mapping()
-        except MapBuildError as e:
-            self.get_logger().error(f"Map build failed: {e}")
-        except Exception:
-            # Ignore errors during destruction as resources may already be freed
+        except MapBuildError:
             pass
-        try:
-            super().destroy_node()
-        except Exception:
-            pass
+        finally:
+            with suppress(Exception):       # its resources may already be freed
+                super().destroy_node()
 
 class ImageTransportsNode(Node):
     def __init__(self):
@@ -1254,6 +1260,5 @@ if __name__ == '__main__':
     player_node._publish_percent(100.0)
     try:
         map_node.save_mapping()
-    except MapBuildError as e:
-        map_node.get_logger().error(f"Map build failed: {e}")
+    except MapBuildError:                   # said by save_mapping
         sys.exit(2)
