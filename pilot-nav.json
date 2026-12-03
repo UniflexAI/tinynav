@@ -10,9 +10,9 @@
   "map_settings": {
     "strict_follow": {"type": "boolean", "title": "Strict Follow",
                       "description": "Don't go round route obstacles early",
-                      "topic": "/planning/strict_follow", "default": false},
+                      "topic": "/planning/strict_follow", "default": true},
     "strict_stand": {"type": "boolean", "title": "Strict Stand",
                      "description": "Wait for route obstacles to clear",
-                     "topic": "/planning/strict_stand", "default": true}
+                     "topic": "/planning/strict_stand", "default": false}
   }
 }
