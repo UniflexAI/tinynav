@@ -141,8 +141,7 @@ class VideoDB:
             if self._container is not None:
                 self._container.close()
                 if os.path.exists(self.video_path):     # on disk before the meta naming its frames; none without frames
-                    with open(self.video_path, "rb") as f:
-                        os.fsync(f.fileno())
+                    atomic_write.fsync_path(self.video_path)
             self._write_meta()
         write_avg_ms = (self.write_total_s / self.write_count * 1000.0) if self.write_count > 0 else 0.0
         read_avg_ms = (self.read_total_s / self.read_count * 1000.0) if self.read_count > 0 else 0.0

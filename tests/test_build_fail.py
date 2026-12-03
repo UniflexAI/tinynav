@@ -5,7 +5,8 @@ import os
 import numpy as np
 import pytest
 
-from tinynav.core.build_map_node import MapBuildError, check_buildable, fsync_tree
+from tinynav.core.atomic_write import fsync_tree
+from tinynav.core.build_map_node import MapBuildError, check_buildable
 from tinynav.core.vlad import train_vocabulary_streaming
 
 

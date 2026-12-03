@@ -14,12 +14,28 @@ import tempfile
 import numpy as np
 
 
-def _fsync_dir(folder) -> None:
-    fd = os.open(folder, os.O_RDONLY)
+def fsync_path(path) -> None:
+    """fsync a file, or a directory (a new entry or a rename in it), by its path."""
+    fd = os.open(path, os.O_RDONLY)
     try:
         os.fsync(fd)
     finally:
         os.close(fd)
+
+
+def fsync_tree(root) -> None:
+    """fsync every regular file and directory under `root`, and the directory holding
+    `root` (a map directory made anew for each build): what a process wrote in place is
+    on disk before it says so, not in the page cache a power cut empties. A symlink,
+    FIFO or socket is left alone."""
+    root = os.path.abspath(root)
+    for folder, _, files in os.walk(root):
+        for name in files:
+            path = os.path.join(folder, name)
+            if stat.S_ISREG(os.lstat(path).st_mode):
+                fsync_path(path)
+        fsync_path(folder)
+    fsync_path(os.path.dirname(root))
 
 
 def _write(path, fill) -> None:
@@ -41,7 +57,7 @@ def _write(path, fill) -> None:
         with contextlib.suppress(OSError):
             os.unlink(tmp)
         raise
-    _fsync_dir(os.path.dirname(os.path.abspath(path)))
+    fsync_path(folder)
 
 
 def write_bytes(path, data: bytes) -> None:

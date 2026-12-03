@@ -4,7 +4,6 @@ import logging
 import os
 import shelve
 import shutil
-import stat
 import sys
 import time
 from contextlib import contextmanager
@@ -43,6 +42,7 @@ from tinynav.core.flexglue import FlexGlueTRT
 from tinynav.core.planning_node import run_raycasting_loopy
 from tinynav.core.semantic_retrieval import normalize_embedding
 from tinynav.core.vlad import compute_vlad, train_vocabulary_streaming
+from tinynav.core.atomic_write import fsync_tree
 from tinynav.tinynav_cpp_bind import pose_graph_solve
 from tool.video_db import VideoDB
 
@@ -98,28 +98,6 @@ def check_buildable(K, keyframes: int) -> None:
         raise MapBuildError(
             "0 keyframes: no keyframe image, odometry, depth and colour frame lined up "
             "(does the bag record the colour stream?) -- no map was saved")
-
-
-def fsync_tree(root: str) -> None:
-    """fsync every file and directory under `root`, and the directory holding `root`
-    (pilot makes the map directory anew for each build): the map is on disk when the build
-    exits 0, not in the page cache a power cut empties. A symlink, FIFO or socket is not
-    the build's output and is left alone."""
-    root = os.path.abspath(root)
-    for folder, _, files in os.walk(root):
-        for path in [os.path.join(folder, name) for name in files] + [folder]:
-            if not stat.S_ISREG(os.lstat(path).st_mode) and path != folder:
-                continue
-            fd = os.open(path, os.O_RDONLY)
-            try:
-                os.fsync(fd)
-            finally:
-                os.close(fd)
-    fd = os.open(os.path.dirname(root), os.O_RDONLY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
 
 
 def check_global_frames_ratio(num_frames: int, prev_num_frames: int, frames_ratio: float) -> bool:

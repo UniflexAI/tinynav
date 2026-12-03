@@ -108,7 +108,7 @@ FLEX_MATCH_PATCHED_ONNX := flexglue_matcher_prescale_cuda_patched.onnx
 .INTERMEDIATE: $(FLEX_MATCH_PATCHED_ONNX)
 $(FLEX_MATCH_PATCHED_ONNX): flexglue_matcher_prescale_cuda.onnx patch_flexglue_matcher.py
 	$(PYTHON) patch_flexglue_matcher.py $< $@.tmp
-	$(PUBLISH)
+	mv -f $@.tmp $@
 
 # FP16 attention (4096 tokens) overflows to NaN in the fused kernel and zeroes every match; run it in BF16.
 $(FLEX_MATCH): $(FLEX_MATCH_PATCHED_ONNX)
