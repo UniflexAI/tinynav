@@ -323,7 +323,7 @@ class CmdVelControlNode(Node):
         if is_backward_segment:
             # The planned speed, capped: the planner slows a reverse that is in
             # collision (planning_node.REVERSE_CAREFUL_SPEED).
-            vx = -min(self.max_reverse_speed, -raw_vx)
+            vx = -max(self.robot.min_reverse_vel, min(self.max_reverse_speed, -raw_vx))
         else:
             vx = float(np.clip(raw_vx, 0.0, self.max_forward_speed))
         vy = 0.0
