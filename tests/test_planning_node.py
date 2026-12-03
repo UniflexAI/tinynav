@@ -383,6 +383,39 @@ def test_the_step_height_leaves_what_hangs_high_and_the_climb_region_alone():
                               climb_region=_region((1, 1)), step_m=0.1)[1, 1]
 
 
+def test_a_walkable_hint_lets_a_low_cell_through_and_not_a_wall():
+    from planning_node import build_obstacle_map
+    from tinynav.core.robot_specs import ObstacleConfig
+    config = ObstacleConfig()
+    hint = _region((1, 1))
+    low, origin = _riser_grid(0.10, config)
+    assert build_obstacle_map(low, origin, 0.05, robot_z=0.0, config=config)[1, 1]
+    assert not build_obstacle_map(low, origin, 0.05, robot_z=0.0, config=config, walkable=hint)[1, 1]
+    assert build_obstacle_map(low, origin, 0.05, robot_z=0.0, config=config,
+                              walkable=_region((0, 0)))[1, 1]
+    wall, _ = _riser_grid(0.40, config)
+    assert build_obstacle_map(wall, origin, 0.05, robot_z=0.0, config=config, walkable=hint)[1, 1]
+
+
+def test_the_walkable_hint_is_moved_onto_the_current_placement():
+    from types import SimpleNamespace
+    import array
+    from planning_node import PlanningNode
+    node = PlanningNode.__new__(PlanningNode)
+    node._signal_fresh = lambda stamp, window: stamp is not None
+    node._walkable_hint_ttl_ns = 1
+    cells = np.full((4, 3), 50, dtype=np.int8)
+    cells[2, 1] = 0
+    info = SimpleNamespace(resolution=0.05, height=4, width=3,
+                           origin=SimpleNamespace(position=SimpleNamespace(x=0.10, y=0.05)))
+    node._walkable_hint = SimpleNamespace(info=info, data=array.array('b', cells.ravel(order='F').tobytes()))
+    node._walkable_hint_stamp_ns = 1
+    w = node._walkable(np.zeros(3), 0.05, (10, 10))
+    assert w[4, 2] and w.sum() == 1
+    node._walkable_hint_stamp_ns = None
+    assert node._walkable(np.zeros(3), 0.05, (10, 10)) is None
+
+
 def test_the_climb_region_is_the_cells_near_a_climb_point():
     from planning_node import PlanningNode
     node = PlanningNode.__new__(PlanningNode)

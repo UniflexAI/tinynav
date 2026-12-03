@@ -131,7 +131,7 @@ def run_raycasting_loopy(depth_image, T_cam_to_world, grid_shape, fx, fy, cx, cy
 
 
 def build_obstacle_map(occupancy_grid, origin, resolution, robot_z, config=None,
-                       climb_region=None, step_m=0.3):
+                       climb_region=None, step_m=0.3, walkable=None):
     """Obstacle = cells where occupied voxels span >= min_wall_span_m in z.
     The span filter only applies to cells whose lowest occupied voxel sits near
     the ground (within ground_band_m of robot_z_bottom): walls have large z-span
@@ -141,7 +141,12 @@ def build_obstacle_map(occupancy_grid, origin, resolution, robot_z, config=None,
     noise, so real low-profile obstacles are still kept.
 
     `climb_region`: optional (h,w) bool of cells on stairs or a ramp, where an obstacle is
-    occupancy `step_m` above the ground the cell itself shows (docs/gotchas.md in pilot)."""
+    occupancy `step_m` above the ground the cell itself shows (docs/gotchas.md in pilot).
+
+    `walkable`: optional (h,w) bool of cells whose look matches ground the robot has
+    walked (tinynav-pilot's traversability plugin). A ground-anchored cell there that
+    tops out under `step_m` over the floor is not an obstacle; walls and what hangs
+    are left to the span filter. The climb region's rule wins where both apply."""
     config = config or ObstacleConfig()
     h, w, z_dim = occupancy_grid.shape
     z_world = origin[2] + (np.arange(z_dim) + 0.5) * resolution
@@ -167,11 +172,13 @@ def build_obstacle_map(occupancy_grid, origin, resolution, robot_z, config=None,
                            z_span >= config.min_wall_span_m,
                            z_span >= resolution)
         obstacle = has_occ & span_ok
+        top_over_floor = (z_rel_band[np.clip(occ_high, 0, n_z - 1).astype(np.int64)]
+                          - config.robot_z_bottom + FLOOR_CLEARANCE_M)
         if config.step_height_m > 0:
             # What tops out under the step height is floor the robot walks over.
-            top_over_floor = (z_rel_band[np.clip(occ_high, 0, n_z - 1).astype(np.int64)]
-                              - config.robot_z_bottom + FLOOR_CLEARANCE_M)
             obstacle = obstacle & (top_over_floor >= config.step_height_m)
+        if walkable is not None:
+            obstacle = obstacle & ~(walkable & near_ground & (top_over_floor < step_m))
         if climb_region is not None:
             # Above the cell's own lowest voxel, or the floor when it reaches the band's
             # bottom; an empty cell's span is negative.
@@ -1148,8 +1155,17 @@ class PlanningNode(Node):
         self._climb_step_m = float(self.get_parameter('climb_step_m').value)
         self._climb_points = np.empty((0, 2))
         self._climb_stamp_ns = None
+        # Walkable hint: an OccupancyGrid laid out as /planning/obstacle_mask, 0 where a
+        # cell looks like ground the robot walked, else above 0 or -1 (unseen). Absent
+        # or stale, the span filter alone decides.
+        self.declare_parameter('walkable_hint_ttl_s', 3.0)
+        self._walkable_hint_ttl_ns = int(float(self.get_parameter('walkable_hint_ttl_s').value) * 1e9)
+        self._walkable_hint = None
+        self._walkable_hint_stamp_ns = None
         self.create_subscription(PointCloud, '/planning/climb_region',
                                  self.climb_region_callback, 10)
+        self.create_subscription(OccupancyGrid, '/planning/walkable_hint',
+                                 self.walkable_hint_callback, 1)
 
         # Capture-speed prior on /planning/speed_cap (tinynav-pilot's path_prior plugin):
         # the operator's local speed (m/s) near the robot, already times the capture-speed
@@ -1212,6 +1228,29 @@ class PlanningNode(Node):
         self._climb_points = np.array(
             [[p.x, p.y] for p in msg.points], dtype=np.float64).reshape(-1, 2)
         self._climb_stamp_ns = self.get_clock().now().nanoseconds
+
+    def walkable_hint_callback(self, msg):
+        self._walkable_hint = msg
+        self._walkable_hint_stamp_ns = self.get_clock().now().nanoseconds
+
+    def _walkable(self, origin, resolution, shape):
+        """The hint's walkable cells moved onto this placement by whole cells, or None
+        when there is no fresh hint at this resolution."""
+        msg = self._walkable_hint
+        if msg is None or not self._signal_fresh(self._walkable_hint_stamp_ns, self._walkable_hint_ttl_ns):
+            return None
+        info = msg.info
+        if abs(info.resolution - resolution) > 1e-6:
+            return None
+        cells = np.asarray(msg.data, dtype=np.int8).reshape((info.height, info.width), order='F') == 0
+        di = int(round((info.origin.position.x - origin[0]) / resolution))
+        dj = int(round((info.origin.position.y - origin[1]) / resolution))
+        out = np.zeros(shape, dtype=bool)
+        i0, j0 = max(0, di), max(0, dj)
+        i1, j1 = min(shape[0], di + cells.shape[0]), min(shape[1], dj + cells.shape[1])
+        if i0 < i1 and j0 < j1:
+            out[i0:i1, j0:j1] = cells[i0 - di:i1 - di, j0 - dj:j1 - dj]
+        return out
 
     def _climb_region(self, origin, resolution, shape):
         """The cells within climb_region_radius_m of a climb point, or None when there is
@@ -1505,6 +1544,7 @@ class PlanningNode(Node):
             self.occupancy_grid, self.origin, self.resolution,
             robot_z=T[2, 3], config=self.obstacle_config, climb_region=climb_region,
             step_m=self._climb_step_m,
+            walkable=self._walkable(self.origin, self.resolution, self.occupancy_grid.shape[:2]),
         )
         ESDF_map = distance_transform_edt(~obstacle_mask).astype(np.float32) * self.resolution
         return climb_region, obstacle_mask, ESDF_map
