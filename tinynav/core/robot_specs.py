@@ -102,6 +102,9 @@ class RobotConfig:
     #: The slowest turn in place, where the gait needs more than min_angular_vel to
     #: take a step at all (`FREE_GAIT_FLOORS`); 0 is no floor beyond it.
     min_spin_vel: float = 0.0
+    #: The slowest reverse the chassis executes (m/s); cmd_vel_control raises a slower
+    #: one (the planner's careful reverse) to it. 0 is no floor.
+    min_reverse_vel: float = 0.0
     #: How fast pilot turns in place to a heading (rad/s): its lookat_turn -- an
     #: arrival's face, the turn server, the dock's alignment. 0.35 is what it ran for
     #: every model; lookat_turn's lead and pulse are tuned to it.
@@ -251,6 +254,8 @@ AS2W_CONFIG = replace(
     # Origin ~0.39 m up ([SPEC] 0.521 less [ROS]'s shell top 0.135) + [CAD] 0.178 =
     # 0.57 m camera height -> -0.50. No documented height.
     obstacle=ObstacleConfig(robot_z_bottom=-0.50),
+    # Measured: -0.10 and -0.15 m/s do not move it (docs/gotchas.md).
+    min_reverse_vel=0.2,
 )
 
 B2_CONFIG = RobotConfig(

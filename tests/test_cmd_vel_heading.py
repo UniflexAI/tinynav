@@ -26,6 +26,7 @@ import os
 import tempfile
 import time
 import unittest
+from dataclasses import replace
 
 import numpy as np
 import rclpy
@@ -351,6 +352,13 @@ class ReverseSpeedTest(_NodeCase):
         self.assertAlmostEqual(fast, -n.max_reverse_speed, places=3)
         self.assertLess(slow, 0.0)
         self.assertGreater(slow, fast + 0.05)
+
+    def test_a_reverse_below_the_chassis_floor_is_raised_to_it(self):
+        n = self.node
+        per_pose = n.planner_dt * n.path_pose_stride
+        n.robot = replace(n.robot, min_reverse_vel=0.2)
+        self.assertAlmostEqual(self._reverse(0.15 * per_pose), -0.2, places=3)
+        self.assertAlmostEqual(self._reverse(0.3 * per_pose), -0.3, places=3)
 
 
 if __name__ == '__main__':
