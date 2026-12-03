@@ -4,6 +4,7 @@ import logging
 import os
 import shelve
 import shutil
+import sys
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -74,6 +75,39 @@ class BuildMapArgs:
     # export, bundle adjustment and clean_keyframes do. Off unless TINYNAV_MAP_SAVE_RGB=1, for a
     # rig whose launcher passes no flag but keeps its maps' RGB.
     save_rgb: bool = os.environ.get("TINYNAV_MAP_SAVE_RGB", "0") == "1"
+
+
+#: The intrinsics the build reads (the Looper bridge republishes the left camera's here).
+CAMERA_INFO_TOPIC = '/camera/camera/infra2/camera_info'
+
+
+class MapBuildError(RuntimeError):
+    """What the replay gathered cannot make a map; the message says why. The process then
+    exits 2 with that message as its last ERROR line, and saves nothing."""
+
+
+def check_buildable(K, keyframes: int) -> None:
+    """Raise `MapBuildError` when there is nothing to save: no intrinsics, or no keyframe."""
+    if K is None:
+        raise MapBuildError(
+            f"no camera intrinsics: no CameraInfo reached {CAMERA_INFO_TOPIC} "
+            "(does the bag record the camera's camera_info?) -- nothing was saved")
+    if keyframes == 0:
+        raise MapBuildError(
+            "0 keyframes: no keyframe image, odometry, depth and colour frame lined up "
+            "(does the bag record the colour stream?) -- nothing was saved")
+
+
+def fsync_tree(root: str) -> None:
+    """fsync every file and directory under `root`: the map is on disk when the build exits
+    0, not in the page cache a power cut empties."""
+    for folder, _, files in os.walk(root):
+        for path in [os.path.join(folder, name) for name in files] + [folder]:
+            fd = os.open(path, os.O_RDONLY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
 
 
 def check_global_frames_ratio(num_frames: int, prev_num_frames: int, frames_ratio: float) -> bool:
@@ -746,7 +780,7 @@ class BuildMapNode(Node):
 
         self.tf_broadcaster = TransformBroadcaster(self)
 
-        self.camera_info_sub = self.create_subscription(CameraInfo, '/camera/camera/infra2/camera_info', self.info_callback, 10)
+        self.camera_info_sub = self.create_subscription(CameraInfo, CAMERA_INFO_TOPIC, self.info_callback, 10)
         self.depth_sub = Subscriber(self, Image, '/slam/keyframe_depth')
         self.keyframe_image_sub = Subscriber(self, Image, '/slam/keyframe_image')
         self.keyframe_odom_sub = Subscriber(self, Odometry, '/slam/keyframe_odom')
@@ -1008,10 +1042,7 @@ class BuildMapNode(Node):
             self.get_logger().info("Mapping data already saved, skipping duplicate save")
             return
 
-        if self.K is None:
-            self.get_logger().info("No camera intrinsics available, skipping save")
-            return
-
+        check_buildable(self.K, len(self.pose_graph_used_pose))
         self.get_logger().info("Saving mapping data...")
 
         # Save continuous poses
@@ -1076,6 +1107,8 @@ class BuildMapNode(Node):
             np.save(f"{self.map_save_path}/occupancy_meta.npy", occupancy_meta)
             np.save(f"{self.map_save_path}/sdf_map.npy", sdf_map)
             cv2.imwrite(f"{self.map_save_path}/occupancy_2d_image.png", occupancy_2d_image)
+        with self.stage_timer.timed("fsync"):
+            fsync_tree(self.map_save_path)
 
         self._save_completed = True
         self.get_logger().info("Full mapping data saved successfully")
@@ -1224,4 +1257,8 @@ if __name__ == '__main__':
     while rclpy.ok() and player_node.play_next():
         exec_.spin_once(timeout_sec=0.001)
     player_node._publish_percent(100.0)
-    map_node.save_mapping()
+    try:
+        map_node.save_mapping()
+    except MapBuildError as e:
+        map_node.get_logger().error(f"Map build failed: {e}")
+        sys.exit(2)

@@ -60,6 +60,9 @@ def train_vocabulary_streaming(
 
     Returns:
         centres: (vocab_size, C) L2-normalised cluster centres.
+
+    Raises:
+        ValueError: the iterator yields no tokens (a map with no keyframe).
     """
     rng = np.random.default_rng(seed)
     centres = None
@@ -95,6 +98,8 @@ def train_vocabulary_streaming(
                 apply_batch(batch)
         if pending_count > 0:
             apply_batch(np.concatenate(pending, axis=0))
+        if centres is None:
+            raise ValueError("no keyframes: no patch tokens to train the VLAD vocabulary on")
         logger.info(f"VLAD streaming online k-means epoch {epoch + 1}/{epochs}")
 
     return _l2_normalize_rows(centres).astype(np.float32)

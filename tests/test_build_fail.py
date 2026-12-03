@@ -1,0 +1,49 @@
+"""A build that cannot make a map says why and saves nothing, rather than exiting 0 with an
+empty map (no camera_info in the bag) or dying in VLAD on a TypeError (no colour stream)."""
+import os
+
+import numpy as np
+import pytest
+
+from tinynav.core.build_map_node import MapBuildError, check_buildable, fsync_tree
+from tinynav.core.vlad import train_vocabulary_streaming
+
+
+def test_no_intrinsics_is_a_failure_that_names_the_camera_info():
+    with pytest.raises(MapBuildError, match="no camera intrinsics.*camera_info"):
+        check_buildable(None, 0)
+
+
+def test_no_keyframe_is_a_failure_that_names_the_colour_stream():
+    with pytest.raises(MapBuildError, match="0 keyframes.*colour"):
+        check_buildable(np.eye(3), 0)
+
+
+def test_intrinsics_and_a_keyframe_build():
+    check_buildable(np.eye(3), 1)
+
+
+def test_vlad_with_no_keyframe_says_so():
+    with pytest.raises(ValueError, match="no keyframes"):
+        train_vocabulary_streaming(lambda: iter(()))
+
+
+def test_vlad_still_trains_on_tokens():
+    rng = np.random.default_rng(0)
+    frames = [rng.standard_normal((64, 8)).astype(np.float32) for _ in range(3)]
+    centres = train_vocabulary_streaming(lambda: iter(frames), vocab_size=4, epochs=2)
+    assert centres.shape == (4, 8)
+    assert np.allclose(np.linalg.norm(centres, axis=1), 1.0, atol=1e-5)
+
+
+def test_fsync_tree_syncs_every_file_and_directory(tmp_path, monkeypatch):
+    (tmp_path / "infra1_images_db").mkdir()
+    for name in ("poses.npy", "features.db", "infra1_images_db/video.mp4"):
+        (tmp_path / name).write_bytes(b"x")
+    synced = []
+    real_fsync = os.fsync
+    monkeypatch.setattr(os, "fsync", lambda fd: synced.append(os.readlink(f"/proc/self/fd/{fd}"))
+                        or real_fsync(fd))
+    fsync_tree(str(tmp_path))
+    want = ["poses.npy", "features.db", "infra1_images_db/video.mp4", "infra1_images_db", ""]
+    assert sorted(synced) == sorted(os.path.normpath(tmp_path / p) for p in want)
