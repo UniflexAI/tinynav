@@ -78,6 +78,8 @@ $(foreach e,$(LFS_POINTER_ENGINES),$(warning $(e:_$(ARCH).plan=.onnx) is a git-l
 ENGINES := $(filter-out $(LFS_POINTER_ENGINES),$(ENGINES))
 
 .PHONY: flexglue help all dinov2 superpoint lightglue retinify foundation_stereo siglip yoloe26n_seg clean FORCE
+# A bare `make` is the help, also while $(SMALL_PLANS) below names a plan (its rule comes first).
+.DEFAULT_GOAL := help
 
 $(SMALL_PLANS): FORCE
 

@@ -56,6 +56,28 @@ def test_a_kept_copy_keeps_the_old_bytes_when_the_file_is_replaced(tmp_path):
     assert _leftovers(tmp_path) == []
 
 
+def test_two_writers_never_share_a_temporary(tmp_path):
+    """Two path editor callbacks saving at once: each file whole, whichever is last."""
+    import threading
+    path = tmp_path / 'sdf_map.npy'
+    arrays = [np.full(200_000, v, np.float32) for v in (1, 2)]
+    threads = [threading.Thread(target=atomic_write.save_npy, args=(path, a)) for a in arrays]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    got = np.load(path)
+    assert any(np.array_equal(got, a) for a in arrays) and _leftovers(tmp_path) == []
+
+
+def test_a_rewrite_keeps_the_files_mode(tmp_path):
+    path = tmp_path / 'paths.json'
+    atomic_write.write_json(path, {})
+    os.chmod(path, 0o600)
+    atomic_write.write_json(path, {'v': 1})
+    assert (path.stat().st_mode & 0o777) == 0o600
+
+
 def test_a_failed_write_removes_its_temporary(tmp_path, monkeypatch):
     path = tmp_path / 'meta.json'
     atomic_write.write_json(path, {'v': 1})
@@ -151,6 +173,15 @@ def test_a_failed_build_leaves_no_plan_under_its_name(models):
     assert _make(folder, FAKE_FAIL='1').returncode != 0
     assert not plan.exists()
     assert _make(folder).returncode == 0 and plan.stat().st_size == 200000
+
+
+def test_a_bare_make_is_the_help_even_with_a_plan_to_rebuild(models):
+    folder, plan = models
+    plan.write_bytes(b'')
+    out = subprocess.run(['make', '-C', str(folder), f'TRTEXEC={folder}/trtexec'],
+                         capture_output=True, text=True)
+    assert out.returncode == 0 and 'Show this help' in out.stdout
+    assert plan.stat().st_size == 0, 'a bare make built a plan'
 
 
 def test_an_empty_plan_is_built_again(models):
