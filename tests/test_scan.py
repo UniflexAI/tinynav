@@ -21,6 +21,7 @@ from scipy.ndimage import binary_dilation, distance_transform_edt
 
 from nav_msgs.msg import Odometry, Path
 from geometry_msgs.msg import PoseStamped
+from std_msgs.msg import Float32, Header
 
 from tinynav.core import planning_node as pn
 from tinynav.platforms.cmd_vel_control import SCAN_SPIN_ACC, CmdVelControlNode
@@ -958,6 +959,22 @@ class ReliefTest(unittest.TestCase):
 
 
 
+class ScanSpeedTest(unittest.TestCase):
+    """scan_speed: the speed SCAN plans at under pilot's path_prior speed cap."""
+
+    def test_no_cap_is_traj_max_vel(self):
+        for cap in (None, float('inf'), float('nan')):
+            self.assertEqual(pn.scan_speed(cap), ROBOT_CONFIG.traj_max_vel, cap)
+
+    def test_a_cap_is_held_between_the_walking_floor_and_max_linear_vel(self):
+        between = (ROBOT_CONFIG.traj_max_vel + ROBOT_CONFIG.max_linear_vel) / 2
+        self.assertEqual(pn.scan_speed(0.35), 0.35)
+        self.assertEqual(pn.scan_speed(between), between)       # over traj_max_vel
+        self.assertEqual(pn.scan_speed(0.01), ROBOT_CONFIG.min_linear_vel)
+        self.assertEqual(pn.scan_speed(0.0), ROBOT_CONFIG.min_linear_vel)
+        self.assertEqual(pn.scan_speed(5.0), ROBOT_CONFIG.max_linear_vel)
+
+
 @unittest.skipUnless(sb is not None, 'tinynav_scan_bind is not built')
 class NodeTest(unittest.TestCase):
     @classmethod
@@ -1060,6 +1077,107 @@ class NodeTest(unittest.TestCase):
         (dense,), = [sent]
         xy = np.array([[q.pose.position.x, q.pose.position.y] for q in dense.poses])
         np.testing.assert_allclose(xy, [[0.3, 0.0]] * len(xy), atol=1e-9)
+
+    def _cap(self, speed, age_s=0.0):
+        """/planning/speed_cap as path_prior sends it, a float32, `age_s` (s) ago."""
+        self.n.speed_cap_callback(Float32(data=float(np.float32(speed))))
+        self.n._speed_cap_stamp_ns -= int(age_s * 1e9)
+
+    def _planned(self, mask, target):
+        """(params, the local target's velocity) of each plan a frame from the origin facing +x
+        makes to `target`, and what the frame said."""
+        calls = []
+
+        def plan(*a, **k):
+            calls.append((a[12], np.asarray(a[8], float)))
+            return sb.plan(*a, **k)
+        self.n._scan, self.n._scan_traj = _bind(plan=plan), None
+        said = self._frame(mask, [0.0, 0.0], 0.0, target, 100.0)[2]
+        return calls, said
+
+    def test_a_fresh_speed_cap_is_the_speed_scan_plans_at(self):
+        """pilot's path_prior speed cap (the capture speed times the map's gain) is the speed
+        SCAN plans at, the local target's speed and the trajectory's limit. Without one, or a
+        stale one, SCAN_PARAMS as they are."""
+        mask = np.zeros(SHAPE, bool)
+        for cap, age, want in ((None, 0.0, ROBOT_CONFIG.traj_max_vel), (0.3, 0.0, 0.3),
+                               (0.3, 3.0, ROBOT_CONFIG.traj_max_vel)):
+            if cap is not None:
+                self._cap(cap, age)
+            calls, said = self._planned(mask, [3.0, 0.0])
+            self.assertTrue(said.startswith('plan'), (cap, said))
+            traj = self.n._scan_traj
+            self.assertAlmostEqual(traj['max_vel'], want, places=6, msg=cap)
+            for params, goal_v in calls:
+                self.assertEqual(params, dict(pn.SCAN_PARAMS, max_vel=traj['max_vel']), cap)
+                self.assertAlmostEqual(float(np.hypot(*goal_v)), want, places=6, msg=cap)
+            v = sb.evaluate(traj['ctrl'], traj['ts'], np.linspace(0.0, traj['duration'], 100))[1]
+            self.assertLess(np.hypot(*v.T).max(), want * (1 + pn.SCAN_PARAMS['feasibility_tolerance']) + 0.05, cap)
+
+    def test_a_speed_cap_that_moves_off_the_planned_speed_plans_again(self):
+        mask = _corridor()
+        self._frame(mask, [0.0, 0.0], 0.0, [2.2, 0.0], 100.0)
+        t = 100.0
+        for cap, said in ((ROBOT_CONFIG.traj_max_vel - pn.SCAN_SPEED_REPLAN_MPS / 2, 'commit'),
+                          (0.3, 'plan')):
+            self._cap(cap)
+            traj = self.n._scan_traj
+            t += 0.1
+            here = sb.evaluate(traj['ctrl'], traj['ts'], np.array([t - traj['now'] + traj['t']]))[0][0]
+            got = self._frame(mask, here, 0.0, [2.2, 0.0], t)[2]
+            self.assertTrue(got.startswith(said), (cap, got))
+        self.assertAlmostEqual(self.n._scan_traj['max_vel'], 0.3, places=6)
+
+    def test_a_driven_trajectory_is_held_to_a_lower_cap_while_no_plan_at_it_is_found(self):
+        mask = _corridor()
+        self._frame(mask, [0.0, 0.0], 0.0, [2.2, 0.0], 100.0)
+        traj = self.n._scan_traj
+        here = sb.evaluate(traj['ctrl'], traj['ts'], np.array([0.1]))[0][0]
+        self.n._scan = _bind(plan=lambda *a, **k: dict(ok=False, reason='no'))
+        self._cap(0.3)
+        said = self._frame(mask, here, 0.0, [2.2, 0.0], 100.1)[2]
+        self.assertTrue(said.startswith('kept'), said)
+        self.assertIs(self.n._scan_traj, traj)
+        self.assertAlmostEqual(self.n._scan_dense_vel, 0.3, places=6)
+
+    def test_the_escapes_forward_moves_go_no_faster_than_the_cap(self):
+        v_fwd = []
+
+        def smooth(*a, **k):
+            v_fwd.append(k['v_fwd'])
+            return dict(ok=False, why='no', ms=0.0, iters=0, duration=0.0, rung='')
+        self.n._scan = _bind(escape_smooth=smooth)
+        for cap, want in ((None, ROBOT_CONFIG.traj_max_vel), (0.3, 0.3), (5.0, ROBOT_CONFIG.traj_max_vel)):
+            if cap is not None:
+                self._cap(cap)
+            self.n._escape_smooth_rows(np.zeros((2, 3)), ['forward'], 0.0, None, None, 10.0)
+            self.assertAlmostEqual(v_fwd[-1], want, places=6, msg=cap)
+
+    def test_a_start_from_rest_sets_off_no_faster_than_the_speed_planned_at(self):
+        nose = (np.zeros(3), 0.0, np.array([2.0, 0.0]), np.array([3.0, 0.0, 0.0]))
+        with mock.patch.object(pn, 'ROBOT_CONFIG', dataclasses.replace(
+                ROBOT_CONFIG, scan_start_along_heading=True, scan_start_speed=0.3)):
+            np.testing.assert_allclose(self.n._scan_start_state(*nose)[0], [0.3, 0.0])
+            np.testing.assert_allclose(self.n._scan_start_state(*nose, 0.25)[0], [0.25, 0.0])
+
+    def test_the_controller_is_told_the_speed_the_trajectory_driven_was_planned_at(self):
+        sent = []
+        self.n.scan_max_vel_pub = type('P', (), {'publish': lambda _s, m: sent.append(m.data)})()
+        mask = np.zeros(SHAPE, bool)
+        T = np.eye(4)
+        T[:3, 3] = [ROBOT_CONFIG.camera_fwd, 0.0, 0.0]
+        header = Header()
+        header.stamp.sec = 100
+        for cap, blocked, want in ((0.4, False, 0.4), (0.4, True, ROBOT_CONFIG.traj_max_vel),
+                                   (None, False, ROBOT_CONFIG.traj_max_vel)):
+            self.n._speed_cap_stamp_ns = None
+            if cap is not None:
+                self._cap(cap)
+            self.n._scan_traj = None
+            self.n._scan_frame(header, T, np.zeros(3), mask, self._body([0.0, 0.0], 0.0),
+                               np.array([3.0, 0.0, 0.0]), blocked, 1e3, False, 2 if blocked else 0,
+                               self._esdf(mask, [0.0, 0.0], 0.0))
+            self.assertAlmostEqual(sent[-1], want, places=6, msg=(cap, blocked))
 
     def test_a_corridor_a_little_wider_than_the_body_and_its_clearance_is_planned_through(self):
         # Walls 0.03 m further off each side than the footprint's clearance: the circles,
@@ -2424,6 +2542,19 @@ class TrackTest(unittest.TestCase):
         self.assertAlmostEqual(self.c._gentle(self.c._track_dense(0.1), 0.1).linear.x, 0.3)
         self.c._brake = (0.3, time.monotonic() - 1.0)                            # stale
         self.assertGreater(self.c._gentle(self.c._track_dense(0.1), 0.1).linear.x, 0.5)
+
+    def test_it_holds_its_forward_speed_to_the_speed_the_trajectory_was_planned_at(self):
+        """planning_node sends the speed each trajectory was planned at (the map's speed cap,
+        or traj_max_vel): a lower one slows the robot, a higher one lets it past traj_max_vel,
+        never past max_linear_vel."""
+        self._robot(0.0, 0.0, 0.0)
+        fast = [[0.12 * k, 0.0] for k in range(31)]                              # 1.2 m/s along x
+        for sent, want in ((None, ROBOT_CONFIG.traj_max_vel), (0.3, 0.3), (0.95, 0.95),
+                           (5.0, ROBOT_CONFIG.max_linear_vel)):
+            if sent is not None:
+                self.c._on_scan_max_vel(Float32(data=sent))
+            self._dense(fast, [0.0] * 31)
+            self.assertAlmostEqual(self.c._track_dense(0.1).linear.x, want, places=6, msg=sent)
 
     def test_a_brake_under_the_chassis_floor_stands_it(self):
         self._robot(0.0, 0.0, 0.0)

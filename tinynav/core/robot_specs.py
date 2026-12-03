@@ -110,8 +110,8 @@ class RobotConfig:
     max_angular_vel: float = 0.75
     #: The open-space forward speed with no capture-speed prior (m/s), at most
     #: max_linear_vel: what pilot's nav_node.driver caps a prior-less leg at
-    #: (`robot.open_speed`). SCAN plans at traj_max_vel, which a model that raises this
-    #: raises with it.
+    #: (`robot.open_speed`). SCAN plans at traj_max_vel with no prior, which a model that
+    #: raises this raises with it.
     open_linear_vel: float = 0.6
     #: How fast cmd_vel_control lets the commanded linear speed grow (m/s^2), and so
     #: what planning's controller model (controller_drive) ramps at. Per model: a
@@ -129,6 +129,7 @@ class RobotConfig:
     #: The local trajectory's limits (SCAN's, and the controller tracking it):
     #: its speed and acceleration (m/s, m/s^2), and the sideways speed (m/s) the controller
     #: may command to hold it. Measured on no robot yet: the operator's call, 2026-11-11.
+    #: A map's speed cap replaces the speed (planning_node.scan_speed).
     traj_max_vel: float = 0.6
     traj_max_acc: float = 0.6
     max_lateral_vel: float = 0.3

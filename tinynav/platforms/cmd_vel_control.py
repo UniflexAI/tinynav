@@ -32,6 +32,9 @@ SCAN_SPIN_ACC = 2.0
 #: closed_loop_controller's position gain (1/s): the trajectory's velocity plus this times the
 #: position error is the speed asked for. planning_node models it (_scan_executed).
 SCAN_KP_POS = 0.8
+#: The speed (m/s) planning_node planned the dense trajectory at (scan_speed), sent just before
+#: each one: _track_dense's forward limit once that trajectory is taken, traj_max_vel until then.
+SCAN_MAX_VEL_TOPIC = '/planning/scan_max_vel'
 #: How fast (m/s^2) the commanded forward and sideways speeds may grow (_gentle; the 1 s
 #: path's forward speed too): the model's max_linear_acc. planning_node models it
 #: (_scan_executed).
@@ -196,11 +199,13 @@ class CmdVelControlNode(Node):
         #: What the last _track_dense tracked from, for the `[track]` line (_say_track).
         self._tracked = None
         #: closed_loop_controller's gains and limits (SCAN advanced_param.xml): the position gain,
-        #: the yaw ones above, the forward and lateral speed limits (m/s; the robot's), and how
-        #: near the end (m) it stops.
+        #: the yaw ones above, the forward speed limit (m/s; the driven trajectory's,
+        #: SCAN_MAX_VEL_TOPIC) and the lateral one (the robot's), and how near the end (m) it stops.
         self.scan_kp_pos, self.scan_kp_yaw = SCAN_KP_POS, SCAN_KP_YAW
         self.scan_heading_threshold = SCAN_HEADING_THRESHOLD
         self.scan_max_vx, self.scan_max_vy = self.robot.traj_max_vel, self.robot.max_lateral_vel
+        self._next_max_vx = self.scan_max_vx
+        self.create_subscription(Float32, SCAN_MAX_VEL_TOPIC, self._on_scan_max_vel, 10)
         self.scan_max_vyaw = min(SCAN_MAX_VYAW, self.robot.max_angular_vel)
         self.scan_finish_dist = 0.15
         self.T_robot_to_camera = np.array([
@@ -312,6 +317,9 @@ class CmdVelControlNode(Node):
         return (np.array([t.x, t.y, t.z])
                 - R.from_quat([q.x, q.y, q.z, q.w]).as_matrix() @ self.robot.cam_offset_3d)[:2]
 
+    def _on_scan_max_vel(self, msg):
+        self._next_max_vx = min(float(msg.data), self.max_forward_speed)
+
     def _on_dense(self, msg):
         # Planned from the VIO's pose: while that is not trusted, the one held is driven.
         if not msg.poses or not self.vio_check.trusted:
@@ -323,6 +331,7 @@ class CmdVelControlNode(Node):
             fwd = R.from_quat([o.x, o.y, o.z, o.w]).as_matrix()[:, 2]
             heads.append(float(np.arctan2(fwd[1], fwd[0])))
         self.dense = (xy, np.array(heads), time.monotonic())
+        self.scan_max_vx = self._next_max_vx
         self._denses = [d for d in self._denses if d[2] >= self.dense[2] - 1.0] + [self.dense]
         self.exec_time = 0.0
 

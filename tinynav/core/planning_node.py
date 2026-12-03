@@ -54,7 +54,8 @@ from tinynav.core.robot_specs import (ROBOT_CONFIG, ObstacleConfig, FLOOR_CLEARA
                                       FOOTPRINT_SCALE_TOPIC, FOOTPRINT_SCALE_IN_USE_TOPIC,
                                       FOOTPRINT_TOPIC)
 from tinynav.platforms.cmd_vel_control import (SCAN_HEADING_THRESHOLD, SCAN_KP_POS, SCAN_KP_YAW,
-                                               SCAN_MAX_LINEAR_ACC, SCAN_MAX_VYAW, SCAN_SPIN_ACC)
+                                               SCAN_MAX_LINEAR_ACC, SCAN_MAX_VEL_TOPIC, SCAN_MAX_VYAW,
+                                               SCAN_SPIN_ACC)
 
 # === Helper functions ===
 @njit(cache=True, nogil=True)
@@ -476,6 +477,22 @@ def circles_across(front, rear, half_w):
 SCAN_CIRCLE_MARGIN_M = scan_circle_margin(ROBOT_CONFIG.circles()[1],
                                           circles_across(*ROBOT_CONFIG.collision_footprint()))
 SCAN_FOOT_CLEARANCE_M = ROBOT_CONFIG.scan_side_clearance if SCAN_UNDILATED else 0.0
+#: A trajectory planned at a speed this far (m/s) off scan_speed's now is planned again; one
+#: under way is held to the lower of the two meanwhile. The escape's smoothed forward moves go
+#: no faster than scan_speed either; its other moves keep SCAN_SPOT_SPEED.
+SCAN_SPEED_REPLAN_MPS = 0.1
+
+
+def scan_speed(cap):
+    """The speed (m/s) SCAN plans at, and cmd_vel_control holds the trajectory to
+    (SCAN_MAX_VEL_TOPIC), under /planning/speed_cap `cap` (m/s; None when not fresh): SCAN_PARAMS'
+    max_vel when it is not a finite number, else it held between the walking floor
+    (min_linear_vel) and max_linear_vel."""
+    if cap is None or not np.isfinite(cap):
+        return SCAN_PARAMS['max_vel']
+    return min(max(cap, ROBOT_CONFIG.min_linear_vel), ROBOT_CONFIG.max_linear_vel)
+
+
 #: How the planner drives it (SCAN's FSM): planned again once the robot is SCAN_REPLAN_M (m) from
 #: where the trajectory started (fsm/thresh_replan) and not within SCAN_NO_REPLAN_M (m) of its
 #: end (thresh_no_replan), when it no longer passes the checks or ends, and -- this node
@@ -485,7 +502,7 @@ SCAN_FOOT_CLEARANCE_M = ROBOT_CONFIG.scan_side_clearance if SCAN_UNDILATED else 
 #: target is SCAN_HORIZON_M (m) along the route (planning_horizon), no further along it than the
 #: local grid less SCAN_EDGE_M (m) reaches -- a B2's circles reach 0.73 m ahead of its centre, and
 #: off the grid is occupied --; the route's end, when occupied, is moved back along it. Planned with a fixed speed
-#: limit, SCAN_PARAMS' max_vel, as SCAN is: no stopping law. A failed plan is tried again from
+#: limit, scan_speed, as SCAN is: no stopping law. A failed plan is tried again from
 #: reach's A* way as the first guess, then from random ones, SCAN_RANDOM_TRIES tries in all. It is published dense, every traj_dt
 #: (/planning/trajectory_dense), for cmd_vel_control to track as SCAN's closed-loop controller
 #: does, each pose facing where it will be SCAN_LOOK_S on (its estimateDesiredYaw); while
@@ -1145,8 +1162,14 @@ class PlanningNode(Node):
         self._stuck_dump_dir = str(self.get_parameter('stuck_dump_dir').value)
         # What cmd_vel_control said last about turning in place first: (frozen, monotonic s).
         self._scan_frozen = (False, 0.0)
-        self._scan_dense = None
+        self._drive(None)
         self.dense_pub = self.create_publisher(Path, '/planning/trajectory_dense', 10)
+        self.scan_max_vel_pub = self.create_publisher(Float32, SCAN_MAX_VEL_TOPIC, 10)
+        # path_prior sends an unchanged cap again every second.
+        self.declare_parameter('speed_cap_ttl_s', 2.0)
+        self._speed_cap_ttl_ns = int(float(self.get_parameter('speed_cap_ttl_s').value) * 1e9)
+        self._speed_cap, self._speed_cap_stamp_ns = None, None
+        self.create_subscription(Float32, '/planning/speed_cap', self.speed_cap_callback, 10)
         self.create_subscription(Bool, '/planning/execution_frozen',
                                  lambda m: setattr(self, '_scan_frozen', (bool(m.data), time.monotonic())), 10)
         from vision_msgs.msg import Detection2DArray
@@ -1268,6 +1291,19 @@ class PlanningNode(Node):
     def stop_pose_callback(self, msg):
         self._stop_xy = np.array([msg.pose.pose.position.x, msg.pose.pose.position.y])
         self._stop_stamp_ns = self.get_clock().now().nanoseconds
+
+    def speed_cap_callback(self, msg):
+        self._speed_cap = float(msg.data)
+        self._speed_cap_stamp_ns = self.get_clock().now().nanoseconds
+
+    def _scan_speed(self):
+        fresh = self._signal_fresh(self._speed_cap_stamp_ns, self._speed_cap_ttl_ns)
+        return scan_speed(self._speed_cap if fresh else None)
+
+    def _drive(self, rows, max_vel=SCAN_PARAMS['max_vel']):
+        """Send `rows` (1, S, 7) as the dense trajectory, held to `max_vel` (m/s), the speed
+        they were planned at."""
+        self._scan_dense, self._scan_dense_vel = rows, max_vel
 
     def strict_follow_callback(self, msg):
         self._strict_follow = bool(msg.data)
@@ -1551,7 +1587,7 @@ class PlanningNode(Node):
             self._scan_traj = self._scan_back = None
             # Standing is what the controller tracks too: the last frame's dense trajectory
             # sent again would keep it driving that one.
-            self._scan_dense = row
+            self._drive(row)
         else:
             with Timer(text="[scan] Elapsed time: {milliseconds:.0f} ms"):
                 row, p, said, stopped = self._plan_scan(init_p, theta0, obstacle_mask, body, target, n, now,
@@ -1582,6 +1618,7 @@ class PlanningNode(Node):
         })))
         self.publish_selected_path(row, [0], header)
         if self._scan_dense is not None:
+            self.scan_max_vel_pub.publish(Float32(data=float(self._scan_dense_vel)))
             self._dense_msg = path_of(self._scan_dense[0], header, getattr(self, '_dense_msg', None))
             self.dense_pub.publish(self._dense_msg)
 
@@ -1610,14 +1647,15 @@ class PlanningNode(Node):
         turn = float(np.arctan2(np.sin(heads[0] - theta0), np.cos(heads[0] - theta0)))
         return rows, turn, dense
 
-    def _scan_executed(self, row, theta0, init_p, v0=(0.0, 0.0)):
+    def _scan_executed(self, row, theta0, init_p, v0=(0.0, 0.0), max_vel=SCAN_PARAMS['max_vel']):
         """The pose rows `row` (1, S, 7) as cmd_vel_control drives them from the robot's pose
         `init_p` facing `theta0`, moving at the body-frame speed `v0` (forward, left; m/s) and not
         turning (controller_drive): each traj_dt it turns toward the row's heading by SCAN_KP_YAW
         times the error, at most its yaw-rate limit, past SCAN_HEADING_THRESHOLD where it stands
         with the row's clock stood; else it is asked for the row's velocity plus SCAN_KP_POS times
-        the position error, and _gentle ramps the speeds and steps the less sideways the faster
-        it turns. (1, S', 7), S' at most 3 S.
+        the position error, at most `max_vel` (m/s, the speed the rows were planned at), and
+        _gentle ramps the speeds and steps the less sideways the faster it turns. (1, S', 7), S'
+        at most 3 S.
 
         **The body is where the controller puts it, not where the rows face.** A trajectory
         that bends faster than the robot can turn leaves its heading behind, and the controller
@@ -1626,18 +1664,19 @@ class PlanningNode(Node):
         out_p, out_h = controller_drive(
             np.ascontiguousarray(row[0, :, :2]), np.ascontiguousarray(heading_of_pose7(row[0].T)),
             np.array(init_p[:2], dtype=float), float(theta0), np.array(v0, dtype=float), SCAN_KP_YAW, SCAN_KP_POS,
-            SCAN_HEADING_THRESHOLD, min(SCAN_MAX_VYAW, ROBOT_CONFIG.max_angular_vel), ROBOT_CONFIG.traj_max_vel,
+            SCAN_HEADING_THRESHOLD, min(SCAN_MAX_VYAW, ROBOT_CONFIG.max_angular_vel), float(max_vel),
             ROBOT_CONFIG.max_lateral_vel, SCAN_MAX_LINEAR_ACC, SCAN_SPIN_ACC, self._traj_dt)
         return pose7_from(out_p, out_h, row[0, 0, 2])[None]
 
-    def _scan_refusal(self, row, turn, init_p, theta0, grid, unseen):
+    def _scan_refusal(self, row, turn, init_p, theta0, grid, unseen, max_vel=SCAN_PARAMS['max_vel']):
         """What refuses the pose rows `row` (1, S, 7) -- 'turn collides' or 'turn movers' for the
         turn in place by `turn` (rad) when it is over SCAN_TURN_CHECK_RAD; 'collides', 'unseen' or
-        'movers' for the rows as they face and as the controller drives them (_scan_executed) --
-        or None; and the rows' params. The circles are held to _gate_margin() on `grid`, the
-        signed distance off the obstacles with the body's cells taken out and never relieved
-        (_scan_relief is the planner's), and to the seen rule on `unseen` (distance_to_unseen)
-        where they move other than forward (tinynav_scan_bind.rows_clear)."""
+        'movers' for the rows as they face and as the controller drives them (_scan_executed, at
+        most `max_vel`, the speed they were planned at) -- or None; and the rows' params. The
+        circles are held to _gate_margin() on `grid`, the signed distance off the obstacles with
+        the body's cells taken out and never relieved (_scan_relief is the planner's), and to the
+        seen rule on `unseen` (distance_to_unseen) where they move other than forward
+        (tinynav_scan_bind.rows_clear)."""
         d = row[0, 1, :2] - row[0, 0, :2]
         fwd = np.array([np.cos(theta0), np.sin(theta0)])
         h = np.unwrap(heading_of_pose7(row[0, :2].T))
@@ -1668,7 +1707,7 @@ class PlanningNode(Node):
             faced = row.copy()
             faced[0, 0] = pose7_from(row[0, :1, :2], [theta0 + turn], row[0, 0, 2])[0]
             v0 = np.zeros(2)
-        driven = self._scan_executed(faced, theta0, init_p, v0)
+        driven = self._scan_executed(faced, theta0, init_p, v0, max_vel)
         for rows in (faced, driven):
             refusal = why(rows)
             if refusal:
@@ -1812,7 +1851,7 @@ class PlanningNode(Node):
         episode['aim_moves'] += aim
         self._scan_back, self._scan_still = (now, rows, what), None
         rest = _hold_to(rows, n)[:, :n]
-        self._scan_dense = rest
+        self._drive(rest)
         return rest, self._scan_refusal(rest, 0.0, init_p, theta0, grid, unseen)[1], what, False
 
     def _escape_step(self, init_p, theta0, goal, grid, unseen, way_grid, now, n, step_one):
@@ -1932,7 +1971,7 @@ class PlanningNode(Node):
         self._scan_back, self._scan_still = (now, rows, what), None
         self._escape_said = 'look' if what.startswith('look') else 'drive'
         rest = _hold_to(rows, n)[:, :n]
-        self._scan_dense = rest
+        self._drive(rest)
         return rest, self._scan_refusal(rest, 0.0, init_p, theta0, grid, unseen)[1], what, False
 
     def _escape_smooth_rows(self, poses, moves, z, grid, unseen, budget_ms):
@@ -1944,8 +1983,8 @@ class PlanningNode(Node):
         circ, circ_r = self._circles
         out = self._scan.escape_smooth(
             grid, unseen, float(self.origin[0]), float(self.origin[1]), self.resolution, poses, list(moves), circ,
-            circ_r, self._circle_margin(), v_fwd=ROBOT_CONFIG.traj_max_vel, v_back=SCAN_SPOT_SPEED,
-            v_side=SCAN_SPOT_SPEED, acc=ROBOT_CONFIG.traj_max_acc,
+            circ_r, self._circle_margin(), v_fwd=min(ROBOT_CONFIG.traj_max_vel, self._scan_speed()),
+            v_back=SCAN_SPOT_SPEED, v_side=SCAN_SPOT_SPEED, acc=ROBOT_CONFIG.traj_max_acc,
             w_max=min(SCAN_MAX_VYAW, ROBOT_CONFIG.max_angular_vel), lat_max=ROBOT_CONFIG.max_lateral_vel,
             tube=ESCAPE_TUBE_M, dt=self._traj_dt, budget_ms=budget_ms)
         info = dict(ok=bool(out['ok']), why=str(out['why']), ms=round(float(out['ms']), 2), iters=int(out['iters']),
@@ -2068,7 +2107,7 @@ class PlanningNode(Node):
             self._scan_traj, self._scan_still = None, None
             self._scan_back = (now, rows, f'ghost look ({np.degrees(turn):+.0f})')
             rest = _hold_to(rows, n)[:, :n]
-            self._scan_dense = rest
+            self._drive(rest)
             return rest, self._scan_refusal(rest, 0.0, init_p, theta0, gate, unseen)[1], self._scan_back[2], False
         return None
 
@@ -2165,9 +2204,10 @@ class PlanningNode(Node):
         inside = (i >= 0) & (i < sdf.shape[0]) & (j >= 0) & (j < sdf.shape[1])
         return bool(inside.all() and (sdf[i, j] >= circ_r + self._circle_margin()).all())
 
-    def _scan_local_target(self, sdf, init_p, target):
+    def _scan_local_target(self, sdf, init_p, target, max_vel=SCAN_PARAMS['max_vel']):
         """(point, velocity, the route's end) of the local target (getLocalTarget): SCAN_HORIZON_M
-        (or as far as the grid reaches) along the route from the robot's nearest point on it, at SCAN_PARAMS' max_vel along it;
+        (or as far as the grid reaches) along the route from the robot's nearest point on it, at
+        `max_vel` (m/s, the speed planned at) along it;
         the route's end, at rest, when it ends sooner -- moved back along the route to where
         the body is free when occupied (adjustGlobalTargetIfOccupied), None when nowhere is.
         Without a route, `target` stands for it."""
@@ -2185,7 +2225,7 @@ class PlanningNode(Node):
         stop = (back <= s0) | ((lo <= pts) & (pts <= hi)).all(axis=1)
         k = int(np.argmax(stop)) if stop.any() else len(back) - 1
         if back[k] < cum[-1]:
-            return pts[k], dirs[k] * SCAN_PARAMS['max_vel'], False
+            return pts[k], dirs[k] * max_vel, False
         ends = np.arange(cum[-1], s0, -self.resolution)
         for pt, d in zip(*polyline_points(route, ends)):
             if self._scan_free(sdf, pt, np.arctan2(d[1], d[0])):
@@ -2250,13 +2290,13 @@ class PlanningNode(Node):
                 return np.asarray(r['point'], float), r['way'], r.get('turns', [])
         return None
 
-    def _scan_start_state(self, init_p, theta0, goal, target):
+    def _scan_start_state(self, init_p, theta0, goal, target, max_vel=SCAN_PARAMS['max_vel']):
         """(velocity, acceleration, both (2,)) a plan from rest starts with along the body's
         heading `theta0` (SCAN_START_*, the model's scan_start_along_heading and
-        scan_start_speed), or None: off; no local target `goal`; one off the nose by more than
-        SCAN_START_MAX_OFF_RAD -- the controller turns to it first, as it did -- or nearer
-        than SCAN_START_MIN_M; or refused along the nose already for this `target`, until a
-        plan is driven (_scan_along_refused)."""
+        scan_start_speed, at most `max_vel`), or None: off; no local target `goal`; one off the
+        nose by more than SCAN_START_MAX_OFF_RAD -- the controller turns to it first, as it did
+        -- or nearer than SCAN_START_MIN_M; or refused along the nose already for this
+        `target`, until a plan is driven (_scan_along_refused)."""
         if not ROBOT_CONFIG.scan_start_along_heading or goal is None:
             return None
         refused = self._scan_along_refused
@@ -2269,7 +2309,7 @@ class PlanningNode(Node):
         if abs(np.arctan2(np.sin(off), np.cos(off))) >= SCAN_START_MAX_OFF_RAD:
             return None
         nose = np.array([np.cos(theta0), np.sin(theta0)])
-        speed = min(ROBOT_CONFIG.scan_start_speed, SCAN_PARAMS['max_vel'])
+        speed = min(ROBOT_CONFIG.scan_start_speed, max_vel)
         return nose * speed, nose * SCAN_START_ACC_SHARE * SCAN_PARAMS['max_acc']
 
     def _plan_scan(self, init_p, theta0, obstacle_mask, body, target, num_steps, now, esdf):
@@ -2311,7 +2351,7 @@ class PlanningNode(Node):
                 and abs(np.arctan2(np.sin(theta0 - stood['th']), np.cos(theta0 - stood['th']))) < SCAN_STOOD_TURNED_RAD
                 and np.hypot(*(np.asarray(target[:2], float) - stood['target'])) < SCAN_STOOD_MOVED_M):
             self._scan_stood = stood
-            self._scan_dense = stood['out'][0]
+            self._drive(stood['out'][0])
             return stood['out']
         relieved, way_sdf = self._scan_relief(obstacle_mask, body, esdf)
         # The obstacles alone: the tracked movers are the movers' term's (FAPP's), forecast in time.
@@ -2340,7 +2380,7 @@ class PlanningNode(Node):
                 held = without_ghosts()[1] if what.startswith('ghost') and ghosts is not None else gate
                 refusal, p = self._scan_refusal(rest, 0.0, init_p, theta0, held, unseen)
                 if refusal is None:
-                    self._scan_dense = rest
+                    self._drive(rest)
                     if escaping:
                         self._escape_said = 'look' if what.startswith('look') else 'drive'
                     return rest, p, what, False
@@ -2348,6 +2388,8 @@ class PlanningNode(Node):
                 self._escape['state'] = None     # driven: SCAN's again
             self._scan_back = None
         traj, why = self._scan_traj, ''
+        max_vel = self._scan_speed()
+        params = dict(SCAN_PARAMS, max_vel=max_vel)
         if traj is not None:
             # The clock stands while the controller turns the robot in place first.
             frozen, said_at = self._scan_frozen
@@ -2356,22 +2398,25 @@ class PlanningNode(Node):
             traj['now'] = now
             row, turn, dense = self._scan_rows(traj, traj['t'], init_p, theta0, n)
             where = self._scan.evaluate(traj['ctrl'], traj['ts'], np.array([traj['t'], traj['duration']]))[0]
-            refusal, p = self._scan_refusal(row, turn, init_p, theta0, gate, unseen)
+            # A cap dropped under its speed slows it at once, checked as the controller lags it.
+            held_vel = min(traj['max_vel'], max_vel)
+            refusal, p = self._scan_refusal(row, turn, init_p, theta0, gate, unseen, held_vel)
             replan = (refusal is not None
                       or traj['t'] >= traj['duration'] - 1e-2
-                      or (np.hypot(*(where[0] - traj['start'])) > SCAN_REPLAN_M
+                      or ((np.hypot(*(where[0] - traj['start'])) > SCAN_REPLAN_M
+                           or abs(traj['max_vel'] - max_vel) > SCAN_SPEED_REPLAN_MPS)
                           and np.hypot(*(where[1] - where[0])) > SCAN_NO_REPLAN_M)
                       or np.hypot(*(where[0] - init_p[:2])) > SCAN_OFF_COURSE_M
                       or np.hypot(*(np.asarray(target[:2]) - traj['target'])) > SCAN_TARGET_MOVED_M)
             if not replan:
                 self._scan_still = self._scan_episode = None
-                self._scan_dense = dense
+                self._drive(dense, held_vel)
                 return row, p, 'commit', False
             why = refusal or ''
         reasons = [why] if why else []
         found = None
         mover_times, mover_centres, mover_radii = self._scan_movers()
-        goal, goal_v, _ = self._scan_local_target(sdf, init_p, target)
+        goal, goal_v, _ = self._scan_local_target(sdf, init_p, target, max_vel)
         aim = goal
         circ, circ_r = self._circles
         how, way, spot_turn, reach_said = '', None, None, 'reach not run'
@@ -2468,7 +2513,7 @@ class PlanningNode(Node):
                 # Round what the polynomial's straight line runs through: the way first.
                 guesses = ['way'] + [g for g in guesses if g != 'way']
             starts = [(v0, a0, '')]
-            seed = self._scan_start_state(init_p, theta0, goal, target) if traj is None else None
+            seed = self._scan_start_state(init_p, theta0, goal, target, max_vel) if traj is None else None
             if seed is not None:
                 # Along the nose first, one guess on part of the budget; refused, from rest as
                 # SCAN plans it, with every guess and what is left -- its failure not counted.
@@ -2487,7 +2532,7 @@ class PlanningNode(Node):
                     random_init = guess == 'random'
                     out = self._scan.plan(sdf, float(self.origin[0]), float(self.origin[1]), self.resolution,
                                           np.asarray(init_p[:2], float), v_start, a_start, goal, goal_v, circ,
-                                          circ_r, self._circle_margin(), SCAN_PARAMS, random_init, self._scan_fails,
+                                          circ_r, self._circle_margin(), params, random_init, self._scan_fails,
                                           self._scan_fails + attempt, left,
                                           init_way=way if guess == 'way' else np.zeros((0, 2)),
                                           mover_times=mover_times, mover_centres=mover_centres,
@@ -2498,11 +2543,12 @@ class PlanningNode(Node):
                             self._scan_fails += 1
                         continue
                     cand = dict(ctrl=out['ctrl'], ts=out['ts'], duration=out['duration'], t=0.0, now=now,
-                                start=np.asarray(init_p[:2], float), target=np.asarray(target[:2], float))
+                                start=np.asarray(init_p[:2], float), target=np.asarray(target[:2], float),
+                                max_vel=max_vel)
                     row, turn, dense = self._scan_rows(cand, 0.0, init_p, theta0, n)
-                    refusal, p = self._scan_refusal(row, turn, init_p, theta0, gate, unseen)
+                    refusal, p = self._scan_refusal(row, turn, init_p, theta0, gate, unseen, max_vel)
                     if refusal is None:
-                        self._scan_dense = dense
+                        self._drive(dense, max_vel)
                         found = (cand, row, p, f"plan ({guess}{how}{along}, "
                                                 f"rebounds {out['rebounds']}, restarts {out['restarts']})", turn)
                         self._scan_fails = 0
@@ -2531,9 +2577,10 @@ class PlanningNode(Node):
         if traj is not None and traj['t'] < traj['duration'] - 1e-2:
             row, turn, dense = self._scan_rows(traj, traj['t'], init_p, theta0, n)
             k1 = int(round(SCAN_EMERGENCY_S / self._traj_dt)) + 1
-            refusal, p = self._scan_refusal(_hold_to(row[:, :k1], n), turn, init_p, theta0, gate, unseen)
+            refusal, p = self._scan_refusal(_hold_to(row[:, :k1], n), turn, init_p, theta0, gate, unseen,
+                                            held_vel)
             if refusal is None:
-                self._scan_dense = dense
+                self._drive(dense, held_vel)
                 return row, p, f'kept ({why})', False
         if ghosts is not None:
             look = self._ghost_look(init_p, theta0, look_at, ghosts, without_ghosts, unseen, now, n)
@@ -2576,7 +2623,7 @@ class PlanningNode(Node):
                 self._dump_standstill(obstacle_mask, init_p, theta0, target, now, f'{why} | {reach_said}')
             except OSError as e:     # a diagnostic: it may not take the planner down with it
                 frame_log('WARN', f'standstill not written: {e}')
-        self._scan_dense = still
+        self._drive(still)
         out = still, np.zeros((1, 3)), f'stop ({why})', True
         if stood_before:    # the first frame stood is not relieved yet (_scan_relief): not reused
             self._scan_stood = dict(now=now, xy=np.array(init_p[:2], float), th=float(theta0),
