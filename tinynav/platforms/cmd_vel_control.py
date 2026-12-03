@@ -108,6 +108,14 @@ class CmdVelControlNode(Node):
         self._bias_said = time.monotonic()
         self._bias_heading = None
         self._bias_settle = 0.0
+        # Driving a turn: the integral of (asked - turned) from odometry is added to it,
+        # reset whenever the turn ends or changes side. docs/gotchas.md has the AS2W case.
+        self.turn_rate_tau_s = 0.5
+        self.turn_rate_max_correction = 0.2  # rad/s
+        self._turn_i = 0.0
+        self._turn_wz = 0.0
+        self._turn_heading = None
+        self._turn_at = None
 
         self.latest_cmd = Twist()
         self.prev_cmd = Twist()
@@ -182,6 +190,26 @@ class CmdVelControlNode(Node):
                 self.logger.info(f'yaw bias {np.degrees(self._yaw_bias):+.2f} deg/m')
                 write_yaw_bias(YAW_BIAS_PATH, self._yaw_bias)
 
+    def _hold_turn_rate(self, now, dt, vx, wz):
+        """The correction to add to a forward turn of `wz` so the chassis turns at it."""
+        heading = None if self.pose is None else self._heading()
+        prev, self._turn_heading = self._turn_heading, heading
+        last, self._turn_at = self._turn_at, now
+        # A tick skipped (paused, reversing, nav off) ends the turn too.
+        same_turn = (vx > 0.0 and wz != 0.0 and np.sign(wz) == np.sign(self._turn_wz)
+                     and last is not None and now - last <= 2.0 * dt)
+        self._turn_wz = wz if vx > 0.0 else 0.0
+        if not same_turn or heading is None:
+            self._turn_i = 0.0
+            return 0.0
+        if prev is not None:
+            d = float(np.arctan2(np.sin(heading - prev), np.cos(heading - prev)))
+            if abs(d) <= self.max_angular_speed * dt:     # not an odometry jump
+                self._turn_i = float(np.clip(self._turn_i + (wz - d / dt) * dt / self.turn_rate_tau_s,
+                                             -self.turn_rate_max_correction,
+                                             self.turn_rate_max_correction))
+        return self._turn_i
+
     def cmd_timer_callback(self):
         now = time.monotonic()
         dt = max(1e-3, now - self.last_cmd_pub_time)
@@ -242,8 +270,9 @@ class CmdVelControlNode(Node):
         if self.pose is not None:
             self._learn_yaw_bias(prev_heading, now, dt,
                                  out.linear.x > 0.0 and out.angular.z == 0.0, out.angular.z)
+        turn_fix = self._hold_turn_rate(now, dt, out.linear.x, out.angular.z)
         if out.linear.x > 0.0:
-            out.angular.z = float(np.clip(out.angular.z - self._yaw_bias * out.linear.x,
+            out.angular.z = float(np.clip(out.angular.z - self._yaw_bias * out.linear.x + turn_fix,
                                           -self.max_angular_speed, self.max_angular_speed))
 
         self.cmd_pub.publish(out)
