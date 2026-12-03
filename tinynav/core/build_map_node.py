@@ -4,6 +4,7 @@ import logging
 import os
 import shelve
 import shutil
+import stat
 import sys
 import time
 from contextlib import contextmanager
@@ -83,7 +84,8 @@ CAMERA_INFO_TOPIC = '/camera/camera/infra2/camera_info'
 
 class MapBuildError(RuntimeError):
     """What the replay gathered cannot make a map; the message says why. The process then
-    exits 2 with that message as its last ERROR line, and saves nothing."""
+    exits 2 with that message as its last ERROR line, and saves no map (the replay's
+    stores and videos stay where they were written)."""
 
 
 def check_buildable(K, keyframes: int) -> None:
@@ -91,23 +93,33 @@ def check_buildable(K, keyframes: int) -> None:
     if K is None:
         raise MapBuildError(
             f"no camera intrinsics: no CameraInfo reached {CAMERA_INFO_TOPIC} "
-            "(does the bag record the camera's camera_info?) -- nothing was saved")
+            "(does the bag record the camera's camera_info?) -- no map was saved")
     if keyframes == 0:
         raise MapBuildError(
             "0 keyframes: no keyframe image, odometry, depth and colour frame lined up "
-            "(does the bag record the colour stream?) -- nothing was saved")
+            "(does the bag record the colour stream?) -- no map was saved")
 
 
 def fsync_tree(root: str) -> None:
-    """fsync every file and directory under `root`: the map is on disk when the build exits
-    0, not in the page cache a power cut empties."""
+    """fsync every file and directory under `root`, and the directory holding `root`
+    (pilot makes the map directory anew for each build): the map is on disk when the build
+    exits 0, not in the page cache a power cut empties. A symlink, FIFO or socket is not
+    the build's output and is left alone."""
+    root = os.path.abspath(root)
     for folder, _, files in os.walk(root):
         for path in [os.path.join(folder, name) for name in files] + [folder]:
+            if not stat.S_ISREG(os.lstat(path).st_mode) and path != folder:
+                continue
             fd = os.open(path, os.O_RDONLY)
             try:
                 os.fsync(fd)
             finally:
                 os.close(fd)
+    fd = os.open(os.path.dirname(root), os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 def check_global_frames_ratio(num_frames: int, prev_num_frames: int, frames_ratio: float) -> bool:
@@ -1205,9 +1217,14 @@ class BuildMapNode(Node):
     def destroy_node(self):
         try:
             self.save_mapping()
-            super().destroy_node()
+        except MapBuildError as e:
+            self.get_logger().error(f"Map build failed: {e}")
         except Exception:
             # Ignore errors during destruction as resources may already be freed
+            pass
+        try:
+            super().destroy_node()
+        except Exception:
             pass
 
 class ImageTransportsNode(Node):
