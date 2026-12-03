@@ -6,6 +6,8 @@ import av
 import numpy as np
 import decord
 
+from tinynav.core import atomic_write
+
 
 class VideoDB:
     def __init__(
@@ -84,8 +86,7 @@ class VideoDB:
             "ts_to_idx": {str(k): int(v) for k, v in self.ts_to_idx.items()},
             "is_gray": bool(self.is_gray) if self.is_gray is not None else False,
         }
-        with open(self.meta_path, "w", encoding="utf-8") as f:
-            json.dump(payload, f, separators=(",", ":"))
+        atomic_write.write_json(self.meta_path, payload, separators=(",", ":"))
 
     def _load_meta(self) -> dict:
         if not os.path.exists(self.meta_path):
@@ -139,6 +140,9 @@ class VideoDB:
                     self._container.mux(pkt)
             if self._container is not None:
                 self._container.close()
+                if os.path.exists(self.video_path):     # on disk before the meta naming its frames; none without frames
+                    with open(self.video_path, "rb") as f:
+                        os.fsync(f.fileno())
             self._write_meta()
         write_avg_ms = (self.write_total_s / self.write_count * 1000.0) if self.write_count > 0 else 0.0
         read_avg_ms = (self.read_total_s / self.read_count * 1000.0) if self.read_count > 0 else 0.0

@@ -180,6 +180,7 @@ class YawBiasTest(_NodeCase):
         self._walk(400, np.radians(3.0), say=True)
         learned = self.node._yaw_bias
         self.assertGreater(learned, 0.0)
+        self.node._bias_writer.shutdown(wait=True)           # the saves are off the tick
         self.assertAlmostEqual(CmdVelControlNode()._yaw_bias, learned, places=9)
 
     def test_a_heading_jump_is_not_learned(self):

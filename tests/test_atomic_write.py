@@ -1,0 +1,162 @@
+"""Files written whole or not at all (tinynav/core/atomic_write.py) and their users: the
+path editor's paths.json and SDF with only the newest backups kept, the video store's
+meta.json, the yaw bias, and the TensorRT Makefile building each plan aside."""
+import json
+import os
+import shutil
+import subprocess
+import sys
+import textwrap
+from pathlib import Path
+from unittest import mock
+
+import numpy as np
+import pytest
+
+from tinynav.core import atomic_write
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def _leftovers(folder) -> list:
+    return sorted(p.name for p in Path(folder).iterdir() if p.name.endswith('.tmp'))
+
+
+def test_writes_replace_whole_and_leave_no_temporary(tmp_path):
+    path = tmp_path / 'paths.json'
+    atomic_write.write_json(path, {'1': {'points': []}}, indent=2)
+    assert json.loads(path.read_text()) == {'1': {'points': []}}
+    atomic_write.save_npy(tmp_path / 'sdf_map.npy', np.ones((2, 3), np.float32))
+    assert np.load(tmp_path / 'sdf_map.npy').shape == (2, 3)
+    assert sorted(p.name for p in tmp_path.iterdir()) == ['paths.json', 'sdf_map.npy']
+
+
+def test_a_process_killed_before_the_rename_leaves_the_old_file(tmp_path):
+    path = tmp_path / 'sdf_map.npy'
+    atomic_write.save_npy(path, np.zeros(4, np.float32))
+    script = textwrap.dedent(f'''
+        import os, sys
+        sys.path.insert(0, {str(ROOT)!r})
+        import numpy as np
+        from tinynav.core import atomic_write
+        atomic_write.os.replace = lambda *a: os._exit(9)
+        atomic_write.save_npy({str(path)!r}, np.ones(4, np.float32))
+    ''')
+    assert subprocess.run([sys.executable, '-c', script]).returncode == 9
+    np.testing.assert_array_equal(np.load(path), np.zeros(4, np.float32))
+
+
+def test_a_kept_copy_keeps_the_old_bytes_when_the_file_is_replaced(tmp_path):
+    sdf = tmp_path / 'sdf_map.npy'
+    atomic_write.save_npy(sdf, np.zeros(3, np.float32))
+    atomic_write.keep_copy(sdf, tmp_path / 'sdf_map.bak.npy')
+    atomic_write.save_npy(sdf, np.ones(3, np.float32))
+    np.save(sdf, np.full(3, 2, np.float32))      # a writer that rewrites the file in place
+    np.testing.assert_array_equal(np.load(tmp_path / 'sdf_map.bak.npy'), np.zeros(3, np.float32))
+    assert _leftovers(tmp_path) == []
+
+
+def test_a_failed_write_removes_its_temporary(tmp_path, monkeypatch):
+    path = tmp_path / 'meta.json'
+    atomic_write.write_json(path, {'v': 1})
+    monkeypatch.setattr(atomic_write.os, 'replace', mock.Mock(side_effect=OSError('full')))
+    with pytest.raises(OSError):
+        atomic_write.write_json(path, {'v': 2})
+    assert json.loads(path.read_text()) == {'v': 1} and _leftovers(tmp_path) == []
+
+
+def test_the_path_editor_keeps_only_the_newest_sdf_backups(tmp_path, monkeypatch):
+    pytest.importorskip('viser')
+    from tool import path_editor
+    sdf = tmp_path / 'sdf_map.npy'
+    atomic_write.save_npy(sdf, np.zeros((2, 2), np.float32))
+    stamps = iter(f'20261203-10000{i}' for i in range(6))
+    monkeypatch.setattr(path_editor.time, 'strftime', lambda _fmt: next(stamps))
+    for _ in range(5):
+        path_editor._backup_sdf(sdf)
+    kept = sorted(p.name for p in tmp_path.glob('sdf_map.bak-*.npy'))
+    assert kept == [f'sdf_map.bak-20261203-10000{i}.npy' for i in (2, 3, 4)]
+    assert all(np.load(tmp_path / k).shape == (2, 2) for k in kept)
+    assert _leftovers(tmp_path) == []
+
+
+def test_the_path_editor_saves_paths_whole(tmp_path):
+    pytest.importorskip('viser')
+    from tool import path_editor
+    path = tmp_path / 'paths.json'
+    path_editor._save_json(path, {1: {'id': 1, 'name': 'P', 'points': [np.zeros(3)], 'color': (1, 2, 3)}})
+    assert path_editor._load_json(path)[1]['name'] == 'P'
+    assert _leftovers(tmp_path) == []
+
+
+def test_the_video_store_writes_its_meta_whole(tmp_path):
+    pytest.importorskip('av')
+    pytest.importorskip('decord')
+    from tool.video_db import VideoDB
+    db = VideoDB(str(tmp_path / 'v'), mode='write')
+    for t in range(3):
+        db.write(t, np.full((64, 64), 40 * t, np.uint8))
+    db.close()
+    assert json.loads((tmp_path / 'v' / 'meta.json').read_text())['ts_to_idx'] == {'0': 0, '1': 1, '2': 2}
+    assert _leftovers(tmp_path / 'v') == []
+    assert VideoDB(str(tmp_path / 'v'), mode='read').read(2).shape[:2] == (64, 64)
+
+
+def test_the_yaw_bias_round_trips(tmp_path):
+    pytest.importorskip('rclpy')
+    from tinynav.platforms import cmd_vel_control
+    path = str(tmp_path / 'calib' / 'yaw_bias.json')
+    cmd_vel_control.write_yaw_bias(path, 0.0125)
+    assert cmd_vel_control.read_yaw_bias(path) == 0.0125
+    assert _leftovers(tmp_path / 'calib') == []
+
+
+# -- tinynav/models/Makefile --------------------------------------------------------------
+FAKE_TRTEXEC = '''#!/bin/sh
+# Writes 200000 bytes where --saveEngine says; FAKE_FAIL=1 cuts them short and fails.
+for a in "$@"; do case "$a" in --saveEngine=*) out="${a#--saveEngine=}";; esac; done
+head -c 200000 /dev/zero > "$out"
+[ "${FAKE_FAIL:-0}" = 1 ] && { truncate -s 100 "$out"; exit 1; }
+exit 0
+'''
+
+
+@pytest.fixture
+def models(tmp_path):
+    if not shutil.which('make'):
+        pytest.skip('no make')
+    shutil.copy(ROOT / 'tinynav/models/Makefile', tmp_path / 'Makefile')
+    (tmp_path / 'dinov2_base_224x224_fp16.onnx').write_bytes(b'onnx')
+    fake = tmp_path / 'trtexec'
+    fake.write_text(FAKE_TRTEXEC)
+    fake.chmod(0o755)
+    arch = os.uname().machine
+    return tmp_path, tmp_path / f'dinov2_base_224x224_fp16_{arch}.plan'
+
+
+def _make(folder, **env):
+    return subprocess.run(['make', '-C', str(folder), 'dinov2', f'TRTEXEC={folder}/trtexec'],
+                          capture_output=True, text=True, env={**os.environ, **env})
+
+
+def test_a_plan_is_built_aside_and_renamed_into_place(models):
+    folder, plan = models
+    assert _make(folder).returncode == 0
+    assert plan.stat().st_size == 200000 and _leftovers(folder) == []
+    assert 'Nothing to be done' in _make(folder).stdout
+
+
+def test_a_failed_build_leaves_no_plan_under_its_name(models):
+    folder, plan = models
+    assert _make(folder, FAKE_FAIL='1').returncode != 0
+    assert not plan.exists()
+    assert _make(folder).returncode == 0 and plan.stat().st_size == 200000
+
+
+def test_an_empty_plan_is_built_again(models):
+    folder, plan = models
+    assert _make(folder).returncode == 0
+    plan.write_bytes(b'')                     # what a power cut left under an older Makefile
+    out = _make(folder)
+    assert out.returncode == 0 and 'built again' in out.stderr
+    assert plan.stat().st_size == 200000

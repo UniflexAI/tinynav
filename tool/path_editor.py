@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import shutil
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -14,8 +13,12 @@ import viser
 from plyfile import PlyData
 from scipy.ndimage import distance_transform_edt
 
+from tinynav.core import atomic_write
+
 
 PathPoint = npt.NDArray[np.floating]
+#: `sdf_map.bak-<time>.npy` kept beside the map, each a whole SDF; the default is kept apart.
+SDF_BACKUPS_KEPT = 3
 
 
 @dataclass(frozen=True)
@@ -69,8 +72,20 @@ def _save_json(path: Path, paths: dict[int, dict[str, Any]]) -> None:
             "points": [np.asarray(p).tolist() for p in item["points"]],
             "color": list(item["color"]),
         }
-    with path.open("w") as f:
-        json.dump(serializable, f, indent=2)
+    atomic_write.write_json(path, serializable, indent=2)
+
+
+def _backup_sdf(sdf_map_path: Path) -> None:
+    """The active SDF, if any, kept as `sdf_map.bak-<time>.npy`; only the newest
+    SDF_BACKUPS_KEPT such copies stay."""
+    if not sdf_map_path.exists():
+        return
+    backup_path = sdf_map_path.with_suffix(f".bak-{time.strftime('%Y%m%d-%H%M%S')}.npy")
+    atomic_write.keep_copy(sdf_map_path, backup_path)
+    stem = sdf_map_path.with_suffix("").name
+    for old in sorted(sdf_map_path.parent.glob(f"{stem}.bak-*.npy"))[:-SDF_BACKUPS_KEPT]:
+        old.unlink(missing_ok=True)
+    print(f"Backed up active SDF map to {backup_path}")
 
 
 def _random_color() -> tuple[int, int, int]:
@@ -198,7 +213,7 @@ class PathEditor:
             return
         if self.current_sdf_map is None:
             return
-        np.save(self.default_sdf_map_path, self.current_sdf_map)
+        atomic_write.save_npy(self.default_sdf_map_path, self.current_sdf_map)
         self.default_sdf_map = self.current_sdf_map.copy()
         print(f"Saved default SDF backup to {self.default_sdf_map_path}")
 
@@ -429,12 +444,9 @@ class PathEditor:
                 # Save a permanent default backup before the first replacement, then write a fully new path map.
                 _save_json(self.paths_json_path, self.paths)
                 self._ensure_default_backup()
-                if self.sdf_map_path.exists():
-                    backup_path = self.sdf_map_path.with_suffix(f".bak-{time.strftime('%Y%m%d-%H%M%S')}.npy")
-                    shutil.copy2(self.sdf_map_path, backup_path)
-                    print(f"Backed up active SDF map to {backup_path}")
+                _backup_sdf(self.sdf_map_path)
                 self.current_sdf_map = self._edited_sdf_map()
-                np.save(self.sdf_map_path, self.current_sdf_map)
+                atomic_write.save_npy(self.sdf_map_path, self.current_sdf_map)
                 self._refresh_sdf_preview()
                 self._set_status(f"Replaced active SDF map with edited path map; saved {self.paths_json_path.name}")
 
@@ -443,11 +455,8 @@ class PathEditor:
                 if self.default_sdf_map is None:
                     self._set_status("No default SDF map available to restore")
                     return
-                if self.sdf_map_path.exists():
-                    backup_path = self.sdf_map_path.with_suffix(f".bak-{time.strftime('%Y%m%d-%H%M%S')}.npy")
-                    shutil.copy2(self.sdf_map_path, backup_path)
-                    print(f"Backed up active SDF map to {backup_path}")
-                np.save(self.sdf_map_path, self.default_sdf_map)
+                _backup_sdf(self.sdf_map_path)
+                atomic_write.save_npy(self.sdf_map_path, self.default_sdf_map)
                 self.current_sdf_map = self.default_sdf_map.copy()
                 self._refresh_sdf_preview()
                 self._set_status("Restored default SDF map to active sdf_map.npy")

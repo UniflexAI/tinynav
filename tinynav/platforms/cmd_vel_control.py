@@ -11,6 +11,8 @@ import json
 import logging
 import os
 import time
+from concurrent.futures import ThreadPoolExecutor
+from tinynav.core import atomic_write
 from tinynav.core.robot_specs import ROBOT_CONFIG
 
 # Module-level logger for cases where self.get_logger() is not available
@@ -167,9 +169,7 @@ def read_yaw_bias(path):
 
 def write_yaw_bias(path, rad_per_m):
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path + '.tmp', 'w') as f:
-        json.dump({'rad_per_m': rad_per_m}, f)
-    os.replace(path + '.tmp', path)
+    atomic_write.write_json(path, {'rad_per_m': rad_per_m})
 
 class CmdVelControlNode(Node):
     def __init__(self):
@@ -267,6 +267,8 @@ class CmdVelControlNode(Node):
         #: Metres of straight walking the learned bias converges over.
         self.yaw_bias_metres = 2.0
         self._yaw_bias = read_yaw_bias(YAW_BIAS_PATH)
+        # Saved off the control tick: an fsync can stall for as long as the disk is busy.
+        self._bias_writer = ThreadPoolExecutor(max_workers=1, thread_name_prefix='yaw-bias')
         self._bias_said = time.monotonic()
         self._bias_heading = None
         self._bias_settle = 0.0
@@ -425,7 +427,12 @@ class CmdVelControlNode(Node):
             if now - self._bias_said >= 5.0:
                 self._bias_said = now
                 self.logger.info(f'yaw bias {np.degrees(self._yaw_bias):+.2f} deg/m')
-                write_yaw_bias(YAW_BIAS_PATH, self._yaw_bias)
+                try:
+                    saved = self._bias_writer.submit(write_yaw_bias, YAW_BIAS_PATH, self._yaw_bias)
+                except RuntimeError:            # destroy_node shut the writer: a tick in flight
+                    return
+                saved.add_done_callback(
+                    lambda f: f.exception() and self.logger.warning(f'yaw bias not saved: {f.exception()!r}'))
 
     def _stale_stop_s(self):
         return max(self.path_stale_stop_s, self.path_period_ema * self.path_stale_stop_factor)
@@ -684,6 +691,7 @@ class CmdVelControlNode(Node):
 
     def destroy_node(self):
         self.logger.info("Destroying cmd_vel_control connection.")
+        self._bias_writer.shutdown(wait=True)
         super().destroy_node()
         
 def main(args=None):

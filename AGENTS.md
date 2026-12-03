@@ -52,3 +52,10 @@ This repo hosts **TinyNav**, a ROS 2 Humble–based stereo SLAM + mapping + plan
 - Performance-critical functions in `planning_node.py` and `map_node.py` are JIT-compiled; keep signatures/NumPy dtypes unchanged.
 - Use ASCII and preserve existing coding style; add concise comments only where logic is non-obvious.
 - Style: favor compact code; avoid broad `try/except` wrappers (fail fast). Keep comments sparse—use them mainly to explain design intent or non-obvious decisions.
+
+## 写盘规则 / Disk-write rules (this fork)
+A robot loses power without warning; every change that writes a file follows these (tinynav-pilot's `docs/storage.md` has the whole of it):
+1. Write through `tinynav/core/atomic_write.py` (`write_json`, `write_bytes`, `save_npy`, `keep_copy`), never `open(path, 'w')` / `np.save(path)` on the live file: a power cut then leaves the old file or the new one, never an empty or cut-off one. A binary a tool builds goes the same way (`tinynav/models/Makefile`: `$@.tmp`, then `mv`).
+2. Whatever grows gets a bound (path_editor keeps 3 `sdf_map.bak-*`); data under `tinynav_db` is registered with pilot's storage keeper.
+3. Never take a damaged file for an empty one and write it back: a load that fails raises or rebuilds from the source.
+4. A script that deploys or updates ends with `sync`.
