@@ -24,10 +24,11 @@ def fsync_path(path) -> None:
 
 
 def fsync_tree(root) -> None:
-    """fsync every regular file and directory under `root`, and the directory holding
-    `root` (a map directory made anew for each build): what a process wrote in place is
-    on disk before it says so, not in the page cache a power cut empties. A symlink,
-    FIFO or socket is left alone."""
+    """fsync every regular file and directory under `root`, then every directory above
+    it (a map directory is made anew for each build, and its parents may be new too):
+    what a process wrote in place is on disk before it says so, not in the page cache a
+    power cut empties. A symlink, FIFO or socket is left alone; an ancestor that cannot
+    be opened (no read permission) is skipped."""
     root = os.path.abspath(root)
     for folder, _, files in os.walk(root):
         for name in files:
@@ -35,20 +36,44 @@ def fsync_tree(root) -> None:
             if stat.S_ISREG(os.lstat(path).st_mode):
                 fsync_path(path)
         fsync_path(folder)
-    fsync_path(os.path.dirname(root))
+    parent = os.path.dirname(root)
+    fsync_path(parent)
+    while os.path.dirname(parent) != parent:
+        parent = os.path.dirname(parent)
+        with contextlib.suppress(OSError):
+            fsync_path(parent)
+
+
+def _umask() -> int:
+    """This process's umask, read without changing it (os.umask would, for a moment,
+    for every thread)."""
+    try:
+        with open('/proc/self/status') as f:
+            for line in f:
+                if line.startswith('Umask:'):
+                    return int(line.split()[1], 8)
+    except (OSError, ValueError):
+        pass
+    old = os.umask(0o022)
+    os.umask(old)
+    return old
 
 
 def _write(path, fill) -> None:
     path = os.fspath(path)
     folder, name = os.path.split(os.path.abspath(path))
-    try:
-        mode = stat.S_IMODE(os.stat(path).st_mode)       # the file's own, as `open` kept it
-    except OSError:
-        mode = 0o644
+    try:                     # the replaced file's mode and owner, as writing in place kept them
+        st = os.stat(path)
+        mode, owner = stat.S_IMODE(st.st_mode), (st.st_uid, st.st_gid)
+    except OSError:          # a new file: what `open` would have made
+        mode, owner = 0o666 & ~_umask(), None
     fd, tmp = tempfile.mkstemp(dir=folder, prefix=f'.{name}.', suffix='.tmp')
     try:
         with os.fdopen(fd, 'wb') as f:
             os.fchmod(f.fileno(), mode)
+            if owner is not None and owner != (os.geteuid(), os.getegid()):
+                with contextlib.suppress(PermissionError):   # only root may give a file away
+                    os.fchown(f.fileno(), *owner)
             fill(f)
             f.flush()
             os.fsync(f.fileno())

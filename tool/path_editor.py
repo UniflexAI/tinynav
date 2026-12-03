@@ -19,6 +19,9 @@ from tinynav.core import atomic_write
 PathPoint = npt.NDArray[np.floating]
 #: `sdf_map.bak-<time>.npy` kept beside the map, each a whole SDF; the default is kept apart.
 SDF_BACKUPS_KEPT = 3
+#: A backup named before this was made while the clock still read the RTC's 1970: its
+#: time is unknown, so it is the first to go (`_prune_sdf_backups`).
+_SANE_STAMP = "20200101"
 
 
 @dataclass(frozen=True)
@@ -82,10 +85,25 @@ def _backup_sdf(sdf_map_path: Path) -> None:
         return
     backup_path = sdf_map_path.with_suffix(f".bak-{time.strftime('%Y%m%d-%H%M%S')}.npy")
     atomic_write.keep_copy(sdf_map_path, backup_path)
-    stem = sdf_map_path.with_suffix("").name
-    for old in sorted(sdf_map_path.parent.glob(f"{stem}.bak-*.npy"))[:-SDF_BACKUPS_KEPT]:
-        old.unlink(missing_ok=True)
+    _prune_sdf_backups(sdf_map_path, backup_path)
     print(f"Backed up active SDF map to {backup_path}")
+
+
+def _prune_sdf_backups(sdf_map_path: Path, just_made: Path) -> None:
+    """Keep `just_made` -- the SDF just replaced, whatever the clock said -- and the
+    newest others by the time in their names, SDF_BACKUPS_KEPT in all. A name stamped
+    before 2020 (the clock not set yet) counts as older than every dated one: never kept
+    for ever over them, and never the reason the newest copy goes."""
+    stem = sdf_map_path.with_suffix("").name
+    others = [p for p in sdf_map_path.parent.glob(f"{stem}.bak-*.npy") if p != just_made]
+
+    def age(p: Path) -> tuple:
+        stamp = p.name[len(f"{stem}.bak-"):-len(".npy")]
+        return (stamp >= _SANE_STAMP, stamp)
+
+    others.sort(key=age)
+    for old in others[:max(0, len(others) - (SDF_BACKUPS_KEPT - 1))]:
+        old.unlink(missing_ok=True)
 
 
 def _random_color() -> tuple[int, int, int]:

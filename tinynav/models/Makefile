@@ -21,6 +21,8 @@ SIGLIP_TEXT_SHAPES ?=
 MIN_PLAN_BYTES ?= 65536
 SAVE    = --saveEngine=$@.tmp
 PUBLISH = sync $@.tmp && mv -f $@.tmp $@ && sync .
+# trtexec that fails takes its cut-off $@.tmp with it (a plan can be hundreds of MB).
+BUILD_PLAN = build() { $(TRTEXEC) "$$@" || { rm -f $@.tmp; exit 1; }; }; build
 SMALL_PLANS := $(shell find . -maxdepth 1 -name '*_$(ARCH).plan' -size -$(MIN_PLAN_BYTES)c -printf '%f\n' 2>/dev/null)
 $(foreach p,$(SMALL_PLANS),$(warning $(p) is under $(MIN_PLAN_BYTES) bytes: built again))
 
@@ -100,19 +102,19 @@ yoloe26n_seg: $(YOLOE26N_SEG_ENGINE) ## Build YOLOE-26n-seg open-vocabulary segm
 flexglue: $(FLEX_DESC) $(FLEX_MATCH) ## Build both FlexGlue engines
 
 $(FLEX_DESC): flexglue_descriptor.onnx
-	$(TRTEXEC) --onnx=$< $(SAVE) --fp16 --skipInference --memPoolSize=workspace:1024
+	$(BUILD_PLAN) --onnx=$< $(SAVE) --fp16 --skipInference --memPoolSize=workspace:1024
 	$(PUBLISH)
 
 # CumSum is miscomputed by TensorRT 10.3 (Jetson); see patch_flexglue_matcher.py.
 FLEX_MATCH_PATCHED_ONNX := flexglue_matcher_prescale_cuda_patched.onnx
 .INTERMEDIATE: $(FLEX_MATCH_PATCHED_ONNX)
 $(FLEX_MATCH_PATCHED_ONNX): flexglue_matcher_prescale_cuda.onnx patch_flexglue_matcher.py
-	$(PYTHON) patch_flexglue_matcher.py $< $@.tmp
+	$(PYTHON) patch_flexglue_matcher.py $< $@.tmp || { rm -f $@.tmp; false; }
 	mv -f $@.tmp $@
 
 # FP16 attention (4096 tokens) overflows to NaN in the fused kernel and zeroes every match; run it in BF16.
 $(FLEX_MATCH): $(FLEX_MATCH_PATCHED_ONNX)
-	$(TRTEXEC) --onnx=$< $(SAVE) --fp16 --bf16 --precisionConstraints=obey \
+	$(BUILD_PLAN) --onnx=$< $(SAVE) --fp16 --bf16 --precisionConstraints=obey \
 	    --layerPrecisions='node_of_standard_attention_*_scaled:bf16,node_of_standard_attention_*_prob:bf16,node_of_standard_attention_*_weighted:bf16' \
 	    --skipInference --memPoolSize=workspace:3072 \
 	    --minShapes=kpts0:1x1x2,kpts1:1x1x2 --optShapes=kpts0:1x512x2,kpts1:1x512x2 \
@@ -120,13 +122,13 @@ $(FLEX_MATCH): $(FLEX_MATCH_PATCHED_ONNX)
 	$(PUBLISH)
 
 $(DINO_ENGINE): $(DINO_ONNX)
-	$(TRTEXEC) --onnx=$< $(SAVE) \
+	$(BUILD_PLAN) --onnx=$< $(SAVE) \
         --shapes='pixel_values':1x3x224x224 --fp16
 	$(PUBLISH)
 
 
 $(LIGHTGLUE_ENGINE): $(LIGHTGLUE_ONNX) $(PLAN_IO_DEP)
-	$(TRTEXEC) --onnx=$< $(SAVE) \
+	$(BUILD_PLAN) --onnx=$< $(SAVE) \
         $(LIGHTGLUE_IO) \
         --precisionConstraints=obey \
         --layerPrecisions="/backbone/self_attn.0/inner_attn/Einsum:fp16","/backbone/self_attn.0/inner_attn_1/Einsum:fp16" \
@@ -135,7 +137,7 @@ $(LIGHTGLUE_ENGINE): $(LIGHTGLUE_ONNX) $(PLAN_IO_DEP)
 
 # SuperPoint: one plan, dynamic (RealSense 240x424 + Looper 320x272).
 $(SUPERPOINT_ENGINE): $(SUPERPOINT_ONNX) $(PLAN_IO_DEP)
-	$(TRTEXEC) --onnx=$< $(SAVE) \
+	$(BUILD_PLAN) --onnx=$< $(SAVE) \
         $(SUPERPOINT_IO) \
         --minShapes=image:1x1x240x272 \
         --optShapes=image:1x1x320x424 \
@@ -145,7 +147,7 @@ $(SUPERPOINT_ENGINE): $(SUPERPOINT_ONNX) $(PLAN_IO_DEP)
 
 # Retinify: one plan, one profile; min/max shapes cover RealSense (480x848) and Looper (640x544).
 $(RETINIFY_ENGINE): $(RETINIFY_ONNX)
-	$(TRTEXEC) --onnx=$< $(SAVE) \
+	$(BUILD_PLAN) --onnx=$< $(SAVE) \
         --minShapes=left:1x480x544x1,right:1x480x544x1 \
         --optShapes=left:1x640x544x1,right:1x640x544x1 \
         --maxShapes=left:1x640x848x1,right:1x640x848x1 \
@@ -158,23 +160,23 @@ $(RETINIFY_ENGINE): $(RETINIFY_ONNX)
 #   --valid_iters 4
 #   --max_disp 192
 $(FOUNDATION_STEREO_ENGINE): $(FOUNDATION_STEREO_ONNX)
-	$(TRTEXEC) --onnx=$< $(SAVE) --builderOptimizationLevel=1
+	$(BUILD_PLAN) --onnx=$< $(SAVE) --builderOptimizationLevel=1
 	$(PUBLISH)
 
 $(SIGLIP_IMAGE_ENGINE): $(SIGLIP_IMAGE_ONNX)
-	$(TRTEXEC) --onnx=$< $(SAVE) \
+	$(BUILD_PLAN) --onnx=$< $(SAVE) \
         $(if $(SIGLIP_IMAGE_SHAPES),--shapes=$(SIGLIP_IMAGE_SHAPES),) --fp16
 	$(PUBLISH)
 
 $(SIGLIP_TEXT_ENGINE): $(SIGLIP_TEXT_ONNX)
-	$(TRTEXEC) --onnx=$< $(SAVE) \
+	$(BUILD_PLAN) --onnx=$< $(SAVE) \
         $(if $(SIGLIP_TEXT_SHAPES),--shapes=$(SIGLIP_TEXT_SHAPES),) --fp16
 	$(PUBLISH)
 
 # YOLOE-26n-seg: grayscale uint8 [1,1,H,W] input, H/W padded to a multiple of 32 at runtime;
 # one profile covers Looper (640x544) and RealSense (480x848 -> 480x864).
 $(YOLOE26N_SEG_ENGINE): $(YOLOE26N_SEG_ONNX)
-	$(TRTEXEC) --onnx=$< $(SAVE) \
+	$(BUILD_PLAN) --onnx=$< $(SAVE) \
         --minShapes=images:1x1x480x544 \
         --optShapes=images:1x1x640x544 \
         --maxShapes=images:1x1x640x864 \

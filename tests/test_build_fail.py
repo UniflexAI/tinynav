@@ -47,6 +47,11 @@ def test_fsync_tree_syncs_every_file_and_directory(tmp_path, monkeypatch):
                         or real_fsync(fd))
     (tmp_path / "gone.npy").symlink_to(tmp_path / "nowhere")    # not the build's: skipped
     fsync_tree(str(tmp_path))
-    want = ["poses.npy", "features.db", "infra1_images_db/video.mp4", "infra1_images_db", "",
-            ".."]                    # the directory holding the map: pilot makes it anew
-    assert sorted(synced) == sorted(os.path.normpath(tmp_path / p) for p in want)
+    want = [os.path.normpath(tmp_path / p) for p in
+            ("poses.npy", "features.db", "infra1_images_db/video.mp4", "infra1_images_db", "")]
+    up = str(tmp_path)
+    while os.path.dirname(up) != up:     # every directory above: pilot makes the map anew
+        up = os.path.dirname(up)
+        want.append(up)
+    assert sorted(synced) == sorted(want)
+    assert synced[-1] == "/"

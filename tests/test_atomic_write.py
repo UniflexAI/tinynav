@@ -78,6 +78,35 @@ def test_a_rewrite_keeps_the_files_mode(tmp_path):
     assert (path.stat().st_mode & 0o777) == 0o600
 
 
+@pytest.mark.parametrize('umask', [0o022, 0o002, 0o077])
+def test_a_new_file_gets_what_open_would_give_it(tmp_path, umask):
+    old = os.umask(umask)
+    try:
+        atomic_write.write_json(tmp_path / 'new.json', {})
+    finally:
+        os.umask(old)
+    assert ((tmp_path / 'new.json').stat().st_mode & 0o777) == 0o666 & ~umask
+
+
+@pytest.mark.skipif(os.geteuid() != 0, reason='only root can hand a file to another user')
+def test_a_rewrite_keeps_the_files_owner(tmp_path):
+    path = tmp_path / 'sdf_map.npy'
+    atomic_write.save_npy(path, np.zeros(2, np.float32))
+    os.chown(path, 1234, 2345)                 # the host user's file, rewritten by root
+    atomic_write.save_npy(path, np.ones(2, np.float32))
+    assert (path.stat().st_uid, path.stat().st_gid) == (1234, 2345)
+
+
+def test_an_owner_it_may_not_set_is_left_as_it_is(tmp_path, monkeypatch):
+    path = tmp_path / 'paths.json'
+    atomic_write.write_json(path, {})
+    monkeypatch.setattr(atomic_write.os, 'geteuid', lambda: 99999)   # not the file's owner
+    monkeypatch.setattr(atomic_write.os, 'fchown', mock.Mock(side_effect=PermissionError('no')))
+    atomic_write.write_json(path, {'v': 1})           # not root: written all the same
+    assert json.loads(path.read_text()) == {'v': 1}
+    atomic_write.os.fchown.assert_called_once()
+
+
 def test_a_failed_write_removes_its_temporary(tmp_path, monkeypatch):
     path = tmp_path / 'meta.json'
     atomic_write.write_json(path, {'v': 1})
@@ -100,6 +129,30 @@ def test_the_path_editor_keeps_only_the_newest_sdf_backups(tmp_path, monkeypatch
     assert kept == [f'sdf_map.bak-20261203-10000{i}.npy' for i in (2, 3, 4)]
     assert all(np.load(tmp_path / k).shape == (2, 2) for k in kept)
     assert _leftovers(tmp_path) == []
+
+
+def test_sdf_backups_with_an_unset_clock_neither_stay_for_ever_nor_push_out_the_newest(
+        tmp_path, monkeypatch):
+    """Made while the clock read 1970: the copy just made is kept over older dated ones;
+    once the clock is set, the 1970 copies are the first to go."""
+    pytest.importorskip('viser')
+    from tool import path_editor
+    sdf = tmp_path / 'sdf_map.npy'
+    atomic_write.save_npy(sdf, np.zeros((2, 2), np.float32))
+    stamps = iter(['20261203-100000', '20261203-100001', '20261203-100002',
+                   '19700101-000005', '19700101-000009', '20261204-080000'])
+    monkeypatch.setattr(path_editor.time, 'strftime', lambda _fmt: next(stamps))
+
+    def kept():
+        return sorted(p.name[len('sdf_map.bak-'):-len('.npy')]
+                      for p in tmp_path.glob('sdf_map.bak-*.npy'))
+    for _ in range(4):
+        path_editor._backup_sdf(sdf)
+    assert kept() == ['19700101-000005', '20261203-100001', '20261203-100002']
+    path_editor._backup_sdf(sdf)        # still 1970: the other 1970 copy goes, not a dated one
+    assert kept() == ['19700101-000009', '20261203-100001', '20261203-100002']
+    path_editor._backup_sdf(sdf)        # the clock is set: the 1970 copy goes first
+    assert kept() == ['20261203-100001', '20261203-100002', '20261204-080000']
 
 
 def test_the_path_editor_saves_paths_whole(tmp_path):
@@ -172,7 +225,19 @@ def test_a_failed_build_leaves_no_plan_under_its_name(models):
     folder, plan = models
     assert _make(folder, FAKE_FAIL='1').returncode != 0
     assert not plan.exists()
+    assert _leftovers(folder) == [], 'the cut-off plan stayed as a .tmp'
     assert _make(folder).returncode == 0 and plan.stat().st_size == 200000
+
+
+def test_every_plan_rule_cleans_up_after_a_failed_build():
+    """Each trtexec call goes through BUILD_PLAN (removes $@.tmp on failure), and the
+    matcher's patch script removes its own."""
+    text = (ROOT / 'tinynav/models/Makefile').read_text()
+    recipes = [line.strip() for line in text.splitlines() if line.startswith('\t')]
+    assert not [r for r in recipes if r.startswith('$(TRTEXEC)')], 'a trtexec call not via BUILD_PLAN'
+    assert sum(r.startswith('$(BUILD_PLAN)') for r in recipes) >= 10
+    (patch,) = [r for r in recipes if 'patch_flexglue_matcher.py' in r]
+    assert patch.endswith('|| { rm -f $@.tmp; false; }')
 
 
 def test_a_bare_make_is_the_help_even_with_a_plan_to_rebuild(models):
