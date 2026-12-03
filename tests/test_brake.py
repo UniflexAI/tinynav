@@ -76,5 +76,37 @@ class PointsTest(unittest.TestCase):
         self.assertTrue(np.allclose(pts[:, 0], 2.0))
 
 
+class ClimbTest(unittest.TestCase):
+    """Stairs ahead: a 4 x 4 m grid of 0.1 m cells centred on the robot, the climb region
+    from x 0.5 m on."""
+    RES = 0.1
+    ORIGIN = np.array([-2.0, -2.0, 0.0])
+
+    def setUp(self):
+        self.climb = np.zeros((40, 40), bool)
+        self.climb[25:, :] = True
+        self.obstacles = np.zeros((40, 40), bool)
+
+    def kept(self, pts):
+        return pts[b.off_the_climb(pts, self.climb, self.obstacles, self.ORIGIN, self.RES)]
+
+    def test_steps_the_grid_lets_the_robot_climb_brake_nothing(self):
+        steps = np.vstack([wall(x) for x in (0.65, 0.95, 1.25)])
+        self.assertLess(b.path_gap(steps, STRAIGHT, HALF_W, FRONT), math.inf)
+        self.assertEqual(b.path_gap(self.kept(steps), STRAIGHT, HALF_W, FRONT), math.inf)
+
+    def test_an_obstacle_on_the_stairs_still_brakes(self):
+        self.obstacles[31, 19:22] = True                       # x 1.1-1.2 m, |y| <= 0.1
+        pts = np.vstack([wall(0.65), wall(1.15)])
+        self.assertAlmostEqual(b.path_gap(self.kept(pts), STRAIGHT, HALF_W, FRONT), 1.0, places=6)
+
+    def test_off_the_climb_region_every_point_counts(self):
+        pts = np.vstack([wall(0.35), wall(-3.0)])              # short of the stairs; off the grid
+        np.testing.assert_array_equal(self.kept(pts), pts)
+
+    def test_no_climb_region_keeps_every_point(self):
+        self.assertTrue(b.off_the_climb(wall(0.65), None, self.obstacles, self.ORIGIN, self.RES).all())
+
+
 if __name__ == '__main__':
     unittest.main()

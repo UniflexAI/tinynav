@@ -46,7 +46,7 @@ from tinynav.core.mover_tracker import forecast
 from tinynav.core.movers_msg import MOVERS_TOPIC, decode as decode_movers
 from tinynav.core.occupancy_layers import (DETECTOR_SILENT_NS, FLOOR_SLAB_M, LOST_HOLD_S, MASK_WAIT_NS,
                                            DetectionMasks)
-from tinynav.core.brake import Brake, depth_points, path_gap
+from tinynav.core.brake import Brake, depth_points, off_the_climb, path_gap
 from tinynav.core.scan_grid import ScanGrid
 from tinynav.core.robot_specs import (ROBOT_CONFIG, ObstacleConfig, FLOOR_CLEARANCE_M,
                                       circles_over, footprint_scale_label, footprint_scale_valid,
@@ -2840,7 +2840,7 @@ class PlanningNode(Node):
 
         self._plan_now = now
         with Timer(text="[obstacle map] Elapsed time: {milliseconds:.0f} ms"):
-            _, obstacle_mask, ESDF_map = self.build_obstacle_and_esdf(T)
+            climb_region, obstacle_mask, ESDF_map = self.build_obstacle_and_esdf(T)
 
         with Timer(text="[vis] Elapsed time: {milliseconds:.0f} ms"):
             self.publish_obstacle_mask(self._plan_mask(obstacle_mask), depth_msg.header.stamp)
@@ -2916,12 +2916,13 @@ class PlanningNode(Node):
                              has_route, follow, esdf)
 
         with Timer(text="[brake] Elapsed time: {milliseconds:.0f} ms"):
-            self._publish_brake(depth, T, init_p, now)
+            self._publish_brake(depth, T, init_p, now, climb_region)
 
-    def _publish_brake(self, depth, T, init_p, now):
+    def _publish_brake(self, depth, T, init_p, now, climb_region):
         """/planning/brake_speed for this frame: the depth brake (brake.py) along the dense
         trajectory just published, from the control centre; +inf without one. Points count
-        from the step height up (BRAKE ignores what the robot steps over), to the band's top."""
+        from the step height up (BRAKE ignores what the robot steps over), to the band's top;
+        in `climb_region` only those on the frame's obstacles, as the grid counts a step there."""
         dense = self._scan_dense
         speed = float('inf')
         last, self._brake_last = self._brake_last, (now, init_p[:2].copy())
@@ -2930,6 +2931,8 @@ class PlanningNode(Node):
             floor = cfg.robot_z_bottom - FLOOR_CLEARANCE_M
             pts = depth_points(depth, T, self.K, self.step,
                                floor + max(cfg.step_height_m, BRAKE_FLOOR_M), cfg.robot_z_top)
+            pts = pts[off_the_climb(pts[:, :2], climb_region, self._obstacles_undilated,
+                                    self.origin, self.resolution)]
             front, _, half_w = self._collision_fp
             gap = path_gap(pts[:, :2], np.vstack([init_p[None, :2], dense[0][:, :2]]), half_w, front)
             moved = 0.0

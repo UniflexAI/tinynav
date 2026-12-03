@@ -991,6 +991,37 @@ def test_the_depth_brake_brakes_nothing_scan_plans_past():
     assert brake.BRAKE_SIDE_M < planning_node.SCAN_MARGIN_M
 
 
+def test_the_depth_brake_leaves_steps_in_the_climb_region_to_the_grid(monkeypatch):
+    """Stairs rise above the floor the robot stands on: where the grid lets them be climbed
+    (the climb region), the brake must not read them as a wall."""
+    from types import SimpleNamespace
+    from tinynav.core import brake, planning_node
+    steps = np.vstack([np.c_[np.full(20, x), np.linspace(-0.1, 0.1, 20), np.full(20, z)]
+                       for x, z in ((0.8, 0.15), (1.1, 0.3), (1.4, 0.45))])
+    monkeypatch.setattr(planning_node, 'depth_points', lambda *a: steps)
+    node = PlanningNode.__new__(PlanningNode)
+    node.obstacle_config = ROBOT_CONFIG.obstacle
+    node.K, node.step = np.eye(3), 1
+    node._collision_fp = (0.34, 0.36, 0.17)
+    node._scan_dense = np.c_[np.linspace(0.1, 3.0, 30), np.zeros((30, 6))][None]
+    node.origin, node.resolution = np.array([-2.0, -2.0, 0.0]), 0.1
+    node._obstacles_undilated = np.zeros((40, 40), bool)
+    published = []
+    node.brake_pub = SimpleNamespace(publish=lambda m: published.append(m.data))
+
+    def speed(climb_region):
+        node._brake, node._brake_last = brake.Brake(0.6), None
+        node._publish_brake(None, np.eye(4), np.zeros(3), 0.0, climb_region)
+        return published[-1]
+
+    climb = np.zeros((40, 40), bool)
+    climb[25:, :] = True                                      # from x 0.5 m on
+    assert speed(None) == pytest.approx(brake.stopping_speed(0.8 - 0.34, 0.6))
+    assert speed(climb) == float('inf')
+    node._obstacles_undilated[31, 19:22] = True               # someone on the second step
+    assert speed(climb) == pytest.approx(brake.stopping_speed(1.1 - 0.34, 0.6))
+
+
 class TestLane:
     """lane_mask / route_offset: how far aside a detour may go."""
     from tinynav.core import planning_node as _pn

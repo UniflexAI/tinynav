@@ -59,6 +59,22 @@ def depth_points(depth, T, K, step, z_lo, z_hi):
     return pw[(rel >= z_lo) & (rel <= z_hi)]
 
 
+def off_the_climb(points_xy, climb_region, obstacles, origin, resolution):
+    """Bool per point of `points_xy` (N, 2; world m): False where its grid cell is in
+    `climb_region` and not one of `obstacles` -- a step the grid lets the robot climb
+    (planning_node.obstacles_from_columns' climb rule). Stairs rise above the floor the
+    robot stands on, so the height band alone reads them as a wall. True for points off
+    the grid, and for every point without a climb region."""
+    keep = np.ones(len(points_xy), bool)
+    if climb_region is None or not len(points_xy):
+        return keep
+    idx = np.floor((np.asarray(points_xy) - origin[:2]) / resolution).astype(np.int64)
+    on = np.all((idx >= 0) & (idx < np.array(climb_region.shape)), axis=1)
+    i, j = idx[on, 0], idx[on, 1]
+    keep[on] = ~climb_region[i, j] | obstacles[i, j]
+    return keep
+
+
 @njit(cache=True, nogil=True)
 def _along(points, a, seg, length, s0, near_m, lo, hi):
     """Each point's arc length along the polyline (segments a + t seg, starting s0) at its
