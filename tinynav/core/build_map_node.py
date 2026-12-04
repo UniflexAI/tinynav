@@ -45,7 +45,7 @@ from tinynav.core.math_utils import (
     tf2np,
 )
 from tinynav.core.models_trt import Dinov2TRT, LightGlueTRT, SigLIPTRT, SuperPointTRT
-from tinynav.core.raycasting import run_raycasting_loopy
+from tinynav.core.func import run_raycasting_loopy
 from tinynav.core.semantic_retrieval import normalize_embedding
 from tinynav.core.vlad import compute_vlad, train_vocabulary_streaming
 from tool.video_db import VideoDB

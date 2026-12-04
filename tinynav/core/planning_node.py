@@ -21,7 +21,7 @@ from builtin_interfaces.msg import Time as RosTime
 from tinynav_msgs.msg import Trajectory, TrajectoryWaypoint
 from codetiming import Timer
 from tinynav.core.math_utils import rotvec_to_matrix, quat_to_matrix, matrix_to_quat, msg2np
-from tinynav.core.raycasting import run_raycasting_loopy
+from tinynav.core.func import run_raycasting_loopy
 from tinynav.core.planning_prediction import PreviousPlan
 from tinynav.core.robot_specs import ROBOT_CONFIG, ObstacleConfig
 from tinynav.core.trajectory_timing import (
