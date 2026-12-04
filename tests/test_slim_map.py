@@ -230,6 +230,25 @@ def test_a_store_that_cannot_be_read_back_is_swapped_back_too(tmp_path, monkeypa
     assert not any(f.startswith('depths_slim_') for f in os.listdir(tmp_path))
 
 
+def test_a_store_with_other_keyframes_right_after_the_swap_is_swapped_back(tmp_path, monkeypatch, capsys):
+    _write_old_map(tmp_path, np.random.default_rng(24))
+    original = _stores(tmp_path)
+    encode, matches, shelf_class = slim_map.STORES['depths']
+
+    def edited_after_the_swap(path, flag):        # a keyframe added between the swap and the read-back
+        shelf = shelf_class(path, flag='w')
+        shelf[999] = np.zeros((4, 4), np.float32)
+        shelf.close()
+        return shelf_class(path, flag=flag)
+
+    monkeypatch.setitem(slim_map.STORES, 'depths', (encode, matches, edited_after_the_swap))
+    assert _run(tmp_path, *NO_CHECKS) == 2
+    err = capsys.readouterr().err
+    assert 'other keyframes' in err and 'the original is put back' in err and 'by hand' not in err
+    assert _stores(tmp_path)['depths'] == original['depths']
+    assert not any(f.startswith('depths_slim_') for f in os.listdir(tmp_path))
+
+
 def test_a_dry_run_reports_a_swap_a_stopped_run_left(tmp_path, capsys):
     _write_old_map(tmp_path, np.random.default_rng(33))
     _stopped_while_writing(tmp_path)
