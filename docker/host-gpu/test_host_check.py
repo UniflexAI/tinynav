@@ -135,6 +135,20 @@ class HostCheck(unittest.TestCase):
         self.assertIn('/usr/src/tensorrt/bin', paths)
         self.assertTrue(all(m.endswith(':ro') and str(self.root) not in m for m in mounts))
 
+    def test_trtexec_in_usr_bin_is_mounted_too(self):
+        # TensorRT 10.14+ debs: /usr/src/tensorrt/bin/trtexec is a symlink to /usr/bin/trtexec
+        self.assertNotIn('/usr/bin/trtexec:/usr/bin/trtexec:ro', self.run_check('--mounts').stdout.split())
+        self.fresh(self.x86)
+        (self.root / 'usr/bin').mkdir(parents=True)
+        (self.root / 'usr/bin/trtexec').touch(mode=0o755)
+        trtexec = self.root / 'usr/src/tensorrt/bin/trtexec'
+        trtexec.unlink()
+        trtexec.symlink_to(self.root / 'usr/bin/trtexec')
+        self.assertEqual(self.run_check('--no-docker').returncode, 0)
+        mounts = self.run_check('--mounts').stdout.split()
+        self.assertIn('/usr/src/tensorrt/bin:/usr/src/tensorrt/bin:ro', mounts)
+        self.assertIn('/usr/bin/trtexec:/usr/bin/trtexec:ro', mounts)
+
     def check_says(self, platform, cases):
         for spoil, said in cases:
             self.fresh(platform)

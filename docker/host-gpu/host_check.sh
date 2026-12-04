@@ -167,6 +167,11 @@ case "$mode" in
       echo "$d:$d:ro"
     done
     echo "$TRTEXEC_DIR:$TRTEXEC_DIR:ro"
+    # TensorRT 10.14+ from the CUDA repository puts the real trtexec in /usr/bin and only a
+    # symlink in $TRTEXEC_DIR; without this mount the symlink dangles in the container.
+    if [ -e "$ROOT/usr/bin/trtexec" ]; then
+      echo "/usr/bin/trtexec:/usr/bin/trtexec:ro"
+    fi
     ;;
   *)
     echo "This host can run the host-GPU image."

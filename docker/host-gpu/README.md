@@ -110,7 +110,9 @@ x86_64), and these read-only mounts from the host:
   loads its builder resource when building engines), file by file, so the container
   keeps its own system libraries;
 - TensorRT's Python packages (`tensorrt`, `tensorrt_lean`, `tensorrt_dispatch`) in
-  `/usr/lib/python3.10/dist-packages`, and `/usr/src/tensorrt/bin` (`trtexec`);
+  `/usr/lib/python3.10/dist-packages`, and `/usr/src/tensorrt/bin` (`trtexec`), plus
+  `/usr/bin/trtexec` when it exists (TensorRT 10.14+ from the CUDA repository installs
+  the real `trtexec` there and only a link in `/usr/src/tensorrt/bin`);
 - on a Jetson, `/usr/lib/aarch64-linux-gnu/nvidia`, only when the NVIDIA runtime does
   not provide it itself (newer runtimes do, and write into it).
 
