@@ -345,11 +345,11 @@ def slim(map_dir: str, dry_run: bool, safe) -> None:
         _fsync(map_dir)
         try:
             _read_back(map_dir, name, wrong='the original is put back')
-        except RuntimeError:                     # wrong, not stopped: a stopped run is finished by the next
-            _remove(map_dir, name)               # nothing has read it yet: undo the swap
-            _rename(map_dir, name + _PREV, name)
-            _fsync(map_dir)
-            raise
+        except Exception as e:                   # wrong or unreadable, not stopped: a stopped run is finished by the next
+            _put_back(map_dir, name)             # nothing has read it yet: undo the swap
+            if isinstance(e, RuntimeError):
+                raise
+            raise RuntimeError(f'{name}: the slimmed store does not read back ({e!r}); the original is put back') from e
         print(f'  {name}: {before / 2**30:.2f} -> {_store_bytes(map_dir, name) / 2**30:.2f} GiB; '
               f'the original is kept as {name}{_PREV} {_BACKUP_HINT}')
 
@@ -365,6 +365,13 @@ def drop_backups(map_dir: str) -> None:
         print(f'  {name}: backup dropped, {freed / 2**30:.2f} GiB freed')
 
 
+def _put_back(map_dir: str, name: str) -> None:
+    """The backup in the store's place, in the order `_recover` finishes when cut short."""
+    _remove(map_dir, name)
+    _rename(map_dir, name + _PREV, name)
+    _fsync(map_dir)
+
+
 def restore(map_dir: str) -> None:
     for name in STORES:
         if not _recover(map_dir, name):
@@ -375,9 +382,7 @@ def restore(map_dir: str) -> None:
             if sorted(_keys(cur)) != sorted(_keys(prev)):
                 raise RuntimeError(f'{name}: keyframes were added or removed since it was slimmed, and putting the '
                                    f'backup back would undo that; if that is wanted, move {name}{_PREV} over it by hand')
-        _remove(map_dir, name)
-        _rename(map_dir, name + _PREV, name)
-        _fsync(map_dir)
+        _put_back(map_dir, name)
         print(f'  {name}: original put back')
 
 
