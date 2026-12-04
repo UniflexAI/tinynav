@@ -51,6 +51,9 @@ class TinynavToColmapConverter:
         # shelve.open defaults to flag='c', so reading it created an empty db and
         # extracted zero images, leaving rgb_image_size None.
         self.rgb_images = VideoDB(dir_path=f"{self.input_dir}/rgb_images_db", mode="read")
+        if not self.rgb_images.ts_to_idx:
+            raise SystemExit(f"{self.input_dir} has no RGB video: it was built without --save_rgb, "
+                             "and the COLMAP/NeRF export needs it")
         self.T_rgb_to_infra1 = np.load(self.input_dir / "T_rgb_to_infra1.npy", allow_pickle=True)
         if self.T_rgb_to_infra1.ndim == 0:
             # build_map_node saves None when the rig publishes no rgb->infra1
