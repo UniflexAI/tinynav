@@ -1,8 +1,11 @@
+from __future__ import annotations
 import io
 import json
 import os
 import re
-from typing import Optional
+from pathlib import Path
+from threading import Lock
+from typing import List, Optional
 
 import numpy as np
 from fastapi import APIRouter, HTTPException
@@ -14,6 +17,7 @@ from ..map_renderer import render_map
 from ..state import runner
 
 router = APIRouter(tags=['map'])
+_build_lock = Lock()
 
 
 def _require_node():
@@ -28,18 +32,24 @@ class MapBuildRequest(BaseModel):
 
 @router.post('/build')
 def map_build(req: MapBuildRequest = MapBuildRequest()):
-    node = _require_node()
-    if req.bag_name:
-        node.set_active_bag(req.bag_name)
-    active_bag = node.active_bag_path
-    if active_bag is None or not os.path.exists(os.path.join(active_bag, 'bag_0.db3')):
-        raise HTTPException(400, 'No verified bag available — select a bag or record a new one')
-    if node.state == 'rosbag_build_map':
-        raise HTTPException(409, 'Already building map')
-    if node.state not in ('idle',):
-        raise HTTPException(409, f'Cannot build map while in state: {node.state}')
-    node.cmd_map_build()
-    return {'ok': True}
+    with _build_lock:
+        node = _require_node()
+        if node.state != 'idle':
+            raise HTTPException(409, f'Cannot build map while in state: {node.state}')
+        if req.bag_name:
+            if not re.fullmatch(r'[a-zA-Z0-9_-]+', req.bag_name):
+                raise HTTPException(400, 'Invalid bag name')
+            node.set_active_bag(req.bag_name)
+            if node.active_bag_path is None or Path(node.active_bag_path).name != req.bag_name:
+                raise HTTPException(404, f'Bag {req.bag_name!r} not found')
+        active_bag = node.active_bag_path
+        if active_bag is None:
+            raise HTTPException(400, 'No verified bag available — select a bag or record a new one')
+        bag = Path(active_bag)
+        if not (bag / 'metadata.yaml').is_file() or not any(bag.glob('*.db3')):
+            raise HTTPException(400, 'The selected bag has no finalized SQLite recording')
+        node.cmd_map_build()
+        return {'ok': True}
 
 
 @router.get('/current')
@@ -193,7 +203,7 @@ def _snap_to_sdf(map_path: str, x: float, y: float, search_radius: int = 8, sdf_
 
 class MapPoiCreateRequest(BaseModel):
     name: str
-    position: list[float]  # [x, y, z]  — z will be snapped from SDF
+    position: List[float]  # [x, y, z]  — z will be snapped from SDF
 
 
 @router.post('/preview/{map_name}/pois')

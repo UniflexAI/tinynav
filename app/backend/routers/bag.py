@@ -1,7 +1,10 @@
+from threading import Lock
+
 from fastapi import APIRouter, HTTPException
 from ..state import runner
 
 router = APIRouter(tags=['bag'])
+_recording_lock = Lock()
 
 
 def _require_node():
@@ -12,31 +15,30 @@ def _require_node():
 
 @router.post('/start')
 def bag_start():
-    node = _require_node()
-    if node.state == 'realsense_bag_record':
-        raise HTTPException(409, 'Already recording')
-    if node.state not in ('idle',):
-        raise HTTPException(409, f'Cannot start bag while in state: {node.state}')
-    node.cmd_bag_start()
-    return {'ok': True}
+    with _recording_lock:
+        node = _require_node()
+        if node.state != 'idle':
+            raise HTTPException(409, f'Cannot start bag while in state: {node.state}')
+        node.cmd_bag_start()
+        return {'ok': True}
 
 
 @router.post('/stop')
 def bag_stop():
-    node = _require_node()
-    if node.state != 'realsense_bag_record':
-        raise HTTPException(409, 'Not recording')
-    node.cmd_bag_stop()
-    return {'ok': True}
+    with _recording_lock:
+        node = _require_node()
+        if node.state != 'realsense_bag_record':
+            raise HTTPException(409, 'Not recording')
+        saved = node.cmd_bag_stop()
+        return {'ok': True, 'bagPath': saved}
 
 
 @router.get('/status')
 def bag_status():
     node = _require_node()
-    import os
-    bag_file = os.path.join(node.bag_path, 'bag_0.db3')
+    is_recording = node.state == 'realsense_bag_record'
     return {
-        'status': 'recording' if node.state == 'realsense_bag_record' else 'idle',
-        'bagFileReady': os.path.exists(bag_file),
-        'bagPath': node.bag_path,
+        'status': 'recording' if is_recording else 'idle',
+        'bagFileReady': not is_recording and node.active_bag_path is not None,
+        'bagPath': node.bag_path if is_recording else node.active_bag_path,
     }

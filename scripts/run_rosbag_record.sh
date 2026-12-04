@@ -22,9 +22,15 @@ else
     mkdir -p "$(dirname "$output_dir")"
 fi
 
-ros2 bag record \
+cache_size=2147483648
+if [[ "${ROS_DISTRO:-}" == "foxy" ]]; then
+    # Foxy counts cached messages instead of bytes.
+    cache_size=0
+fi
+
+exec ros2 bag record \
     --output "${output_dir}" \
-    --max-cache-size 2147483648 \
+    --max-cache-size "${cache_size}" \
     /camera/camera/infra1/camera_info \
     /camera/camera/infra1/image_rect_raw \
     /camera/camera/infra1/metadata \

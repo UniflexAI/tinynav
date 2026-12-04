@@ -10,8 +10,11 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import threading
 import time
+from datetime import datetime
+from pathlib import Path as FilePath
 
 import cv2
 import numpy as np
@@ -217,6 +220,9 @@ class BackendNode(Ros2NodeManager):
 
         # Path to the last successfully verified bag (after stop + ros2 bag info check)
         self._last_verified_bag: str | None = None
+        self._looper_map_worker = os.environ.get('TINYNAV_LOOPER_MAP_WORKER')
+        self._looper_map_proc: subprocess.Popen | None = None
+        self._looper_map_error: str | None = None
 
         # Nav nodes (map_node + cmd_vel_control) managed independently of _stop_all
         self._nav_nodes_running: bool = False
@@ -465,7 +471,7 @@ class BackendNode(Ros2NodeManager):
         self.get_logger().info(f'BackendNode ROS_DOMAIN_ID={domain}')
         try:
             result = subprocess.run(
-                ['ros2', 'node', 'list'], capture_output=True, text=True, timeout=3
+                ['ros2', 'node', 'list', '--no-daemon'], capture_output=True, text=True, timeout=3
             )
             if '/insight_full' in result.stdout.splitlines():
                 self._sensor_mode = 'looper'
@@ -681,13 +687,15 @@ class BackendNode(Ros2NodeManager):
             nav_nodes = self._nav_nodes_running
             nav_paused = self._nav_paused
             nav_active = self._nav_active
+            map_error = self._looper_map_error
         bag_files_exist = self.active_bag_path is not None
         map_files_exist = os.path.exists(os.path.join(self.map_path, 'occupancy_grid.npy'))
         return {
             'battery': battery,
             'bagStatus': 'recording' if raw == 'realsense_bag_record' else 'idle',
             'bagFileReady': bag_files_exist,
-            'mapStatus': self._derive_map_status(raw, pct, map_files_exist),
+            'mapStatus': 'failed' if map_error else self._derive_map_status(raw, pct, map_files_exist),
+            'mapError': map_error,
             'mappingPercent': pct,
             'navStatus': 'navigating' if raw == 'navigation' else 'idle',
             'rawState': raw,
@@ -915,9 +923,8 @@ class BackendNode(Ros2NodeManager):
         if active is None:
             self.get_logger().warn('No verified bag available for map building')
             return
-        bag_file = os.path.join(active, 'bag_0.db3')
-        if not os.path.exists(bag_file):
-            self.get_logger().warn(f'bag_0.db3 not found in {active}')
+        if not (FilePath(active) / 'metadata.yaml').is_file():
+            self.get_logger().warn(f'No finalized bag metadata found in {active}')
             return
         # Remove existing map path so build_map_node creates a fresh real directory.
         # If map_path is a symlink, shutil.move would rename the symlink (not the target),
@@ -949,7 +956,7 @@ class BackendNode(Ros2NodeManager):
             [
                 'uv', 'run', 'python', '/tinynav/tinynav/core/build_map_node.py',
                 '--map_save_path', self.map_path,
-                '--bag_file', bag_file,
+                '--bag_file', active,
             ],
             env=_env,
         )
@@ -1029,9 +1036,71 @@ class BackendNode(Ros2NodeManager):
 
 
     def cmd_map_build(self):
+        if self._sensor_mode == 'looper' and self._looper_map_worker:
+            self._start_looper_map_worker()
+            return
         self._stop_sensor_procs()
         self._stop_all()
         self._start('rosbag_build_map')
+
+    def _start_looper_map_worker(self):
+        root = FilePath(self.tinynav_db_path)
+        worker = FilePath(self._looper_map_worker)
+        staging = tempfile.TemporaryDirectory(prefix='.map-build-', dir=str(root))
+        stamp = datetime.now().strftime('%Y_%m_%d_%H_%M_%S_%f')
+        self.state = 'rosbag_build_map'
+        with self._lock:
+            self.mapping_percent = 0.0
+            self._looper_map_error = None
+        try:
+            proc = self._launch_proc_tee('build_map_node', [
+                'bash', str(worker), '--bag_file', self.active_bag_path,
+                '--map_save_path', staging.name,
+            ], cwd=str(worker.parent))
+        except Exception:
+            staging.cleanup()
+            self.state = 'idle'
+            self._pub_state()
+            raise
+        self._looper_map_proc = proc
+        self._pub_state()
+        threading.Thread(target=self._finish_looper_map_worker, args=(proc, staging, stamp), daemon=True).start()
+
+    def _finish_looper_map_worker(self, proc, staging, stamp):
+        root = FilePath(self.tinynav_db_path)
+        maps = root / 'maps'
+        stage = FilePath(staging.name)
+        pending_link = root / f'.map-link-{stamp}'
+        try:
+            code = proc.wait()
+            if code:
+                raise RuntimeError(f'Map builder exited with code {code}')
+            for name in ('poses.npy', 'occupancy_grid.npy', 'occupancy_meta.npy', 'sdf_map.npy'):
+                path = stage / name
+                if not path.is_file() or path.stat().st_size == 0:
+                    raise RuntimeError(f'Map builder did not produce {name}')
+            maps.mkdir(exist_ok=True)
+            destination = maps / f'map_{stamp}'
+            with (stage / 'pois.json').open('w') as file:
+                json.dump({'0': {'id': 0, 'name': 'home', 'position': [0.0, 0.0, 0.0]}}, file)
+            stage.rename(destination)
+            pending_link.symlink_to(destination)
+            active = FilePath(self.map_path)
+            if active.is_dir() and not active.is_symlink():
+                active.rename(maps / f'map_previous_{stamp}')
+            pending_link.replace(active)
+            with self._lock:
+                self.mapping_percent = 100.0
+        except (OSError, RuntimeError) as exc:
+            self.get_logger().error(str(exc))
+            with self._lock:
+                self._looper_map_error = str(exc)
+        finally:
+            pending_link.unlink(missing_ok=True)
+            staging.cleanup()
+            self._looper_map_proc = None
+            self.state = 'idle'
+            self._pub_state()
 
     def _publish_cmd_pois(self, poi_id: int | None) -> bool:
         """Publish the selected POI to map_node as JSON on /mapping/cmd_pois.
@@ -1188,6 +1257,7 @@ class NodeRunner:
 
     def stop(self):
         if self.node:
+            self.node._kill_proc(self.node._looper_map_proc)
             try:
                 self.node.destroy_node()
             except Exception:

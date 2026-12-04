@@ -5,6 +5,7 @@ pois.json schema:
   { "<id_str>": {"id": int, "name": str, "position": [x, y, z]} }
 """
 from __future__ import annotations
+from typing import List
 
 import json
 import os
@@ -44,7 +45,7 @@ def _save_pois(node, pois: dict):
 
 class PoiCreateRequest(BaseModel):
     name: str
-    position: list[float]   # [x, y, z]
+    position: List[float]   # [x, y, z]
 
 
 @router.get('/map/pois')
