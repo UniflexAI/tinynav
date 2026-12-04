@@ -190,6 +190,25 @@ class WhichDescription(unittest.TestCase):
         self.assertEqual(fg.described, 2)
         self.assertEqual(len(loads), 1)
 
+    def test_a_remembered_basis_failure_raises_a_new_exception_each_time(self):
+        fg = _Stub(self.value, os.path.join(self.dir.name, 'missing.npz'))
+        raised = []
+        for _ in range(2):
+            with self.assertRaisesRegex(RuntimeError, 'missing.npz'):
+                fg.basis
+            raised.append(fg._basis)
+        self.assertIsInstance(raised[0], str)  # what is kept is why, not an exception and its frames
+
+    def test_a_basis_of_the_wrong_shape_does_not_load(self):
+        bad = os.path.join(self.dir.name, 'bad.npz')
+        np.savez(bad, mean=np.zeros(256, np.float32), components=np.zeros((32, 128), np.float32))
+        with self.assertRaises(ValueError):
+            load_basis(bad)
+        fg = _Stub(self.value, bad)
+        with self.assertLogs(flexglue.log, 'WARNING'):
+            out = fg._description({COMPACT_KEY: compress_description(self.value, self.basis)}, np.zeros((4, 4), np.uint8))
+        self.assertIs(out, self.value)
+
     def test_add_features_compact_stores_only_the_compact_key(self):
         fg = _Stub(self.value, self.path)
         out = fg.add_features({'kpts': 1}, np.zeros((4, 4), np.uint8), compact=True)
