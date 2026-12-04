@@ -29,4 +29,5 @@ def argv(robot=ROBOT_CONFIG, yaw_bias_path=YAW_BIAS_PATH):
 if __name__ == '__main__':
     args = argv()
     sys.stdout.flush()
-    os.execv(args[0], args + sys.argv[1:])
+    # argv[0] the launcher, so a process list still names the node by its script.
+    os.execv(args[0], [os.path.abspath(__file__)] + args[1:] + sys.argv[1:])

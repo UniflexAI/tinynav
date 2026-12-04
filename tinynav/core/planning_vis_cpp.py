@@ -25,4 +25,5 @@ def argv():
 
 if __name__ == "__main__":
     args = argv()
-    os.execv(args[0], args)
+    # argv[0] the launcher, so a process list still names the node by its script.
+    os.execv(args[0], [os.path.abspath(__file__)] + args[1:])
