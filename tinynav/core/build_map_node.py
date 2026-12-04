@@ -914,7 +914,9 @@ class BuildMapNode(Node):
                 self.mapping_save_finished_pub.publish(save_finished_msg)
                 self.get_logger().info("Published data save finished signal")
 
-            except Exception:
+            except Exception as e:
+                # The [ERROR] line is what pilot's build record reads a reason from; the traceback follows.
+                self.get_logger().error(f"Error during mapping save: {e}")
                 logger.exception("Error during mapping save")
                 # Still publish completion signal even if there was an error
                 save_finished_msg = Bool()
