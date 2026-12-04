@@ -4,12 +4,15 @@ from geometry_msgs.msg import Twist
 from nav_msgs.msg import Path
 from nav_msgs.msg import Odometry
 from std_msgs.msg import Bool
+from builtin_interfaces.msg import Time as RosTime
 from rclpy.qos import DurabilityPolicy, QoSProfile
 from scipy.spatial.transform import Rotation as R
 import numpy as np
 import logging
 import time
 from tinynav.core.robot_specs import ROBOT_CONFIG
+from tinynav.core.trajectory_timing import REVERSE_REACTION_TIME_S, lookahead_segment, stamp_ns
+from tinynav.platforms.trajectory_pid import ReverseDistanceLimit, TrajectoryPID
 
 # Module-level logger for cases where self.get_logger() is not available
 logger = logging.getLogger(__name__)
@@ -19,9 +22,23 @@ class CmdVelControlNode(Node):
         super().__init__('cmd_vel_control_node')
         self.robot = ROBOT_CONFIG
         self.logger = self.get_logger()  # Use ROS2 logger
-        self.cmd_pub = self.create_publisher(Twist, '/cmd_vel', 10)
+        self.declare_parameter('trajectory_pid', self.robot.name == 'r1')
+        self.trajectory_pid = None
+        if self.get_parameter('trajectory_pid').value:
+            from tinynav_msgs.msg import Trajectory
+
+            self.trajectory_pid = TrajectoryPID(
+                self.robot.camera_x - self.robot.control_x,
+                self.robot.camera_y - self.robot.control_y,
+            )
+            self.create_subscription(Trajectory, '/planning/trajectory', self.trajectory_callback, 10)
+            self.trajectory_active_pub = self.create_publisher(RosTime, '/planning/trajectory_active', 10)
+            self.cmd_pub = self.create_publisher(Twist, '/tinynav/pid_preview/cmd_vel', 10)
+        else:
+            self.create_subscription(Path, '/planning/trajectory_path', self.path_callback, 10)
+            self.cmd_pub = self.create_publisher(Twist, '/cmd_vel', 10)
         self.pose_sub = self.create_subscription(Odometry, '/slam/odometry', self.pose_callback, 10)
-        self.create_subscription(Path, '/planning/trajectory_path', self.path_callback, 10)
+        self.last_pose_update_time = None
         self.T_robot_to_camera = np.array([
             [0, -1, 0, 0],
             [0, 0, -1, 0],
@@ -34,7 +51,7 @@ class CmdVelControlNode(Node):
 
         # === Control loop (ported from planning_node_compare style) ===
         # Planner input is typically 7-10 Hz; over-driving cmd publish rate amplifies jitter.
-        self.cmd_rate_hz = 12.0
+        self.cmd_rate_hz = 20.0 if self.trajectory_pid is not None else 12.0
         # Use minima; actual stale thresholds are scaled by observed planner period.
         self.path_stale_slow_s = 0.35
         self.path_stale_stop_s = 0.8
@@ -44,17 +61,27 @@ class CmdVelControlNode(Node):
         self.max_angular_acc = 0.8  # rad/s^2
         self.max_angular_speed = self.robot.max_angular_vel  # rad/s
         self.max_forward_speed = self.robot.max_linear_vel  # m/s
-        self.planner_dt = 0.1       # trajectory dt in planning_node
-        # planning_node publishes path with for j in range(..., step=10), so points are ~1.0 s apart.
-        self.path_pose_stride = 10
         self.path_period_ema = 0.12
         self.path_filter_tau = 0.30
-        self.lookahead_steps = 1
         # Static-friction compensation: very small vx often cannot move the robot.
         self.min_effective_linear_speed = self.robot.min_linear_vel
         self.min_effective_angular_speed = self.robot.min_angular_vel
         self.linear_engage_threshold = 0.04
-        self.fixed_reverse_speed = 0.3
+        self.fixed_reverse_speed = self.robot.max_reverse_vel
+        self.reverse_limit = None
+        if self.robot.max_reverse_distance is not None:
+            self.reverse_limit = ReverseDistanceLimit(
+                self.robot.max_reverse_distance,
+                self.robot.camera_x - self.robot.control_x,
+                self.robot.camera_y - self.robot.control_y,
+                self.robot.reverse_deadband,
+            )
+        if self.robot.reverse_deadband is not None:
+            calibration = self.robot.reverse_deadband
+            self.logger.info(
+                f"R1 reverse distance guard: start={calibration.start_speed}, "
+                f"sustain={calibration.sustain_speed}, stop_reserve={calibration.pulse_stop_reserve:.3f}m"
+            )
         # Hack: if path first segment points far away from robot heading,
         # rotate in place instead of publishing near-zero cmd_vel.
         self.force_turn_heading_threshold = np.deg2rad(80.0)
@@ -72,6 +99,9 @@ class CmdVelControlNode(Node):
 
     def _on_paused(self, msg: Bool):
         self._paused = msg.data
+        if self.trajectory_pid is not None and self._paused:
+            self.trajectory_pid.clear()
+            self.last_path_update_time = None
         if not self._paused:
             # Reset prev_cmd so resume starts from zero cleanly
             self.prev_cmd = Twist()
@@ -80,6 +110,10 @@ class CmdVelControlNode(Node):
         was_active = self._nav_active
         self._nav_active = bool(msg.data)
         if was_active and not self._nav_active:
+            if self.trajectory_pid is not None:
+                self.trajectory_pid.clear()
+            if self.reverse_limit is not None:
+                self.reverse_limit.reset()
             self.latest_cmd = Twist()
             self.prev_cmd = Twist()
             self.last_path_update_time = None
@@ -88,7 +122,30 @@ class CmdVelControlNode(Node):
             self.cmd_pub.publish(Twist())
 
     def pose_callback(self, msg):
+        if self.reverse_limit is not None:
+            if msg.header.frame_id != "world" or msg.child_frame_id != "camera":
+                return
+            try:
+                self.reverse_limit.observe(msg, self.prev_cmd.linear.x)
+            except ValueError:
+                return
+        if (self.trajectory_pid is None or self.pose is None
+                or stamp_ns(msg.header.stamp) != stamp_ns(self.pose.header.stamp)):
+            self.last_pose_update_time = time.monotonic()
         self.pose = msg
+
+    def _note_path_update(self):
+        now = time.monotonic()
+        if self.last_path_update_time is not None:
+            period = np.clip(now - self.last_path_update_time, 0.05, 0.5)
+            self.path_period_ema = 0.85 * self.path_period_ema + 0.15 * float(period)
+        self.last_path_update_time = now
+
+    def trajectory_callback(self, msg):
+        if not self._nav_active or self._paused:
+            return
+        if self.trajectory_pid.queue_trajectory(msg) and not msg.waypoints:
+            self.last_path_update_time = None
 
     def _clamp_step(self, target: float, current: float, max_delta: float) -> float:
         return float(np.clip(target - current, -max_delta, max_delta) + current)
@@ -106,13 +163,36 @@ class CmdVelControlNode(Node):
             self.prev_cmd = Twist()
             return
 
+        activated = None
+        pose_fresh = self.last_pose_update_time is not None and now - self.last_pose_update_time <= 0.2
+        if self.trajectory_pid is not None and pose_fresh:
+            activated = self.trajectory_pid.activate_due(self.pose)
+            if activated is not None:
+                self._note_path_update()
+                now = time.monotonic()
+
         # Stale-path protection: slow down, then stop if planner has not refreshed.
         age = float('inf') if self.last_path_update_time is None else (now - self.last_path_update_time)
         stale_slow_s = max(self.path_stale_slow_s, self.path_period_ema * self.path_stale_slow_factor)
         stale_stop_s = max(self.path_stale_stop_s, self.path_period_ema * self.path_stale_stop_factor)
         target_cmd = Twist()
-        target_cmd.linear.x = self.latest_cmd.linear.x
-        target_cmd.angular.z = self.latest_cmd.angular.z
+        if self.trajectory_pid is None:
+            target_cmd.linear.x = self.latest_cmd.linear.x
+            target_cmd.angular.z = self.latest_cmd.angular.z
+        else:
+            command = None
+            if age <= stale_stop_s and pose_fresh:
+                command = self.trajectory_pid.command(self.pose, min(dt, 0.2))
+            if command is None:
+                self.trajectory_pid.reset()
+                self.prev_cmd = Twist()
+                self.cmd_pub.publish(self.prev_cmd)
+                return
+            if activated is not None:
+                self.trajectory_active_pub.publish(activated)
+            vx, vyaw = command
+            target_cmd.linear.x = float(np.clip(vx, -self.fixed_reverse_speed, self.max_forward_speed))
+            target_cmd.angular.z = vyaw
         if age > stale_stop_s:
             target_cmd.linear.x = 0.0
             target_cmd.angular.z = 0.0
@@ -123,10 +203,38 @@ class CmdVelControlNode(Node):
         out = Twist()
         out.linear.y = 0.0
 
+        if self.trajectory_pid is not None:
+            slew_dt = min(dt, 0.2)
+            out.linear.x = self._clamp_step(
+                target_cmd.linear.x, self.prev_cmd.linear.x, self.max_linear_acc * slew_dt
+            )
+            if self.reverse_limit is not None:
+                if self.robot.reverse_deadband is not None and out.linear.x < 0.0:
+                    if target_cmd.linear.x >= 0.0 or self.prev_cmd.linear.x > 0.0:
+                        out.linear.x = 0.0
+                out.linear.x = self.reverse_limit.limit(
+                    out.linear.x, self.max_linear_acc, REVERSE_REACTION_TIME_S,
+                    previous_vx=self.prev_cmd.linear.x, fresh_path=age <= stale_slow_s,
+                )
+            yaw_target = float(np.clip(target_cmd.angular.z, -self.max_angular_speed, self.max_angular_speed))
+            out.angular.z = self._clamp_step(
+                yaw_target, self.prev_cmd.angular.z, self.max_angular_acc * slew_dt
+            )
+            self.cmd_pub.publish(out)
+            self.prev_cmd = out
+            return
+
         # Reverse is a predefined planner vocabulary: straight back at fixed speed.
         # Do not smooth or re-lock it here; just pass it through while stale/paused guards still work.
         if target_cmd.linear.x < 0.0:
             out.linear.x = target_cmd.linear.x
+            if self.reverse_limit is not None:
+                if not pose_fresh:
+                    out.linear.x = 0.0
+                out.linear.x = self.reverse_limit.limit(
+                    out.linear.x, self.max_linear_acc, REVERSE_REACTION_TIME_S,
+                    previous_vx=self.prev_cmd.linear.x, fresh_path=age <= stale_slow_s,
+                )
             out.angular.z = 0.0
             self.cmd_pub.publish(out)
             self.prev_cmd = out
@@ -169,11 +277,7 @@ class CmdVelControlNode(Node):
 
         ros_now = self.get_clock().now().to_msg()
         self.last_path_time = ros_now.sec + ros_now.nanosec * 1e-9
-        now_mono = time.monotonic()
-        if self.last_path_update_time is not None:
-            period = np.clip(now_mono - self.last_path_update_time, 0.05, 0.5)
-            self.path_period_ema = 0.85 * self.path_period_ema + 0.15 * float(period)
-        self.last_path_update_time = now_mono
+        self._note_path_update()
 
         def msg2np(msg):
             T = np.eye(4)
@@ -185,15 +289,13 @@ class CmdVelControlNode(Node):
             return T
         
         T1 = msg2np(self.path.poses[0])
-        step_idx = int(min(self.lookahead_steps, len(self.path.poses) - 1))
+        step_idx, dt = lookahead_segment(self.path.poses)
         T2 = msg2np(self.path.poses[step_idx])
         T_robot_1 = T1 @ self.T_robot_to_camera
         T_robot_2 = T2 @ self.T_robot_to_camera
         T_robot_2_to_1 = np.linalg.inv(T_robot_1) @ T_robot_2
         p = T_robot_2_to_1[:3, 3]
         heading_err = float(np.arctan2(p[1], p[0]))
-        # dt must match actual spacing between published Path poses, not raw trajectory dt.
-        dt = self.planner_dt * self.path_pose_stride * max(1, step_idx)
         linear_velocity_vec = p / dt
         r = R.from_matrix(T_robot_2_to_1[:3, :3])
         angular_velocity_vec = r.as_rotvec() / dt
