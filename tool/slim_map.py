@@ -80,11 +80,10 @@ def _depth_matches(original, new) -> bool:
     with only unusable depths dropped. What is not a depth must be copied unchanged."""
     if not _is_depth(original):
         return _same(original, new)
-    # The original rounded to the mm and decoded, bit for bit: the decoding is exact and one to
-    # one, so millimetres and depth on a mm grid must come back unchanged. (A tolerance in metres
-    # is narrower than float32's step beyond ~32 m and refused right ones there.)
-    mm = TinyNavDB.encode_depth(TinyNavDB.decode_depth(original))
-    return _same_bits(TinyNavDB.decode_depth(mm), TinyNavDB.decode_depth(new))
+    # Unchanged (the common, cheap case), else the original rounded to the mm and decoded, bit
+    # for bit: the decoding is exact and one to one.
+    want, got = TinyNavDB.decode_depth(original), TinyNavDB.decode_depth(new)
+    return _same_bits(want, got) or _same_bits(TinyNavDB.decode_depth(TinyNavDB.encode_depth(want)), got)
 
 
 def _same(a, b) -> bool:
@@ -237,26 +236,28 @@ def _pending(map_dir: str, name: str) -> tuple[int, int, int]:
     return total, todo, saved
 
 
+def _has(map_dir: str, name: str, suffix: str = '') -> bool:
+    return bool(_files(map_dir, name + suffix))
+
+
 def _stopped_run(map_dir: str, name: str) -> bool:
-    """A stopped run left a half-written store, or the backup without the store."""
-    return bool(_files(map_dir, name + _NEW)) or (bool(_files(map_dir, name + _PREV)) and not _files(map_dir, name))
+    """A stopped run left a half-written store, or the backup without the store: what _recover finishes."""
+    return _has(map_dir, name, _NEW) or (_has(map_dir, name, _PREV) and not _has(map_dir, name))
 
 
 def _recover(map_dir: str, name: str) -> bool:
     """Finish what a stopped run left of one store; True when its backup is in place."""
-    def has(suffix):
-        return bool(_files(map_dir, name + suffix))
-    if has(_PREV) and not has(''):
-        if has(_NEW):
+    if _has(map_dir, name, _PREV) and not _has(map_dir, name):
+        if _has(map_dir, name, _NEW):
             _rename(map_dir, name + _NEW, name)
             print(f'  {name}: finished a swap a stopped run left')
         else:
             _rename(map_dir, name + _PREV, name)
             print(f'  {name}: put the original back (a stopped run left it as the backup only)')
-    if has(_NEW):
+    if _has(map_dir, name, _NEW):
         _remove(map_dir, name + _NEW)
         print(f'  {name}: removed a half-written store a stopped run left')
-    return has(_PREV)
+    return _has(map_dir, name, _PREV)
 
 
 def _write_new(map_dir: str, name: str) -> None:
