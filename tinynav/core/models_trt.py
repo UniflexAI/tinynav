@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import tensorrt as trt
 import numpy as np
 import cv2
@@ -49,10 +51,15 @@ class TRTBase:
         TRT_LOGGER = trt.Logger(trt.Logger.WARNING)
         with open(engine_path, "rb") as f, trt.Runtime(TRT_LOGGER) as runtime:
             self.engine = runtime.deserialize_cuda_engine(f.read())
+        if self.engine is None:
+            raise RuntimeError(f"Could not deserialize TensorRT engine {engine_path}")
         self.context = self.engine.create_execution_context()
         self.inputs, self.outputs, self.bindings, self.stream = self.allocate_buffers()
-        with Timer(name="[capture_graph]", text="[{name}] Elapsed time: {milliseconds:.0f} ms"):
-            self.graph_exec = self.capture_graph()
+        self._configure_bindings()
+        self.graph_exec = None
+        if os.environ.get("TINYNAV_TRT_CUDA_GRAPH", "1") != "0":
+            with Timer(name="[capture_graph]", text="[{name}] Elapsed time: {milliseconds:.0f} ms"):
+                self.graph_exec = self.capture_graph()
         logging.info(f"load {engine_path} done!")
 
     def _get_static_shape(self, name):
@@ -106,7 +113,7 @@ class TRTBase:
         return inputs, outputs, bindings, stream
 
 
-    def capture_graph(self):
+    def _configure_bindings(self):
         # Ensure dynamic input shapes are specified before first execution.
         for i in range(self.engine.num_io_tensors):
             name = self.engine.get_tensor_name(i)
@@ -114,10 +121,11 @@ class TRTBase:
                 shape = self._get_static_shape(name)
                 self.context.set_input_shape(name, shape)
 
-        cudart.cudaStreamBeginCapture(self.stream, cudart.cudaStreamCaptureMode.cudaStreamCaptureModeGlobal)
-
         for i in range(self.engine.num_io_tensors):
             self.context.set_tensor_address(self.engine.get_tensor_name(i), self.bindings[i])
+
+    def capture_graph(self):
+        cudart.cudaStreamBeginCapture(self.stream, cudart.cudaStreamCaptureMode.cudaStreamCaptureModeGlobal)
         self.context.execute_async_v3(stream_handle=self.stream)
 
         _, graph = cudart.cudaStreamEndCapture(self.stream)
@@ -133,7 +141,11 @@ class TRTBase:
                                    cudart.cudaMemcpyKind.cudaMemcpyHostToDevice,
                                    self.stream)
 
-        cudart.cudaGraphLaunch(self.graph_exec, self.stream)
+        if self.graph_exec is None:
+            if not self.context.execute_async_v3(stream_handle=self.stream):
+                raise RuntimeError("TensorRT inference failed")
+        else:
+            cudart.cudaGraphLaunch(self.graph_exec, self.stream)
 
         if "aarch64" not in platform.machine():
             for out in self.outputs:
@@ -143,6 +155,7 @@ class TRTBase:
         cudart.cudaEventRecord(event, self.stream)
         while cudart.cudaEventQuery(event)[0] == cudart.cudaError_t.cudaErrorNotReady:
             await asyncio.sleep(0)
+        cudart.cudaEventDestroy(event)
 
         results = {}
         for out in self.outputs:

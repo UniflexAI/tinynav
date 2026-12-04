@@ -4,7 +4,6 @@ import time
 
 import av
 import numpy as np
-import decord
 
 
 class VideoDB:
@@ -26,6 +25,7 @@ class VideoDB:
         self._stream = None
         self._container = None
         self._video_reader = None
+        self._opencv_reader = None
         self.is_gray = None
         self.write_count = 0
         self.write_total_s = 0.0
@@ -42,7 +42,18 @@ class VideoDB:
         else:
             self.ts_to_idx = self._load_meta()
             if os.path.exists(self.video_path):
-                self._video_reader = decord.VideoReader(self.video_path)
+                try:
+                    import decord
+                except ModuleNotFoundError as exc:
+                    if exc.name != 'decord':
+                        raise
+                    import cv2
+
+                    self._opencv_reader = cv2.VideoCapture(self.video_path)
+                    if not self._opencv_reader.isOpened():
+                        raise OSError(f'Cannot open video database {self.video_path}')
+                else:
+                    self._video_reader = decord.VideoReader(self.video_path)
 
     def _ensure_writer_stream(self, image: np.ndarray):
         h, w = image.shape[:2]
@@ -103,6 +114,14 @@ class VideoDB:
     def _decode_frame_by_index(self, frame_idx: int):
         if frame_idx < 0 or not os.path.exists(self.video_path):
             return None
+        if self._opencv_reader is not None:
+            import cv2
+
+            self._opencv_reader.set(cv2.CAP_PROP_POS_FRAMES, frame_idx)
+            ok, frame = self._opencv_reader.read()
+            if not ok:
+                return None
+            return cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) if self.is_gray else frame
         if self._video_reader is None:
             return None
         if frame_idx >= len(self._video_reader):
@@ -132,6 +151,8 @@ class VideoDB:
         return image
 
     def close(self):
+        if self._opencv_reader is not None:
+            self._opencv_reader.release()
         if self.mode == "write":
             if self._stream is not None:
                 for pkt in self._stream.encode(None):

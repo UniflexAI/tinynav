@@ -1,10 +1,11 @@
+from __future__ import annotations
+
 import numpy as np
 from numba import njit
 from scipy.spatial.transform import Rotation as R
 from geometry_msgs.msg import PoseStamped, TransformStamped
 from nav_msgs.msg import Odometry
 import cv2
-import fufpy
 from tinynav.core.func import lru_cache_numpy
 
 @njit(cache=True)
@@ -297,14 +298,17 @@ def estimate_pose(kpts_prev, kpts_curr, depth, K, idx_valid=None):
 
 # Union–find via fufpy (https://github.com/LuisScoccola/fufpy)
 def uf_init(n):
+    import fufpy
     return fufpy.dynamic_partition_create(int(n))
 
 
 def uf_union(a, b, uf, _rank=None):
+    import fufpy
     return fufpy.dynamic_partition_union(uf, int(a), int(b))
 
 
 def uf_all_sets_list(uf, min_component_size=1):
+    import fufpy
     out = []
     for part in fufpy.dynamic_partition_parts(uf):
         if part.size >= int(min_component_size):
