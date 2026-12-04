@@ -38,7 +38,7 @@ import urllib.request
 
 import numpy as np
 
-from tinynav.core.build_map_node import DEPTH_SCALE, DepthShelf, IntKeyShelf, TinyNavDB, shelf_files
+from tinynav.core.build_map_node import DepthShelf, IntKeyShelf, TinyNavDB, shelf_files
 
 #: Where a store is written before the swap, and where the original is kept after it.
 _NEW, _PREV = '_slim_new', '_slim_prev'
@@ -80,18 +80,11 @@ def _depth_matches(original, new) -> bool:
     with only unusable depths dropped. What is not a depth must be copied unchanged."""
     if not _is_depth(original):
         return _same(original, new)
-    want, got = TinyNavDB.decode_depth(original), TinyNavDB.decode_depth(new)
-    if want.shape != got.shape:
-        return False
-    if _same_bits(want, got):
-        return True
-    if TinyNavDB.is_packed_depth(original) or original.dtype == np.uint16:
-        return False                             # millimetres already: only bit for bit will do
-    kept, mm = got != 0, TinyNavDB.encode_depth(want)
-    # In millimetres: the stored value must be the original rounded to the mm. (A tolerance in
-    # metres is narrower than float32's step beyond ~32 m and refused right ones there.)
-    return np.array_equal(kept, mm != 0) and np.array_equal(
-        np.rint(got[kept].astype(np.float64) * float(DEPTH_SCALE)), mm[kept])
+    # The original rounded to the mm and decoded, bit for bit: the decoding is exact and one to
+    # one, so millimetres and depth on a mm grid must come back unchanged. (A tolerance in metres
+    # is narrower than float32's step beyond ~32 m and refused right ones there.)
+    mm = TinyNavDB.encode_depth(TinyNavDB.decode_depth(original))
+    return _same_bits(TinyNavDB.decode_depth(mm), TinyNavDB.decode_depth(new))
 
 
 def _same(a, b) -> bool:
@@ -105,6 +98,11 @@ def _same(a, b) -> bool:
             return _same_bits(a, b)              # NaN included
         return a.shape == b.shape and np.array_equal(a.astype(np.float32), b.astype(np.float32), equal_nan=True)
     return pickle.dumps(a) == pickle.dumps(b)
+
+
+def _keys(db) -> list:
+    """A shelf's keys in one pass: list(db.keys()) takes len() first, which reads the whole store too."""
+    return list(iter(db))
 
 
 def _nbytes(value) -> int:
@@ -239,6 +237,11 @@ def _pending(map_dir: str, name: str) -> tuple[int, int, int]:
     return total, todo, saved
 
 
+def _stopped_run(map_dir: str, name: str) -> bool:
+    """A stopped run left a half-written store, or the backup without the store."""
+    return bool(_files(map_dir, name + _NEW)) or (bool(_files(map_dir, name + _PREV)) and not _files(map_dir, name))
+
+
 def _recover(map_dir: str, name: str) -> bool:
     """Finish what a stopped run left of one store; True when its backup is in place."""
     def has(suffix):
@@ -268,17 +271,16 @@ def _write_new(map_dir: str, name: str) -> None:
     backend = importlib.import_module(kind)
     started = time.monotonic()
     with shelve.open(src_path, flag='r') as src, shelve.Shelf(backend.open(dst_path, 'n')) as dst:
-        keys = list(src.keys())
+        keys = _keys(src)
         for i, key in enumerate(keys, 1):
             dst[key] = encode(src[key])
             if i % 500 == 0:
                 print(f'    {name}: {i}/{len(keys)} written in {time.monotonic() - started:.0f}s', flush=True)
     _fsync(*_files(map_dir, name + _NEW))
     with shelve.open(src_path, flag='r') as src, shelve.open(dst_path, flag='r') as dst:
-        src_keys = list(src.keys())                # listed once: a dbm's keys() can read the whole store
-        if sorted(src_keys) != sorted(dst.keys()):
+        if sorted(keys) != sorted(_keys(dst)):
             raise RuntimeError(f'{name}: the rewritten store has other keys; the map is unchanged')
-        for key in src_keys:
+        for key in keys:
             if not matches(src[key], dst[key]):
                 raise RuntimeError(f'{name}: entry {key} does not round-trip; the map is unchanged')
     print(f'    {name}: {len(keys)} entries rewritten and checked in {time.monotonic() - started:.0f}s')
@@ -290,8 +292,8 @@ def _read_back(map_dir: str, name: str) -> None:
     shelf = shelf_class(os.path.join(map_dir, name), flag='r')
     try:
         with shelve.open(os.path.join(map_dir, name + _PREV), flag='r') as prev:
-            keys = list(prev.keys())
-            if sorted(keys) != sorted(shelf.db.keys()):
+            keys = _keys(prev)
+            if sorted(keys) != sorted(_keys(shelf.db)):
                 raise RuntimeError(f'{name}: the slimmed store has other keyframes than its backup (edited since it '
                                    f'was slimmed?); the backup is left: delete {name}{_PREV} by hand once the map checks out')
             for key in keys:
@@ -309,8 +311,7 @@ def slim(map_dir: str, dry_run: bool, safe) -> None:
         shutil.rmtree(stale)
         print('  removed .slim-tmp an earlier, stopped run left')
     for name in STORES:
-        if dry_run and (_files(map_dir, name + _NEW) or
-                        (_files(map_dir, name + _PREV) and not _files(map_dir, name))):
+        if dry_run and _stopped_run(map_dir, name):
             print(f'  {name}: a stopped run left {name}{_NEW} or only {name}{_PREV}; a real run finishes it')
             continue
         if not dry_run and _recover(map_dir, name):
@@ -364,7 +365,7 @@ def restore(map_dir: str) -> None:
             continue
         with shelve.open(os.path.join(map_dir, name), flag='r') as cur, \
                 shelve.open(os.path.join(map_dir, name + _PREV), flag='r') as prev:
-            if sorted(cur.keys()) != sorted(prev.keys()):
+            if sorted(_keys(cur)) != sorted(_keys(prev)):
                 raise RuntimeError(f'{name}: keyframes were added or removed since it was slimmed, and putting the '
                                    f'backup back would undo that; if that is wanted, move {name}{_PREV} over it by hand')
         _remove(map_dir, name)

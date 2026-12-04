@@ -20,7 +20,7 @@ from typing import Dict, List, Tuple
 import shelve
 from tqdm import tqdm
 from convert_to_nerf_format import convert_nerf_format
-from tinynav.core.build_map_node import TinyNavDB
+from tinynav.core.build_map_node import DepthShelf
 
 
 
@@ -44,7 +44,7 @@ class TinynavToColmapConverter:
         self.infra1_intrinsics = np.load(self.input_dir / "intrinsics.npy")
         self.baseline = np.load(self.input_dir / "baseline.npy")
         # Check for database files
-        self.depths = shelve.open(f"{self.input_dir}/depths")
+        self.depths = DepthShelf(f"{self.input_dir}/depths", flag='r')  # metres, whatever the map stores
 
         self.rgb_camera_K = np.load(self.input_dir / "rgb_camera_intrinsics.npy", allow_pickle=True)
         self.rgb_images = shelve.open(f"{self.input_dir}/rgb_images")
@@ -218,7 +218,7 @@ class TinynavToColmapConverter:
         K = self.infra1_intrinsics
             
         for image_id, timestamp, image_name, rgb_pose_in_world, infra1_pose_in_world in tqdm(images, desc="Generating 3D points from depth"):
-            depth = TinyNavDB.decode_depth(self.depths[str(timestamp)])
+            depth = self.depths[timestamp]
             # Convert depth to 3D points
             points_3d = self._depth_to_points3d(
                 depth, K, infra1_pose_in_world, 

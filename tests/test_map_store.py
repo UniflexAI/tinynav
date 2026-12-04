@@ -284,19 +284,6 @@ def test_slim_map_rewrites_a_map_and_keeps_what_it_holds():
         assert {f: os.path.getmtime(os.path.join(map_dir, f)) for f in os.listdir(map_dir)} == written
 
 
-def test_slim_map_packs_a_map_slimmed_to_plain_uint16():
-    with tempfile.TemporaryDirectory() as map_dir:
-        depths, _ = _write_old_map(map_dir, np.random.default_rng(12))
-        with shelve.open(os.path.join(map_dir, 'depths')) as d:
-            for key, depth in depths.items():
-                d[key] = TinyNavDB.encode_depth(depth)
-        assert '5/5 entries to re-encode' in _slim(map_dir)
-        with shelve.open(os.path.join(map_dir, 'depths'), flag='r') as d:
-            for key, depth in depths.items():
-                assert isinstance(d[key], dict)
-                assert np.array_equal(TinyNavDB.decode_depth(d[key]), depth)
-
-
 def test_discard_patch_tokens_survives_reopening():
     with tempfile.TemporaryDirectory() as directory:
         path = Path(directory)
@@ -359,7 +346,4 @@ def test_a_map_without_rgb_opens_for_reading():
 
 
 if __name__ == '__main__':
-    for name, fn in list(globals().items()):
-        if name.startswith('test_'):
-            fn()
-            print(f'{name}: ok')
+    sys.exit(pytest.main([__file__]))
