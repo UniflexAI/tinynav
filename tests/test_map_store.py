@@ -1,3 +1,4 @@
+import asyncio
 import os
 import shelve
 import subprocess
@@ -134,6 +135,70 @@ def test_float32_depth_of_an_older_map_comes_back_as_it_is():
             np.testing.assert_array_equal(TinyNavDB.unpack_depth(raw['2']), TinyNavDB.encode_depth(depth))
 
 
+def test_depth_off_the_mm_grid_reads_back_within_half_a_millimetre_the_ways_nav_reads_it():
+    """Depth that is not on a mm grid (RealSense's), written as build_map_node writes a keyframe and
+    read back as map_node and pilot's pnp read it (the getter) and as pilot's reloop does (db.depths)."""
+    depth = np.random.default_rng(15).uniform(0.2, 40.0, size=(48, 64)).astype(np.float32)
+    depth[0, :4] = (0.0, np.nan, -1.0, 70.0)         # no depth, and depth beyond uint16 mm: stored as 0
+    usable = np.isfinite(depth) & (depth > 0) & (depth <= 65.535)
+    with tempfile.TemporaryDirectory() as directory:
+        writer = TinyNavDB(directory, save_rgb=False)
+        writer.set_entry(7, depth=depth, embedding=np.ones(8), features={})
+        writer.close()
+        reader = TinyNavDB(directory, is_scratch=False)
+        try:
+            for got in (reader.get_depth_embedding_features_images(7)[0], reader.depths[7]):
+                assert got.dtype == np.float32 and got.shape == depth.shape
+                assert np.abs(got[usable] - depth[usable]).max() <= 0.0005 + 1e-6
+                assert not got[~usable].any()
+        finally:
+            reader.close()
+
+
+def test_without_lz4_an_older_map_reads_and_anything_packed_fails_saying_why(monkeypatch):
+    depth = _looper_depth(np.random.default_rng(16))
+    with tempfile.TemporaryDirectory() as directory:
+        with shelve.open(os.path.join(directory, 'depths')) as raw:
+            raw['1'], raw['2'], raw['3'] = depth, TinyNavDB.encode_depth(depth), TinyNavDB.pack_depth(depth)
+        monkeypatch.setitem(sys.modules, 'lz4', None)
+        monkeypatch.setitem(sys.modules, 'lz4.frame', None)
+        reader = TinyNavDB(directory, is_scratch=False)
+        try:
+            assert np.array_equal(reader.depths[1], depth) and np.array_equal(reader.depths[2], depth)
+            with pytest.raises(ImportError, match='lz4'):
+                reader.depths[3]
+            with pytest.raises(ImportError, match='lz4'):
+                reader.set_entry(4, depth=depth)
+        finally:
+            reader.close()
+        with pytest.raises(ImportError, match='lz4'):
+            TinyNavDB(os.path.join(directory, 'scratch'))   # a writer (build_map_node, map_node's scratch db)
+        assert not os.path.exists(os.path.join(directory, 'scratch'))
+
+
+@pytest.mark.parametrize('stored, plan_io', [(np.float16, np.float32), (np.float32, np.float16)])
+def test_descriptors_reach_lightglue_whatever_the_dtype_of_its_plan(stored, plan_io):
+    """A new map's FP16 descriptors into a LightGlue plan built before FP16 I/O, and an older map's
+    FP32 ones into one built with it (tinynav/models/Makefile): LightGlueTRT copies both into
+    its bindings. No engine here, only that copy."""
+    from tinynav.core.models_trt import LightGlueTRT
+    n = 8
+    descps = np.random.default_rng(17).standard_normal((1, n, 256)).astype(np.float16)
+    kpts, mask, size = np.zeros((1, n, 2), np.float32), np.ones((1, n, 1), bool), np.array([64, 48])
+    lightglue = LightGlueTRT.__new__(LightGlueTRT)
+    bindings = [(kpts.shape, np.float32)] * 2 + [(descps.shape, plan_io)] * 2 + [(mask.shape, np.bool_)] * 2 + \
+        [((2,), np.int32)] * 2 + [((1, 1), np.float32)]
+    lightglue.inputs = [{'host': np.zeros(shape, dtype)} for shape, dtype in bindings]
+
+    async def run_graph():
+        return {'desc0': lightglue.inputs[2]['host'].copy()}
+    lightglue.run_graph = run_graph
+    desc = descps.astype(stored)
+    out = asyncio.run(lightglue.infer(kpts, kpts, desc, desc, mask, mask, size, size))
+    assert out['desc0'].dtype == plan_io
+    np.testing.assert_array_equal(out['desc0'].astype(np.float32), descps.astype(np.float32))
+
+
 def test_db_stores_the_descriptor_dtype_returned_by_the_model():
     with tempfile.TemporaryDirectory() as directory:
         db = TinyNavDB(directory, save_rgb=False)
@@ -219,19 +284,6 @@ def test_slim_map_rewrites_a_map_and_keeps_what_it_holds():
         assert {f: os.path.getmtime(os.path.join(map_dir, f)) for f in os.listdir(map_dir)} == written
 
 
-def test_slim_map_packs_a_map_slimmed_to_plain_uint16():
-    with tempfile.TemporaryDirectory() as map_dir:
-        depths, _ = _write_old_map(map_dir, np.random.default_rng(12))
-        with shelve.open(os.path.join(map_dir, 'depths')) as d:
-            for key, depth in depths.items():
-                d[key] = TinyNavDB.encode_depth(depth)
-        assert '5/5 entries to re-encode' in _slim(map_dir)
-        with shelve.open(os.path.join(map_dir, 'depths'), flag='r') as d:
-            for key, depth in depths.items():
-                assert isinstance(d[key], dict)
-                assert np.array_equal(TinyNavDB.decode_depth(d[key]), depth)
-
-
 def test_discard_patch_tokens_survives_reopening():
     with tempfile.TemporaryDirectory() as directory:
         path = Path(directory)
@@ -294,7 +346,4 @@ def test_a_map_without_rgb_opens_for_reading():
 
 
 if __name__ == '__main__':
-    for name, fn in list(globals().items()):
-        if name.startswith('test_'):
-            fn()
-            print(f'{name}: ok')
+    sys.exit(pytest.main([__file__]))

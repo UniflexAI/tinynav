@@ -59,6 +59,17 @@ _DEPTH_MAX_MM = np.iinfo(np.uint16).max
 DEPTH_LZ4 = 'u16mm-lz4'
 
 
+def _lz4_frame():
+    """lz4.frame, imported where a depth is packed or unpacked, so a reader without it still opens
+    a map whose depths are not packed. A missing lz4 is an error, never a silent other format."""
+    try:
+        import lz4.frame
+    except ImportError as e:
+        raise ImportError(f"map depths are stored lz4-compressed ({DEPTH_LZ4!r}) but the lz4 module is "
+                          "missing: install tinynav's dependencies (pip install lz4)") from e
+    return lz4.frame
+
+
 @dataclass(frozen=True)
 class BuildMapArgs:
     bag_file: str = "tinynav_db"
@@ -433,6 +444,8 @@ class TinyNavDB:
     """Keyframe storage. Depth is exposed in metres and descriptors retain their dtype."""
 
     def __init__(self, map_save_path:str, is_scratch:bool = True, save_rgb:bool = True):
+        if is_scratch:
+            _lz4_frame()  # a writer packs every depth: fail before opening anything, not at its first keyframe
         self.map_save_path = map_save_path
         self.is_scratch = is_scratch
         mode = "write" if is_scratch else "read"
@@ -476,27 +489,21 @@ class TinyNavDB:
         return isinstance(stored, dict) and stored.get('codec') == DEPTH_LZ4
 
     @staticmethod
-    def pack_depth(depth) -> dict | np.ndarray:
-        """A depth as the shelf stores it: `encode_depth`'s uint16 mm, lz4-compressed (plain
-        uint16 mm in an image without lz4). Takes metres, uint16 mm, or an entry that is
-        packed already."""
+    def pack_depth(depth) -> dict:
+        """A depth as the shelf stores it: `encode_depth`'s uint16 mm, lz4-compressed. Takes
+        metres, uint16 mm, or an entry that is packed already."""
         if TinyNavDB.is_packed_depth(depth):
             return depth
         mm = np.asarray(depth)
         if mm.dtype != np.uint16:
             mm = TinyNavDB.encode_depth(mm)
-        try:
-            import lz4.frame  # here, not at the top: an image without lz4 still reads older maps
-        except ImportError:
-            return mm         # plain uint16 mm, which decode_depth reads as well -- only larger
-        return {'codec': DEPTH_LZ4, 'shape': mm.shape, 'data': lz4.frame.compress(np.ascontiguousarray(mm))}
+        return {'codec': DEPTH_LZ4, 'shape': mm.shape, 'data': _lz4_frame().compress(np.ascontiguousarray(mm))}
 
     @staticmethod
     def unpack_depth(stored):
         """A packed entry back to uint16 millimetres; anything else as it is."""
         if TinyNavDB.is_packed_depth(stored):
-            import lz4.frame
-            return np.frombuffer(lz4.frame.decompress(stored['data']), np.uint16).reshape(stored['shape'])
+            return np.frombuffer(_lz4_frame().decompress(stored['data']), np.uint16).reshape(stored['shape'])
         return stored
 
     @staticmethod

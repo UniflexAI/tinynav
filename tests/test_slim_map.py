@@ -95,6 +95,18 @@ def test_a_run_stopped_anywhere_is_finished_by_the_next(tmp_path, stop):
     assert _stores(tmp_path) == original
 
 
+def test_a_map_slimmed_to_plain_uint16_is_packed(tmp_path, capsys):
+    depths, _ = _write_old_map(tmp_path, np.random.default_rng(12))
+    with shelve.open(str(tmp_path / 'depths')) as d:
+        for key, depth in depths.items():
+            d[key] = TinyNavDB.encode_depth(depth)
+    assert _run(tmp_path, *NO_CHECKS) == 0
+    assert '5/5 entries to re-encode' in capsys.readouterr().out
+    _reads_right(tmp_path, depths)
+    with shelve.open(str(tmp_path / 'depths'), flag='r') as d:
+        assert all(TinyNavDB.is_packed_depth(d[k]) for k in d.keys())
+
+
 def test_unknown_keys_of_a_feature_record_and_unknown_entries_are_kept(tmp_path):
     _write_old_map(tmp_path, np.random.default_rng(22))
     extra = {'flexglue_v0_1_compact': {'q': np.arange(64, dtype=np.int8).reshape(8, 8),
@@ -121,12 +133,11 @@ def test_unknown_keys_of_a_feature_record_and_unknown_entries_are_kept(tmp_path)
 
 
 class _Pilot(http.server.BaseHTTPRequestHandler):
-    nav_wanted = False
-    #: JSON answers to give first, in order, before {'navWanted': nav_wanted}.
+    #: JSON answers to give first, in order, before {'navWanted': False}.
     answers = []
 
     def do_GET(self):
-        body = json.dumps(_Pilot.answers.pop(0) if _Pilot.answers else {'navWanted': self.nav_wanted}).encode()
+        body = json.dumps(_Pilot.answers.pop(0) if _Pilot.answers else {'navWanted': False}).encode()
         self.send_response(200)
         self.send_header('Content-Type', 'application/json')
         self.end_headers()
@@ -138,13 +149,12 @@ class _Pilot(http.server.BaseHTTPRequestHandler):
 
 @pytest.fixture
 def pilot():
-    """A fake pilot's URL; it says nav is off unless a test sets _Pilot otherwise."""
-    _Pilot.nav_wanted, _Pilot.answers = False, []
+    """A fake pilot's URL; it says nav is off once the answers a test queued are given."""
     server = http.server.HTTPServer(('127.0.0.1', 0), _Pilot)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     yield f'http://127.0.0.1:{server.server_address[1]}'
     server.shutdown()
-    _Pilot.nav_wanted, _Pilot.answers = False, []
+    _Pilot.answers = []
 
 
 def _free_port():
@@ -157,19 +167,19 @@ def test_it_refuses_while_pilot_wants_nav_and_when_pilot_does_not_answer(tmp_pat
     _write_old_map(tmp_path, np.random.default_rng(23))
     original = _stores(tmp_path)
 
-    _Pilot.nav_wanted = True
+    _Pilot.answers = [{'navWanted': True}]
     assert _run(tmp_path, '--pilot', pilot, '--no-open-check') == 2
     assert _run(tmp_path, '--pilot', f'http://127.0.0.1:{_free_port()}', '--no-open-check') == 2
     assert _stores(tmp_path) == original and not any('_slim_' in f for f in os.listdir(tmp_path))
 
-    _Pilot.nav_wanted = False
     assert _run(tmp_path, '--pilot', pilot, '--no-open-check') == 0
 
 
-def test_a_pilot_that_does_not_say_navwanted_is_a_refusal(tmp_path, pilot):
+@pytest.mark.parametrize('answer', [{}, ['not', 'an', 'object']])
+def test_an_answer_without_navwanted_is_a_refusal(tmp_path, pilot, answer):
     _write_old_map(tmp_path, np.random.default_rng(31))
     original = _stores(tmp_path)
-    _Pilot.answers = [{}]
+    _Pilot.answers = [answer]
     assert _run(tmp_path, '--pilot', pilot, '--no-open-check') == 2
     assert _stores(tmp_path) == original
 
@@ -200,13 +210,14 @@ def test_far_legacy_float32_depths_pass_the_round_trip_check():
     assert slim_map._depth_matches(original, TinyNavDB.pack_depth(original))
 
 
-def test_without_lz4_a_depth_is_written_as_plain_millimetres(monkeypatch):
+def test_without_lz4_it_stops_and_says_so(tmp_path, monkeypatch, capsys):
+    _write_old_map(tmp_path, np.random.default_rng(35))
+    original = _stores(tmp_path)
     monkeypatch.setitem(sys.modules, 'lz4', None)
     monkeypatch.setitem(sys.modules, 'lz4.frame', None)
-    depth = (np.random.default_rng(35).integers(1, 20000, size=(8, 8)) / 1000.0).astype(np.float32)
-    stored = TinyNavDB.pack_depth(depth)
-    assert isinstance(stored, np.ndarray) and stored.dtype == np.uint16
-    np.testing.assert_array_equal(TinyNavDB.decode_depth(stored), depth)
+    assert _run(tmp_path, *NO_CHECKS) == 2
+    assert 'lz4' in capsys.readouterr().err
+    assert _stores(tmp_path) == original and not any('_slim_' in f for f in os.listdir(tmp_path))
 
 
 @pytest.mark.skipif(os.geteuid() != 0, reason="reads every process's open files: needs root")
@@ -233,12 +244,6 @@ def test_it_refuses_where_other_containers_processes_cannot_be_seen(tmp_path, mo
     monkeypatch.setattr(slim_map, '_sees_all_processes', lambda: False)
     assert _run(tmp_path, '--pilot', 'none') == 2
     assert not any('_slim_' in f for f in os.listdir(tmp_path))
-
-
-def test_an_answer_that_is_not_pilots_is_a_refusal_not_a_crash(tmp_path, pilot):
-    _write_old_map(tmp_path, np.random.default_rng(26))
-    _Pilot.answers = [['not', 'an', 'object']]
-    assert _run(tmp_path, '--pilot', pilot, '--no-open-check') == 2
 
 
 def test_an_open_file_it_cannot_read_is_a_refusal_not_a_pass(tmp_path, monkeypatch):
@@ -307,7 +312,7 @@ def test_a_store_in_several_files_is_refused(tmp_path):
 
 
 def test_a_compact_flexglue_record_survives_slimming_and_still_expands(tmp_path):
-    """8036's features.db carries COMPACT_KEY records next to the SuperPoint ones."""
+    """A map built with --flexglue_compact carries COMPACT_KEY next to the SuperPoint record."""
     from tinynav.core.flexglue import COMPACT_KEY, compress_description, expand_description, load_basis
     basis = load_basis()
     rng = np.random.default_rng(32)
