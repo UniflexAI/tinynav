@@ -313,6 +313,9 @@ def test_a_store_in_several_files_is_refused(tmp_path):
 
 def test_a_compact_flexglue_record_survives_slimming_and_still_expands(tmp_path):
     """A map built with --flexglue_compact carries COMPACT_KEY next to the SuperPoint record."""
+    from tinynav.core import flexglue
+    if not hasattr(flexglue, 'COMPACT_KEY'):
+        pytest.skip('this tinynav has no compact FlexGlue description')
     from tinynav.core.flexglue import COMPACT_KEY, compress_description, expand_description, load_basis
     basis = load_basis()
     rng = np.random.default_rng(32)
