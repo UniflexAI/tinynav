@@ -30,11 +30,12 @@ class OperateTab extends ConsumerStatefulWidget {
   ConsumerState<OperateTab> createState() => _OperateTabState();
 }
 
-class _OperateTabState extends ConsumerState<OperateTab> {
+class _OperateTabState extends ConsumerState<OperateTab> with WidgetsBindingObserver {
   WebSocketChannel? _teleopChannel;
   double _linearX = 0, _linearY = 0, _angularZ = 0;
   DateTime _lastTeleopSend = DateTime.fromMillisecondsSinceEpoch(0);
   Timer? _teleopTimer;
+  Timer? _r1DriveTimer;
 
   bool _showObstacle = true;
   bool _showEsdf = true;
@@ -49,6 +50,7 @@ class _OperateTabState extends ConsumerState<OperateTab> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     WidgetsBinding.instance.addPostFrameCallback((_) => _connectTeleop());
   }
 
@@ -89,21 +91,57 @@ class _OperateTabState extends ConsumerState<OperateTab> {
     _linearX = -y * _maxLinear;
     _linearY = -x * _maxLinear;
     _sendVelocity(force: x == 0 && y == 0);
+    _refreshR1DriveTimer();
   }
 
   void _onRightJoystick(double x, double y) {
     _angularZ = -x * _maxAngular;
     _sendVelocity(force: x == 0 && y == 0);
+    _refreshR1DriveTimer();
+  }
+
+  void _refreshR1DriveTimer() {
+    final status = ref.read(deviceStatusProvider).asData?.value;
+    if (status?.robotType != 'r1') return;
+    if (status?.robotControl?.canDrive != true ||
+        (_linearX == 0 && _linearY == 0 && _angularZ == 0)) {
+      _r1DriveTimer?.cancel();
+      _r1DriveTimer = null;
+      return;
+    }
+    _r1DriveTimer ??= Timer.periodic(_teleopSendInterval, (_) {
+      if (ref.read(deviceStatusProvider).asData?.value.robotControl?.canDrive == true) {
+        _sendVelocity();
+      } else {
+        _stopTeleop();
+      }
+    });
+  }
+
+  void _stopTeleop() {
+    _r1DriveTimer?.cancel();
+    _r1DriveTimer = null;
+    _linearX = 0; _linearY = 0; _angularZ = 0;
+    _sendVelocity(force: true);
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state != AppLifecycleState.resumed &&
+        ref.read(deviceStatusProvider).asData?.value.robotType == 'r1') {
+      _stopTeleop();
+    }
   }
 
   Future<void> _emergencyStop() async {
-    _linearX = 0; _linearY = 0; _angularZ = 0;
-    _sendVelocity(force: true);
+    _stopTeleop();
     try { await ref.read(dioProvider).post('/nav/nodes/disable'); } catch (_) {}
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _r1DriveTimer?.cancel();
     _teleopTimer?.cancel();
     _teleopChannel?.sink.close();
     super.dispose();
@@ -111,6 +149,14 @@ class _OperateTabState extends ConsumerState<OperateTab> {
 
   @override
   Widget build(BuildContext context) {
+    final deviceStatus = ref.watch(deviceStatusProvider);
+    ref.listen(deviceStatusProvider, (previous, next) {
+      final before = previous?.asData?.value;
+      if (before?.robotType == 'r1' && before?.robotControl?.canDrive == true &&
+          next.asData?.value.robotControl?.canDrive != true) {
+        _stopTeleop();
+      }
+    });
     final poisAsync = ref.watch(poisProvider);
     final planningAsync = ref.watch(planningStreamProvider);
     final planning = planningAsync.valueOrNull;
@@ -131,7 +177,7 @@ class _OperateTabState extends ConsumerState<OperateTab> {
       }
     });
 
-    final status = ref.watch(deviceStatusProvider).valueOrNull;
+    final status = deviceStatus.valueOrNull;
     final isNavigating = status?.rawState == 'navigation';
     final np = isNavigating ? ref.watch(navProgressStreamProvider).valueOrNull : null;
 
@@ -258,9 +304,11 @@ class _OperateTabState extends ConsumerState<OperateTab> {
         Expanded(
           flex: 2,
           child: _JoystickPanel(
+            status: deviceStatus.asData?.value,
             onLeft: _onLeftJoystick,
             onRight: _onRightJoystick,
             onStop: _emergencyStop,
+            onModeChange: _stopTeleop,
           ),
         ),
       ],
@@ -1773,11 +1821,19 @@ class _MapPip extends StatelessWidget {
 // ── Joystick panel ────────────────────────────────────────────────────────────
 
 class _JoystickPanel extends ConsumerWidget {
+  final DeviceStatus? status;
   final void Function(double x, double y) onLeft;
   final void Function(double x, double y) onRight;
   final Future<void> Function() onStop;
+  final VoidCallback onModeChange;
 
-  const _JoystickPanel({required this.onLeft, required this.onRight, required this.onStop});
+  const _JoystickPanel({
+    required this.status,
+    required this.onLeft,
+    required this.onRight,
+    required this.onStop,
+    required this.onModeChange,
+  });
 
   Future<void> _sendAction(WidgetRef ref, BuildContext context, String command) async {
     try {
@@ -1792,8 +1848,43 @@ class _JoystickPanel extends ConsumerWidget {
     }
   }
 
+  Future<void> _requestR1Mode(WidgetRef ref, BuildContext context, String command) async {
+    final (label, description) = switch (command) {
+      'zero_torque' => ('ZeroTorque', 'Joint torque will be released. Confirm the R1 is lying flat or securely supported and everyone is clear.'),
+      'stance' => ('Stance', 'The motors can re-engage. Confirm the joints are unobstructed and everyone is clear.'),
+      _ => ('Start', 'Confirm the R1 is securely suspended, in Stance, and everyone is clear.'),
+    };
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: Text(label),
+        content: Text(description),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(dialogContext, false), child: const Text('Cancel')),
+          FilledButton(onPressed: () => Navigator.pop(dialogContext, true), child: Text(label)),
+        ],
+      ),
+    );
+    if (confirmed == true && context.mounted) {
+      onModeChange();
+      await _sendAction(ref, context, command);
+    }
+  }
+
   @override
   Widget build(BuildContext context, WidgetRef ref) {
+    final isR1 = status?.robotType == 'r1';
+    final control = status?.robotControl;
+    final fsm = control?.fsmId;
+    final canDrive = !isR1 || control?.canDrive == true;
+    final canChangeMode = fsm != null && control?.transitioning != true;
+    final modeLabel = switch (fsm) {
+      0 => 'ZeroTorque',
+      4 => 'Stance',
+      811 => 'Start',
+      null => 'Mode unavailable',
+      _ => 'FSM $fsm',
+    };
     return Container(
       color: const Color(0xFFF5F5F5),
       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
@@ -1805,28 +1896,61 @@ class _JoystickPanel extends ConsumerWidget {
               children: [
                 const Text('Move', style: TextStyle(fontSize: 10, color: Colors.grey, fontWeight: FontWeight.w600)),
                 const SizedBox(height: 4),
-                Expanded(child: _JoystickPad(onChange: onLeft)),
+                Expanded(
+                  child: IgnorePointer(
+                    ignoring: !canDrive,
+                    child: _JoystickPad(onChange: onLeft),
+                  ),
+                ),
               ],
             ),
           ),
           const SizedBox(width: 12),
-          // ── Center: STOP + Sit / Stand ───────────────────────────────
+          // ── Center: stop and robot modes ───────────────────────────
           Column(
             mainAxisAlignment: MainAxisAlignment.center,
             children: [
-              _ActionButton(
-                icon: Icons.airline_seat_recline_extra_rounded,
-                label: 'Sit',
-                onTap: () => _sendAction(ref, context, 'sit'),
-              ),
+              if (isR1)
+                PopupMenuButton<String>(
+                  enabled: canChangeMode,
+                  tooltip: 'Change R1 mode',
+                  onSelected: (value) => _requestR1Mode(ref, context, value),
+                  itemBuilder: (context) => [
+                    PopupMenuItem(value: 'zero_torque', enabled: fsm != 0, child: const Text('ZeroTorque')),
+                    PopupMenuItem(value: 'stance', enabled: fsm != 4, child: const Text('Stance')),
+                    PopupMenuItem(value: 'start', enabled: fsm == 4, child: const Text('Start')),
+                  ],
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 6),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(control?.transitioning == true ? 'Changing mode…' : modeLabel),
+                        if (canChangeMode) const Icon(Icons.arrow_drop_down, size: 18),
+                      ],
+                    ),
+                  ),
+                )
+              else
+                _ActionButton(
+                  icon: Icons.airline_seat_recline_extra_rounded,
+                  label: 'Sit',
+                  onTap: () => _sendAction(ref, context, 'sit'),
+                ),
               const SizedBox(height: 8),
               _EStopButton(onStop: onStop),
               const SizedBox(height: 8),
-              _ActionButton(
-                icon: Icons.directions_walk_rounded,
-                label: 'Stand',
-                onTap: () => _sendAction(ref, context, 'stand'),
-              ),
+              if (!isR1)
+                _ActionButton(
+                  icon: Icons.directions_walk_rounded,
+                  label: 'Stand',
+                  onTap: () => _sendAction(ref, context, 'stand'),
+                ),
+              if (isR1 && control?.error != null)
+                SizedBox(
+                  width: 120,
+                  child: Text(control!.error!, textAlign: TextAlign.center, style: const TextStyle(fontSize: 10, color: Colors.red)),
+                ),
             ],
           ),
           const SizedBox(width: 12),
@@ -1836,7 +1960,12 @@ class _JoystickPanel extends ConsumerWidget {
               children: [
                 const Text('Rotate', style: TextStyle(fontSize: 10, color: Colors.grey, fontWeight: FontWeight.w600)),
                 const SizedBox(height: 4),
-                Expanded(child: _JoystickPad(onChange: onRight, axisOnly: Axis.horizontal)),
+                Expanded(
+                  child: IgnorePointer(
+                    ignoring: !canDrive,
+                    child: _JoystickPad(onChange: onRight, axisOnly: Axis.horizontal),
+                  ),
+                ),
               ],
             ),
           ),

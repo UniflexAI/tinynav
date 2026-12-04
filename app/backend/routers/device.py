@@ -1,3 +1,5 @@
+from __future__ import annotations
+from typing import List
 import socket
 
 import psutil
@@ -13,7 +15,7 @@ def device_info():
     return {
         'deviceId': socket.gethostname(),
         'firmwareVersion': '0.1.0',
-        'capabilities': ['bag_record', 'map_build', 'navigation'],
+        'capabilities': ['camera_preview', 'manual_control', 'map_preview', 'bag_record', 'map_build'],
     }
 
 

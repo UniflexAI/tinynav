@@ -1,3 +1,5 @@
+from __future__ import annotations
+from typing import List
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
@@ -17,7 +19,7 @@ class GoToPoiRequest(BaseModel):
 
 
 class SendPoisRequest(BaseModel):
-    poi_ids: list[int]
+    poi_ids: List[int]
 
 
 class ManualTargetRequest(BaseModel):
@@ -58,6 +60,8 @@ def nav_manual_target(req: ManualTargetRequest):
 @router.post('/cancel')
 def nav_cancel():
     node = _require_node()
+    if node.state == 'idle':
+        return {'ok': True}
     if node.state != 'navigation':
         raise HTTPException(409, 'Not navigating')
     node.cmd_nav_cancel()

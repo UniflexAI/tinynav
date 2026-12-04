@@ -33,12 +33,36 @@ final deviceStatusProvider = StreamProvider<DeviceStatus>((ref) {
   final ip = ref.watch(deviceIpProvider);
   if (ip == null) return const Stream.empty();
 
-  final channel = WebSocketChannel.connect(Uri.parse('ws://$ip:8000/ws/status'));
-  ref.onDispose(() => channel.sink.close());
+  final uri = Uri.parse('ws://$ip:8000/ws/status');
+  WebSocketChannel? current;
+  var disposed = false;
+  ref.onDispose(() {
+    disposed = true;
+    current?.sink.close();
+  });
 
-  return channel.stream.map(
-    (data) => DeviceStatus.fromJson(jsonDecode(data as String) as Map<String, dynamic>),
-  );
+  Stream<DeviceStatus> statuses() async* {
+    while (!disposed) {
+      try {
+        final channel = WebSocketChannel.connect(uri);
+        current = channel;
+        await for (final data in channel.stream.timeout(const Duration(seconds: 5))) {
+          if (disposed) return;
+          yield DeviceStatus.fromJson(jsonDecode(data as String) as Map<String, dynamic>);
+        }
+      } on Exception {
+        // A server restart can close the stream or leave it silent.
+      } finally {
+        current?.sink.close();
+        current = null;
+      }
+      if (disposed) return;
+      yield DeviceStatus.fromJson({'online': false});
+      await Future<void>.delayed(const Duration(seconds: 1));
+    }
+  }
+
+  return statuses();
 });
 
 /// Streams NavProgress from WS /ws/nav-progress (pushed on every ROS message).
