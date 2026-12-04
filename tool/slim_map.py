@@ -287,9 +287,9 @@ def _write_new(map_dir: str, name: str) -> None:
     print(f'    {name}: {len(keys)} entries rewritten and checked in {time.monotonic() - started:.0f}s')
 
 
-def _read_back(map_dir: str, name: str, wrong: str = '--restore puts the original back') -> None:
-    """Every entry of the backup, read through the shelf TinyNavDB uses, matches; `wrong`
-    says what to do when one does not."""
+def _read_back(map_dir: str, name: str, wrong: str | None = None) -> None:
+    """Every entry of the backup, read through the shelf TinyNavDB uses, matches; `wrong`, when
+    given, is what the caller does when the store does not (else what to do about it is said)."""
     _, matches, shelf_class = STORES[name]
     shelf = shelf_class(os.path.join(map_dir, name), flag='r')
     try:
@@ -297,10 +297,12 @@ def _read_back(map_dir: str, name: str, wrong: str = '--restore puts the origina
             keys = _keys(prev)
             if sorted(keys) != sorted(_keys(shelf.db)):
                 raise RuntimeError(f'{name}: the slimmed store has other keyframes than its backup (edited since it '
-                                   f'was slimmed?); the backup is left: delete {name}{_PREV} by hand once the map checks out')
+                                   'was slimmed?); '
+                                   + (wrong or f'the backup is left: delete {name}{_PREV} by hand once the map checks out'))
             for key in keys:
                 if not matches(prev[key], shelf[key]):
-                    raise RuntimeError(f'{name}: entry {key} reads back wrong through TinyNavDB; {wrong}')
+                    raise RuntimeError(f'{name}: entry {key} reads back wrong through TinyNavDB; '
+                                       + (wrong or '--restore puts the original back'))
     finally:
         shelf.close()
     print(f'    {name}: all {len(keys)} entries read back right through TinyNavDB')
