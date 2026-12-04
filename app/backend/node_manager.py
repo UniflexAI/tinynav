@@ -950,6 +950,7 @@ class BackendNode(Ros2NodeManager):
                 'uv', 'run', 'python', '/tinynav/tinynav/core/build_map_node.py',
                 '--map_save_path', self.map_path,
                 '--bag_file', bag_file,
+                '--save_rgb',  # _on_build_map_done's COLMAP/NeRF export needs the RGB frames
             ],
             env=_env,
         )

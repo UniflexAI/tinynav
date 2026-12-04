@@ -72,9 +72,10 @@ python3 tool/slim_map.py <map_dir> --pilot none --drop-backups    # once the map
 python3 tool/slim_map.py <map_dir> --pilot none --restore         # or put the originals back
 ```
 
-Run it where tinynav runs (it imports `build_map_node`). It refuses while any process
-has the map open, so its container needs `--pid=host --privileged` to see the others,
-and, without `--pilot none`, while pilot has nav on.
+Run it where tinynav runs (it imports `build_map_node`), in a container started with
+`--pid=host --privileged --network=host`: it refuses while any process has the map open,
+and, without `--pilot none`, while pilot (asked on 127.0.0.1:8000) has nav on or does
+not answer.
 
 # Stereo Cameras
 
