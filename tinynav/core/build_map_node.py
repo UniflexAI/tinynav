@@ -1092,13 +1092,8 @@ DRAIN_QUIET_S = 1.0
 
 
 def spin_ready(executor, timeout_sec: float) -> int:
-    """Run every callback ready within `timeout_sec`, and return how many ran.
-
-    Not just the first: one bag message can make several (the bridge's odometry and a
-    keyframe's three topics). One per message played left the rest behind the next
-    message, and a keyframe queue (depth 10) overflowed whenever they bunched up, so
-    which keyframes a map kept depended on the bridge's timing.
-    """
+    """Run every callback ready within `timeout_sec`, and return how many ran: one bag
+    message can make several (the bridge's odometry and a keyframe's three topics)."""
     ran = 0
     while True:
         try:
