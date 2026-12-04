@@ -230,11 +230,11 @@ class LooperBridgeNode(Node):
             self.last_keyframe_time = self.stamp_to_sec(stamp)
 
 
-def parse_args():
+def parse_args(args=None):
     parser = argparse.ArgumentParser()
     parser.add_argument("--keyframe-translation", type=float, default=0.03)
     parser.add_argument("--keyframe-rotation-deg", type=float, default=1.0)
-    return parser.parse_args()
+    return parser.parse_args(args)
 
 
 def main(args=None):

@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import asyncio
 import glob
 import logging
@@ -8,6 +10,8 @@ from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass
 from math import inf
+from pathlib import Path as FilePath
+from types import SimpleNamespace
 from typing import Literal
 
 import cv2
@@ -22,8 +26,8 @@ from message_filters import ApproximateTimeSynchronizer, Subscriber
 from nav_msgs.msg import Odometry, Path
 from rclpy.executors import SingleThreadedExecutor
 from rclpy.node import Node
+from rclpy.qos import DurabilityPolicy, QoSProfile
 from rclpy.serialization import deserialize_message
-from rosbag2_py import ConverterOptions, SequentialReader, StorageOptions
 from rosgraph_msgs.msg import Clock
 from rosidl_runtime_py.utilities import get_message
 from scipy.ndimage import distance_transform_edt
@@ -45,12 +49,55 @@ from tinynav.core.math_utils import (
     tf2np,
 )
 from tinynav.core.models_trt import Dinov2TRT, LightGlueTRT, SigLIPTRT, SuperPointTRT
-from tinynav.core.planning_node import run_raycasting_loopy
+from tinynav.core.raycasting import run_raycasting_loopy
 from tinynav.core.semantic_retrieval import normalize_embedding
 from tinynav.core.vlad import compute_vlad, train_vocabulary_streaming
 from tool.video_db import VideoDB
 
 logger = logging.getLogger(__name__)
+
+
+class _FoxyBagReader:
+    def __init__(self, uri: str):
+        from rosbags.rosbag2 import Reader
+
+        path = FilePath(uri)
+        self.reader = Reader(path.parent if path.is_file() else path)
+        self.reader.open()
+        self.messages = self.reader.messages()
+        self.next_message = next(self.messages, None)
+
+    def get_all_topics_and_types(self):
+        return [SimpleNamespace(name=c.topic, type=c.msgtype) for c in self.reader.connections]
+
+    def has_next(self):
+        return self.next_message is not None
+
+    def read_next(self):
+        connection, stamp, data = self.next_message
+        self.next_message = next(self.messages, None)
+        return connection.topic, data, stamp
+
+    def close(self):
+        self.messages.close()
+        self.reader.close()
+
+
+def _open_bag_reader(uri: str, storage_id: str, serialization_format: str):
+    try:
+        from rosbag2_py import ConverterOptions, SequentialReader, StorageOptions
+    except ModuleNotFoundError as exc:
+        if exc.name != "rosbag2_py" or storage_id != "sqlite3" or serialization_format != "cdr":
+            raise
+        return _FoxyBagReader(uri)
+
+    reader = SequentialReader()
+    reader.open(
+        StorageOptions(uri=uri, storage_id=storage_id),
+        ConverterOptions(input_serialization_format=serialization_format,
+                         output_serialization_format=serialization_format),
+    )
+    return reader
 
 
 @dataclass(frozen=True)
@@ -63,6 +110,7 @@ class BuildMapArgs:
     # Mirrors COLMAP IncrementalPipeline::ba_global_frames_ratio (default 1.1).
     global_frames_ratio: float = 1.1
     feature_matcher: Literal["lightglue", "flexglue"] = "lightglue"
+    looper: bool = False
 
 
 def check_global_frames_ratio(num_frames: int, prev_num_frames: int, frames_ratio: float) -> bool:
@@ -455,11 +503,7 @@ class BagPlayer(Node):
         if play_rate <= 0.0:
             raise ValueError(f"play_rate must be > 0, got {play_rate}")
 
-        self._storage_options = StorageOptions(uri=bag_uri, storage_id="sqlite3",)
-        self._converter_options = ConverterOptions(input_serialization_format="cdr", output_serialization_format="cdr",)
-
-        self._reader = SequentialReader()
-        self._reader.open(self._storage_options, self._converter_options)
+        self._reader = _open_bag_reader(bag_uri, storage_id, serialization_format)
 
         self.start_timestamp_ns = None
         self.end_timestamp_ns = None
@@ -483,7 +527,8 @@ class BagPlayer(Node):
         # Build publishers for all topics in the bag
         for topic_info in topic_infos:
             msg_type = get_message(topic_info.type)
-            pub = self.create_publisher(msg_type, topic_info.name, 10)
+            qos = QoSProfile(depth=10, durability=DurabilityPolicy.TRANSIENT_LOCAL) if topic_info.name == "/tf_static" else 10
+            pub = self.create_publisher(msg_type, topic_info.name, qos)
             self._topic_publishers[topic_info.name] = (pub, msg_type)
 
         self.get_logger().info("Bag topics and message types:")
@@ -499,14 +544,13 @@ class BagPlayer(Node):
     def _scan_bag_time_range(self, bag_uri: str, storage_id: str, serialization_format: str) -> tuple[int, int]:
         # We have not found a rosbag2_py API that exposes the bag time range directly,
         # so for now we scan the bag once to get the first and last message timestamps.
-        scan_reader = SequentialReader()
-        scan_reader.open(
-            StorageOptions(uri=bag_uri, storage_id=storage_id),
-            ConverterOptions(
-                input_serialization_format=serialization_format,
-                output_serialization_format=serialization_format,
-            ),
-        )
+        if isinstance(self._reader, _FoxyBagReader):
+            reader = self._reader.reader
+            if reader.message_count == 0:
+                raise ValueError(f"Bag {bag_uri} has no messages")
+            return reader.start_time, reader.end_time - 1
+
+        scan_reader = _open_bag_reader(bag_uri, storage_id, serialization_format)
 
         first_timestamp_ns = None
         last_timestamp_ns = None
@@ -539,7 +583,8 @@ class BagPlayer(Node):
             self._last_percent_log_time = now
 
     def _publish_percent_from_timestamp(self, timestamp_ns: int) -> None:
-        percent = 100.0 * (timestamp_ns - self.start_timestamp_ns) / (self.end_timestamp_ns - self.start_timestamp_ns)
+        duration_ns = self.end_timestamp_ns - self.start_timestamp_ns
+        percent = 100.0 * (timestamp_ns - self.start_timestamp_ns) / duration_ns if duration_ns else 100.0
         self._publish_percent(percent)
 
     def _pace_to_timestamp(self, timestamp_ns: int) -> None:
@@ -589,6 +634,11 @@ class BagPlayer(Node):
 
         return True
 
+    def destroy_node(self):
+        if isinstance(self._reader, _FoxyBagReader):
+            self._reader.close()
+        return super().destroy_node()
+
 class BuildMapNode(Node):
     def __init__(
         self,
@@ -596,6 +646,7 @@ class BuildMapNode(Node):
         verbose_timer: bool = True,
         global_frames_ratio: float = 1.1,
         feature_matcher: str = "lightglue",
+        looper: bool = False,
     ):
         super().__init__('build_map_node')
         if global_frames_ratio < 1.0:
@@ -620,7 +671,11 @@ class BuildMapNode(Node):
 
         self.tf_broadcaster = TransformBroadcaster(self)
 
-        self.camera_info_sub = self.create_subscription(CameraInfo, '/camera/camera/infra2/camera_info', self.info_callback, 10)
+        ir = 'infra1' if looper else 'infra2'
+        self.camera_info_sub = self.create_subscription(CameraInfo, f'/camera/camera/{ir}/camera_info', self.info_callback, 10)
+        self.baseline_sub = self.create_subscription(
+            CameraInfo, '/camera/camera/infra2/camera_info', self.baseline_callback, 10
+        ) if looper else None
         self.depth_sub = Subscriber(self, Image, '/slam/keyframe_depth')
         self.keyframe_image_sub = Subscriber(self, Image, '/slam/keyframe_image')
         self.keyframe_odom_sub = Subscriber(self, Odometry, '/slam/keyframe_odom')
@@ -723,10 +778,15 @@ class BuildMapNode(Node):
         if self.K is None:
             self.get_logger().info("Camera intrinsics received.")
             self.K = np.array(msg.k).reshape(3, 3)
-            fx = self.K[0, 0]
-            Tx = msg.p[3]
-            self.baseline = -Tx / fx
+            if self.baseline_sub is None and self.baseline is None:
+                self.baseline = -msg.p[3] / self.K[0, 0]
             self.destroy_subscription(self.camera_info_sub)
+
+    def baseline_callback(self, msg: CameraInfo):
+        if msg.p[0] and msg.p[3]:
+            self.baseline = -msg.p[3] / msg.p[0]
+            self.destroy_subscription(self.baseline_sub)
+            self.baseline_sub = None
 
     def continuous_odom_callback(self, odom_msg: Odometry):
         self.continuous_odom_recorder.record_odometry_msg(odom_msg)
@@ -918,6 +978,8 @@ class BuildMapNode(Node):
 
         with self.stage_timer.timed("final_pose_graph"):
             self.pose_graph_used_pose = refine_pose_graph(self.isam)
+        if not self.pose_graph_used_pose:
+            raise RuntimeError("The bag did not produce any synchronized mapping keyframes")
 
         with self.stage_timer.timed("tf_publish"):
             self.publish_all_transforms()
@@ -1109,11 +1171,16 @@ if __name__ == '__main__':
         verbose_timer=parsed_args.verbose_timer,
         global_frames_ratio=parsed_args.global_frames_ratio,
         feature_matcher=parsed_args.feature_matcher,
+        looper=parsed_args.looper,
     )
     image_transports_node = ImageTransportsNode()
     exec_.add_node(player_node)
     exec_.add_node(map_node)
     exec_.add_node(image_transports_node)
+    if parsed_args.looper:
+        from tool.looper_bridge_node import LooperBridgeNode, parse_args as bridge_args
+
+        exec_.add_node(LooperBridgeNode(bridge_args([])))
     while rclpy.ok() and player_node.play_next():
         exec_.spin_once(timeout_sec=0.001)
     player_node._publish_percent(100.0)
