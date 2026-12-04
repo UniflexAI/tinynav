@@ -3,6 +3,7 @@ import glob
 import logging
 import os
 import shelve
+import shutil
 import time
 from collections.abc import Callable
 from contextlib import contextmanager
@@ -53,6 +54,11 @@ from tool.video_db import VideoDB
 logger = logging.getLogger(__name__)
 
 
+#: Depth is stored in whole millimetres; 0 means no depth, as `disparity_to_depth` writes it.
+DEPTH_SCALE = np.float32(1000.0)
+_DEPTH_MAX_MM = np.iinfo(np.uint16).max
+
+
 @dataclass(frozen=True)
 class BuildMapArgs:
     bag_file: str = "tinynav_db"
@@ -63,6 +69,9 @@ class BuildMapArgs:
     # Mirrors COLMAP IncrementalPipeline::ba_global_frames_ratio (default 1.1).
     global_frames_ratio: float = 1.1
     feature_matcher: Literal["lightglue", "flexglue"] = "lightglue"
+    # Keep the RGB video (rgb_images_db). Nothing a map is navigated with reads it; the colmap/NeRF
+    # export, bundle adjustment and clean_keyframes do.
+    save_rgb: bool = False
 
 
 def check_global_frames_ratio(num_frames: int, prev_num_frames: int, frames_ratio: float) -> bool:
@@ -285,13 +294,17 @@ def generate_occupancy_map(poses, db, K, baseline, resolution = 0.1, step = 100,
     return grid_type, global_origin, x_y_plane_image, sdf_map
 
 class IntKeyShelf:
-    def __init__(self, filename):
-        self.db = shelve.open(filename)  # noqa: SIM115 - owned until close()
+    def __init__(self, filename, *, defer_create=False):
+        self._pending_path = filename if defer_create else None
+        self.db = shelve.Shelf({}) if defer_create else shelve.open(filename)  # noqa: SIM115 - owned until close()
 
     def __getitem__(self, key: int):
         return self.db[str(key)]
 
     def __setitem__(self, key: int, value):
+        if self._pending_path is not None:
+            self.db = shelve.open(self._pending_path)
+            self._pending_path = None
         self.db[str(key)] = value
 
     def __delitem__(self, key: int):
@@ -360,7 +373,9 @@ class OdomPoseRecorder:
 
 
 class TinyNavDB:
-    def __init__(self, map_save_path:str, is_scratch:bool = True):
+    """Keyframe storage. Depth is exposed in metres and descriptors retain their dtype."""
+
+    def __init__(self, map_save_path:str, is_scratch:bool = True, save_rgb:bool = True):
         self.map_save_path = map_save_path
         self.is_scratch = is_scratch
         mode = "write" if is_scratch else "read"
@@ -369,11 +384,16 @@ class TinyNavDB:
             mode=mode,
             fps=30,
         )
-        self.rgb_video_db = VideoDB(
-            dir_path=f"{map_save_path}/rgb_images_db",
-            mode=mode,
-            fps=30,
-        )
+        # A writer that keeps no RGB has no rgb_video_db; a reader always has one (empty when the map has none).
+        self.rgb_video_db = None
+        if save_rgb or not is_scratch:
+            self.rgb_video_db = VideoDB(
+                dir_path=f"{map_save_path}/rgb_images_db",
+                mode=mode,
+                fps=30,
+            )
+        else:
+            shutil.rmtree(f"{map_save_path}/rgb_images_db", ignore_errors=True)
         if is_scratch:
             for db_file in glob.glob(f"{map_save_path}/*.db"):
                 os.remove(db_file)
@@ -381,17 +401,35 @@ class TinyNavDB:
         self.embeddings = IntKeyShelf(f"{map_save_path}/embeddings")
         self.semantic_embeddings = IntKeyShelf(f"{map_save_path}/semantic_embeddings")
         self.vlad_descriptors = IntKeyShelf(f"{map_save_path}/vlad_descriptors")
-        self.patch_tokens = IntKeyShelf(f"{map_save_path}/patch_tokens")
+        self.patch_tokens = IntKeyShelf(f"{map_save_path}/patch_tokens",
+                                        defer_create=not is_scratch and not self._patch_token_files())
         self.depths = IntKeyShelf(f"{map_save_path}/depths")
         self.metadata = shelve.open(f"{map_save_path}/metadata")  # noqa: SIM115 - owned until close()
+
+    @staticmethod
+    def encode_depth(depth: np.ndarray) -> np.ndarray:
+        """Metres (float) to uint16 millimetres, half of float32's size. Non-finite, <= 0
+        and out-of-range depths become 0. Exact for depth already on a mm grid (Looper's)."""
+        mm = np.rint(np.asarray(depth, dtype=np.float64) * float(DEPTH_SCALE))
+        mm = np.where(np.isfinite(mm) & (mm > 0) & (mm <= _DEPTH_MAX_MM), mm, 0)
+        return mm.astype(np.uint16)
+
+    @staticmethod
+    def decode_depth(stored: np.ndarray) -> np.ndarray:
+        """A stored depth back to float32 metres; legacy float32 depths pass through."""
+        stored = np.asarray(stored)
+        if stored.dtype == np.uint16:
+            # The division looper_bridge_node does, so its depth comes back bit-identical.
+            return stored.astype(np.float32) / DEPTH_SCALE
+        return stored
 
     def set_entry(self, key:int,   depth:np.ndarray = None, embedding:np.ndarray = None, semantic_embedding:np.ndarray = None, features:dict | None = None, vlad_descriptor:np.ndarray = None, patch_tokens:np.ndarray = None, infra1_image:np.ndarray = None, rgb_image:np.ndarray = None):
         if infra1_image is not None:
             self.infra1_video_db.write(key, infra1_image)
-        if rgb_image is not None:
+        if rgb_image is not None and self.rgb_video_db is not None:
             self.rgb_video_db.write(key, rgb_image)
         if depth is not None:
-            self.depths[key] = depth
+            self.depths[key] = self.encode_depth(depth)
         if embedding is not None:
             self.embeddings[key] = embedding
         if semantic_embedding is not None:
@@ -406,7 +444,7 @@ class TinyNavDB:
     def get_depth_embedding_features_images(self, key:int):
         key_int = int(key)
         def rgb_loader():
-            if self.is_scratch:
+            if self.is_scratch or self.rgb_video_db is None:
                 return None
             return self.rgb_video_db.read(key_int)
 
@@ -415,7 +453,7 @@ class TinyNavDB:
                 return None
             return self.infra1_video_db.read(key_int)
 
-        return self.depths[key], self.embeddings[key], self.features[key], rgb_loader, infra1_loader
+        return self.decode_depth(self.depths[key]), self.embeddings[key], self.features[key], rgb_loader, infra1_loader
 
     def get_embedding(self, key:int):
         return self.embeddings[key]
@@ -432,6 +470,22 @@ class TinyNavDB:
     def set_vlad_centres(self, centres: np.ndarray):
         self.metadata["vlad_centres"] = centres
 
+    def _patch_token_files(self):
+        # dbm backends use either one file or a set of sidecars for a shelf.
+        base = os.path.join(self.map_save_path, "patch_tokens")
+        return [base + suffix for suffix in ("", ".db", ".dat", ".dir", ".bak", ".pag")
+                if os.path.isfile(base + suffix)]
+
+    def discard_patch_tokens(self) -> int:
+        """Close the token shelf and remove its files. Return the bytes freed."""
+        self.patch_tokens.close()
+        freed = 0
+        for path in self._patch_token_files():
+            freed += os.path.getsize(path)
+            os.remove(path)
+        self.patch_tokens = IntKeyShelf(f"{self.map_save_path}/patch_tokens", defer_create=True)
+        return freed
+
     def close(self):
         self.features.close()
         self.embeddings.close()
@@ -441,7 +495,9 @@ class TinyNavDB:
         self.depths.close()
         self.metadata.close()
         self.infra1_video_db.close()
-        self.rgb_video_db.close()
+        if self.rgb_video_db is not None:
+            self.rgb_video_db.close()
+
 
 class BagPlayer(Node):
     def __init__(
@@ -596,6 +652,7 @@ class BuildMapNode(Node):
         verbose_timer: bool = True,
         global_frames_ratio: float = 1.1,
         feature_matcher: str = "lightglue",
+        save_rgb: bool = False,
     ):
         super().__init__('build_map_node')
         if global_frames_ratio < 1.0:
@@ -660,7 +717,7 @@ class BuildMapNode(Node):
         self.continuous_odom_recorder = OdomPoseRecorder(map_save_path, "mapping")
 
         os.makedirs(f"{map_save_path}", exist_ok=True)
-        self.db = TinyNavDB(map_save_path)
+        self.db = TinyNavDB(map_save_path, save_rgb=save_rgb)
 
         self.marker_id = 0
 
@@ -965,7 +1022,9 @@ class BuildMapNode(Node):
             occupancy_step,
             stage_timer=self.stage_timer,
         )
+        freed = occupancy_db.discard_patch_tokens()
         occupancy_db.close()
+        self.get_logger().info(f"patch_tokens dropped: {freed / 2**20:.0f} MB")
         with self.stage_timer.timed("occupancy_save_files"):
             occupancy_meta = np.array([occupancy_origin[0], occupancy_origin[1], occupancy_origin[2], occupancy_resolution], dtype=np.float32)
             np.save(f"{self.map_save_path}/occupancy_grid.npy", occupancy_grid)
@@ -1109,6 +1168,7 @@ if __name__ == '__main__':
         verbose_timer=parsed_args.verbose_timer,
         global_frames_ratio=parsed_args.global_frames_ratio,
         feature_matcher=parsed_args.feature_matcher,
+        save_rgb=parsed_args.save_rgb,
     )
     image_transports_node = ImageTransportsNode()
     exec_.add_node(player_node)
