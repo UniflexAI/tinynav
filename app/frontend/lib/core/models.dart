@@ -25,6 +25,18 @@ class NavProgress {
       );
 }
 
+class R1ControlState {
+  final int? fsmId;
+
+  const R1ControlState({this.fsmId});
+
+  factory R1ControlState.fromJson(Map<String, dynamic> json) => R1ControlState(
+        fsmId: json['fsmId'] as int?,
+      );
+
+  bool get canDrive => fsmId == 811;
+}
+
 class DeviceStatus {
   final bool online;
   final double? battery;
@@ -36,6 +48,8 @@ class DeviceStatus {
   final String rawState;
   final bool navNodesRunning;
   final bool navPaused;
+  final String? robotType;
+  final R1ControlState? robotControl;
 
   const DeviceStatus({
     required this.online,
@@ -48,6 +62,8 @@ class DeviceStatus {
     required this.rawState,
     required this.navNodesRunning,
     required this.navPaused,
+    this.robotType,
+    this.robotControl,
   });
 
   factory DeviceStatus.fromJson(Map<String, dynamic> json) => DeviceStatus(
@@ -61,6 +77,10 @@ class DeviceStatus {
         rawState: json['rawState'] as String? ?? 'unknown',
         navNodesRunning: json['navNodesRunning'] as bool? ?? false,
         navPaused: json['navPaused'] as bool? ?? false,
+        robotType: json['robotType'] as String?,
+        robotControl: json['robotControl'] is Map<String, dynamic>
+            ? R1ControlState.fromJson(json['robotControl'] as Map<String, dynamic>)
+            : null,
       );
 }
 

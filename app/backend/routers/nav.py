@@ -58,6 +58,8 @@ def nav_manual_target(req: ManualTargetRequest):
 @router.post('/cancel')
 def nav_cancel():
     node = _require_node()
+    if node.state == 'idle':
+        return {'ok': True}
     if node.state != 'navigation':
         raise HTTPException(409, 'Not navigating')
     node.cmd_nav_cancel()

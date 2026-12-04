@@ -12,6 +12,7 @@ import subprocess
 import sys
 import threading
 import time
+from pathlib import Path as FilePath
 
 import cv2
 import numpy as np
@@ -24,7 +25,7 @@ import rclpy
 import rclpy.time
 import tf2_ros
 from rclpy.qos import DurabilityPolicy, QoSProfile
-from geometry_msgs.msg import Point32, Twist
+from geometry_msgs.msg import Twist
 from nav_msgs.msg import OccupancyGrid, Odometry, Path
 from sensor_msgs.msg import CompressedImage, Image, PointCloud, PointCloud2
 from std_msgs.msg import Bool, Float32, String
@@ -192,6 +193,7 @@ class BackendNode(Ros2NodeManager):
         self._pause_pub = self.create_publisher(Bool, '/nav/paused', _latched_qos)
         self._nav_active_pub = self.create_publisher(Bool, '/nav/active', _latched_qos)
         self._nav_paused = False
+        self._forward_nav_velocity = False
         self._nav_active = False
 
         # Publisher for robot action commands (sit / stand)
@@ -214,6 +216,20 @@ class BackendNode(Ros2NodeManager):
 
         # Battery level from /battery topic (published by unitree_control)
         self._battery: float | None = None
+        self.robot_type = os.environ.get('ROBOT_TYPE', '').strip().lower()
+        self._nav_controller = None
+        self._nav_velocity_topic = None
+        if self.robot_type == 'r1':
+            self._nav_controller = os.environ.get('TINYNAV_NAV_CONTROLLER', 'pid').strip().lower()
+            velocity_topics = {
+                'pid': '/tinynav/pid_preview/cmd_vel',
+                'legacy': '/tinynav/preview/cmd_vel',
+            }
+            if self._nav_controller not in velocity_topics:
+                raise ValueError('TINYNAV_NAV_CONTROLLER must be pid or legacy')
+            self._nav_velocity_topic = velocity_topics[self._nav_controller]
+        self._robot_control: dict | None = None
+        self._robot_control_at = 0.0
 
         # Path to the last successfully verified bag (after stop + ros2 bag info check)
         self._last_verified_bag: str | None = None
@@ -230,6 +246,9 @@ class BackendNode(Ros2NodeManager):
 
         # Latched by unitree_control, which sends it only when it changes.
         self.create_subscription(Float32, '/battery', self._on_battery, _latched_qos)
+        if self.robot_type == 'r1':
+            self.create_subscription(Twist, self._nav_velocity_topic, self._on_preview_velocity, 1)
+            self.create_subscription(String, '/robot_control_state', self._on_robot_control, 1)
         self.create_subscription(Bool, '/mapping/nav_done', self._on_nav_done, 10)
         self.create_subscription(String, '/mapping/nav_progress', self._on_nav_progress, 10)
         self._detect_and_init_sensor()
@@ -243,10 +262,35 @@ class BackendNode(Ros2NodeManager):
         with self._lock:
             self._battery = float(msg.data)
 
+    def _on_robot_control(self, msg: String):
+        try:
+            state = json.loads(msg.data)
+        except ValueError:
+            return
+        if isinstance(state, dict):
+            with self._lock:
+                self._robot_control = state
+                self._robot_control_at = time.monotonic()
+
+    def _on_preview_velocity(self, msg: Twist):
+        with self._lock:
+            if self._forward_nav_velocity and self._nav_active and not self._nav_paused:
+                self._cmd_vel_pub.publish(msg)
+
+    def _stop_nav_forwarding_locked(self):
+        if self._forward_nav_velocity:
+            self._forward_nav_velocity = False
+            self._cmd_vel_pub.publish(Twist())
+
     def _set_nav_active(self, active: bool):
         with self._lock:
+            if not active:
+                self._stop_nav_forwarding_locked()
             self._nav_active = bool(active)
-        self._nav_active_pub.publish(Bool(data=bool(active)))
+            self._nav_active_pub.publish(Bool(data=bool(active)))
+            if not active and self._nav_paused:
+                self._nav_paused = False
+                self._pause_pub.publish(Bool(data=False))
 
     def _on_nav_done(self, msg: Bool):
         if msg.data and self.state == 'navigation':
@@ -678,6 +722,7 @@ class BackendNode(Ros2NodeManager):
             raw = self.state
             pct = self.mapping_percent
             battery = self._battery
+            robot_control = self._robot_control if time.monotonic() - self._robot_control_at < 4.0 else None
             nav_nodes = self._nav_nodes_running
             nav_paused = self._nav_paused
             nav_active = self._nav_active
@@ -685,6 +730,8 @@ class BackendNode(Ros2NodeManager):
         map_files_exist = os.path.exists(os.path.join(self.map_path, 'occupancy_grid.npy'))
         return {
             'battery': battery,
+            'robotType': self.robot_type or None,
+            'robotControl': robot_control,
             'bagStatus': 'recording' if raw == 'realsense_bag_record' else 'idle',
             'bagFileReady': bag_files_exist,
             'mapStatus': self._derive_map_status(raw, pct, map_files_exist),
@@ -756,11 +803,7 @@ class BackendNode(Ros2NodeManager):
                 ['uv', 'run', 'python', '/tinynav/tool/looper_bridge_node.py'],
                 env=env,
             )
-            self._planning_proc = self._launch_proc(
-                'planning',
-                ['uv', 'run', 'python', '/tinynav/tinynav/core/planning_node.py'],
-                env=env,
-            )
+            self._planning_proc = self._launch_nav_node('planning', 'tinynav.core.planning_node')
         elif self._sensor_mode == 'realsense':
             self._realsense_proc = self._launch_proc(
                 'realsense',
@@ -771,11 +814,7 @@ class BackendNode(Ros2NodeManager):
                 ['uv', 'run', 'python', '/tinynav/tinynav/core/perception_node.py'],
                 env=env,
             )
-            self._planning_proc = self._launch_proc(
-                'planning',
-                ['uv', 'run', 'python', '/tinynav/tinynav/core/planning_node.py'],
-                env=env,
-            )
+            self._planning_proc = self._launch_nav_node('planning', 'tinynav.core.planning_node')
 
     def _restart_sensor_procs(self):
         _env = os.environ.copy()
@@ -787,23 +826,31 @@ class BackendNode(Ros2NodeManager):
     # Nav nodes toggle                                                     #
     # ------------------------------------------------------------------ #
 
+    def _launch_nav_node(self, name, module, *args):
+        if module == 'tinynav.platforms.cmd_vel_control' and self._nav_controller is not None:
+            pid = self._nav_controller == 'pid'
+            args = (*args, '--ros-args', '-p', f'trajectory_pid:={str(pid).lower()}')
+            if not pid:
+                args = (*args, '-r', f'/cmd_vel:={self._nav_velocity_topic}')
+        root = FilePath(__file__).resolve().parents[2]
+        env = os.environ.copy()
+        env['PYTHONPATH'] = _VENV_SITE + ':' + env.get('PYTHONPATH', '')
+        return self._launch_proc(name, ['uv', 'run', 'python', '-m', module, *args],
+                                 cwd=str(root), env=env)
+
     def cmd_start_nav_nodes(self):
         self._set_nav_active(False)
-        _env = os.environ.copy()
-        _env['PYTHONPATH'] = _VENV_SITE + ':' + _env.get('PYTHONPATH', '')
-        self._map_node_proc = self._launch_proc(
-            'map_node',
-            [
-                'uv', 'run', 'python', '/tinynav/tinynav/core/map_node.py',
-                '--tinynav_map_path', self.map_path,
-            ],
-            env=_env,
-        )
-        self._cmd_vel_proc = self._launch_proc(
-            'cmd_vel_control',
-            ['uv', 'run', 'python', '/tinynav/tinynav/platforms/cmd_vel_control.py'],
-            env=_env,
-        )
+        try:
+            if self._planning_proc is None or self._planning_proc.poll() is not None:
+                self._planning_proc = self._launch_nav_node('planning', 'tinynav.core.planning_node')
+            self._map_node_proc = self._launch_nav_node(
+                'map_node', 'tinynav.core.map_node',
+                '--tinynav_map_path', self.map_path, '--no-loop-closure')
+            self._cmd_vel_proc = self._launch_nav_node(
+                'cmd_vel_control', 'tinynav.platforms.cmd_vel_control')
+        except Exception:
+            self.cmd_stop_nav_nodes()
+            raise
         with self._lock:
             self._nav_nodes_running = True
         self.get_logger().info('Nav nodes started')
@@ -824,39 +871,10 @@ class BackendNode(Ros2NodeManager):
         self.get_logger().info('Nav nodes stopped')
 
     def cmd_restart_nav_nodes(self):
-        self._set_nav_active(False)
-        self._kill_proc(self._map_node_proc)
+        self.cmd_stop_nav_nodes()
         self._kill_proc(self._planning_proc)
-        self._kill_proc(self._cmd_vel_proc)
-        self._map_node_proc = None
         self._planning_proc = None
-        self._cmd_vel_proc = None
-
-        _env = os.environ.copy()
-        _env['PYTHONPATH'] = _VENV_SITE + ':' + _env.get('PYTHONPATH', '')
-
-        self._planning_proc = self._launch_proc(
-            'planning',
-            ['uv', 'run', 'python', '/tinynav/tinynav/core/planning_node.py'],
-            env=_env,
-        )
-        self._map_node_proc = self._launch_proc(
-            'map_node',
-            ['uv', 'run', 'python', '/tinynav/tinynav/core/map_node.py',
-             '--tinynav_map_path', self.map_path],
-            env=_env,
-        )
-        self._cmd_vel_proc = self._launch_proc(
-            'cmd_vel_control',
-            ['uv', 'run', 'python', '/tinynav/tinynav/platforms/cmd_vel_control.py'],
-            env=_env,
-        )
-        with self._lock:
-            self._nav_nodes_running = True
-            self._localized = False
-            self._map_pose = None
-            self._global_path = []
-            self._nav_target_pose = None
+        self.cmd_start_nav_nodes()
         self.state = 'idle'
         self._pub_state()
         self.get_logger().info('Nav nodes restarted (emergency stop)')
@@ -1092,6 +1110,8 @@ class BackendNode(Ros2NodeManager):
                 key = str(pid)
                 if key in all_pois:
                     payload[str(len(payload))] = all_pois[key]
+            if payload and self.robot_type == 'r1':
+                self.cmd_nav_pause()
             self._cmd_pois_pub.publish(String(data=json.dumps(payload)))
             self._set_nav_active(bool(payload))
         with self._lock:
@@ -1105,6 +1125,8 @@ class BackendNode(Ros2NodeManager):
 
     def cmd_nav_start(self, poi_id: str | None = None):
         if poi_id is not None:
+            if self.robot_type == 'r1':
+                self.cmd_nav_pause()
             self._set_nav_active(self._publish_cmd_pois(int(poi_id)))
         else:
             self._set_nav_active(False)
@@ -1125,8 +1147,12 @@ class BackendNode(Ros2NodeManager):
             nav_running = self._nav_nodes_running
         if nav_running:
             # Clear the active nav target so map_node stops pathing.
-            self._publish_cmd_pois(None)
             self._set_nav_active(False)
+            self._publish_cmd_pois(None)
+            with self._lock:
+                self._nav_target_pose = None
+                self._global_path = []
+                self._trajectory = []
             self.state = 'idle'
             self._pub_state()
         else:
@@ -1134,11 +1160,14 @@ class BackendNode(Ros2NodeManager):
 
     def cmd_nav_pause(self):
         with self._lock:
+            self._stop_nav_forwarding_locked()
             self._nav_paused = True
         self._pause_pub.publish(Bool(data=True))
 
     def cmd_nav_resume(self):
         with self._lock:
+            if self._nav_velocity_topic is not None and self._nav_paused and self._nav_active:
+                self._forward_nav_velocity = True
             self._nav_paused = False
         self._pause_pub.publish(Bool(data=False))
 
