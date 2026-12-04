@@ -7,7 +7,7 @@ from pathlib import Path
 
 import numpy as np
 
-from tinynav.core.build_map_node import TinyNavDB
+from tinynav.core.build_map_node import DEPTH_SCALE, TinyNavDB
 from tool.slim_map import half_descriptors
 
 TOOL = os.path.join(os.path.dirname(__file__), '..', 'tool', 'slim_map.py')
@@ -27,44 +27,38 @@ def _superpoint(rng, n=32):
             'scores': rng.random((1, n), dtype=np.float32), 'mask': np.ones((1, n, 1), dtype=bool)}
 
 
+def _round_trip(depth):
+    """(what TinyNavDB stores for `depth`, what it reads back)."""
+    with tempfile.TemporaryDirectory() as directory:
+        db = TinyNavDB(directory, save_rgb=False)
+        try:
+            db.set_entry(1, depth=depth, embedding=np.ones(1), features={})
+            stored = db.depths[1]
+            restored, *_ = db.get_depth_embedding_features_images(1)
+        finally:
+            db.close()
+    return stored, restored
+
+
 def test_depth_on_a_mm_grid_comes_back_bit_identical():
     depth = _looper_depth(np.random.default_rng(0))
-    stored = TinyNavDB.encode_depth(depth)
+    stored, decoded = _round_trip(depth)
     assert stored.dtype == np.uint16 and stored.nbytes * 2 == depth.nbytes
-    decoded = TinyNavDB.decode_depth(stored)
     assert decoded.dtype == np.float32
     assert np.array_equal(decoded, depth)
 
 
 def test_other_depth_within_half_a_millimetre():
     depth = np.random.default_rng(1).uniform(0.2, 30.0, size=(48, 64)).astype(np.float32)
-    assert np.abs(TinyNavDB.decode_depth(TinyNavDB.encode_depth(depth)) - depth).max() <= 0.0005 + 1e-6
+    _, decoded = _round_trip(depth)
+    assert np.abs(decoded - depth).max() <= 0.0005 + 1e-6
 
 
 def test_unusable_depth_is_stored_as_none():
     depth = np.array([[np.nan, np.inf, -np.inf], [0.0, -1.0, 70.0], [65.535, 65.536, 1.0]], dtype=np.float32)
-    decoded = TinyNavDB.decode_depth(TinyNavDB.encode_depth(depth))
+    _, decoded = _round_trip(depth)
     expected = np.array([[0, 0, 0], [0, 0, 0], [65.535, 0, 1.0]], dtype=np.float32)
     np.testing.assert_allclose(decoded, expected, atol=1e-6)
-
-
-def test_float32_depth_of_an_older_map_comes_back_as_it_is():
-    depth = np.random.default_rng(2).uniform(0.2, 30.0, size=(4, 4)).astype(np.float32)
-    with tempfile.TemporaryDirectory() as directory:
-        path = os.path.join(directory, 'depths')
-        with shelve.open(path) as raw:
-            raw['1'] = depth
-        db = TinyNavDB(directory, is_scratch=False)
-        try:
-            db.set_entry(1, embedding=np.ones(1), features={})
-            restored, *_ = db.get_depth_embedding_features_images(1)
-            np.testing.assert_array_equal(restored, depth)
-            db.set_entry(2, depth=depth)
-        finally:
-            db.close()
-        with shelve.open(path, flag='r') as raw:
-            assert raw['2'].dtype == np.uint16
-            np.testing.assert_array_equal(raw['2'], TinyNavDB.encode_depth(depth))
 
 
 def test_db_stores_the_descriptor_dtype_returned_by_the_model():
@@ -132,7 +126,7 @@ def test_slim_map_rewrites_a_map_and_keeps_what_it_holds():
             assert sorted(d.keys()) == sorted(depths)
             for key, depth in depths.items():
                 assert d[key].dtype == np.uint16
-                assert np.array_equal(TinyNavDB.decode_depth(d[key]), depth)
+                assert np.array_equal(d[key].astype(np.float32) / DEPTH_SCALE, depth)
         with shelve.open(os.path.join(map_dir, 'features'), flag='r') as f:
             for key, original in features.items():
                 stored = f[key]

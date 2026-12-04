@@ -2,9 +2,9 @@
 
 Maps built before it hold depth as float32 metres (1.36 MB a keyframe at 640x544)
 and descriptors as float32; this stores depth as uint16 millimetres and the
-descriptors in FP16 when that is exact, which halves both. Readers decode through
-`TinyNavDB`, so nothing else changes. Depth on a mm grid (Looper's) comes back
-bit-identical; other depth within 0.5 mm.
+descriptors in FP16 when that is exact, which halves both. `TinyNavDB` reads depth
+only as uint16, so a map built before must be converted before it is used. Depth on a
+mm grid (Looper's) comes back bit-identical; other depth within 0.5 mm.
 
 The shelves are Berkeley DB files that do not shrink when an entry is overwritten
 with a smaller one, so each store is written anew beside the map, checked entry by
@@ -22,7 +22,7 @@ import time
 
 import numpy as np
 
-from tinynav.core.build_map_node import DEPTH_SCALE, TinyNavDB
+from tinynav.core.build_map_node import DEPTH_SCALE
 
 #: An encoded depth is the original rounded to whole mm (plus float32's rounding).
 _DEPTH_TOL_M = 0.5 / float(DEPTH_SCALE) + 1e-6
@@ -44,9 +44,18 @@ def half_descriptors(features: dict) -> dict:
     return {**features, 'descps': half}
 
 
+def _usable_mm(depth):
+    """(depth in whole mm, which of it fits a uint16 and is a depth at all)."""
+    mm = np.rint(np.asarray(depth, dtype=np.float64) * float(DEPTH_SCALE))
+    return mm, np.isfinite(mm) & (mm > 0) & (mm <= np.iinfo(np.uint16).max)
+
+
 def _slim_depth(value):
     value = np.asarray(value)
-    return value if value.dtype == np.uint16 else TinyNavDB.encode_depth(value)
+    if value.dtype == np.uint16:
+        return value
+    mm, usable = _usable_mm(value)
+    return np.where(usable, mm, 0).astype(np.uint16)
 
 
 def _depth_matches(original, stored) -> bool:
@@ -54,10 +63,9 @@ def _depth_matches(original, stored) -> bool:
     original = np.asarray(original)
     if original.dtype == np.uint16:
         return np.array_equal(original, stored)
-    decoded = TinyNavDB.decode_depth(stored)
+    decoded = np.asarray(stored).astype(np.float32) / DEPTH_SCALE
     kept = np.asarray(stored) != 0
-    mm = np.rint(original.astype(np.float64) * float(DEPTH_SCALE))
-    usable = np.isfinite(mm) & (mm > 0) & (mm <= np.iinfo(np.uint16).max)
+    _, usable = _usable_mm(original)
     return (original.shape == decoded.shape
             and np.array_equal(kept, usable)
             and np.all(np.abs(decoded[kept] - original[kept]) <= _DEPTH_TOL_M))

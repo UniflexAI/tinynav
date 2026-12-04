@@ -20,7 +20,7 @@ from typing import Dict, List, Tuple
 import shelve
 from tqdm import tqdm
 from convert_to_nerf_format import convert_nerf_format
-from tinynav.core.build_map_node import TinyNavDB
+from tinynav.core.build_map_node import DEPTH_SCALE
 
 
 
@@ -218,7 +218,7 @@ class TinynavToColmapConverter:
         K = self.infra1_intrinsics
             
         for image_id, timestamp, image_name, rgb_pose_in_world, infra1_pose_in_world in tqdm(images, desc="Generating 3D points from depth"):
-            depth = TinyNavDB.decode_depth(self.depths[str(timestamp)])
+            depth = self.depths[str(timestamp)].astype(np.float32) / DEPTH_SCALE
             # Convert depth to 3D points
             points_3d = self._depth_to_points3d(
                 depth, K, infra1_pose_in_world, 

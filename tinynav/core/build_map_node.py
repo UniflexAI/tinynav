@@ -54,7 +54,7 @@ from tool.video_db import VideoDB
 logger = logging.getLogger(__name__)
 
 
-#: Depth is stored in whole millimetres; 0 means no depth, as `disparity_to_depth` writes it.
+#: Depth is stored as uint16 millimetres; 0 means no depth, as `disparity_to_depth` writes it.
 DEPTH_SCALE = np.float32(1000.0)
 _DEPTH_MAX_MM = np.iinfo(np.uint16).max
 
@@ -406,30 +406,15 @@ class TinyNavDB:
         self.depths = IntKeyShelf(f"{map_save_path}/depths")
         self.metadata = shelve.open(f"{map_save_path}/metadata")  # noqa: SIM115 - owned until close()
 
-    @staticmethod
-    def encode_depth(depth: np.ndarray) -> np.ndarray:
-        """Metres (float) to uint16 millimetres, half of float32's size. Non-finite, <= 0
-        and out-of-range depths become 0. Exact for depth already on a mm grid (Looper's)."""
-        mm = np.rint(np.asarray(depth, dtype=np.float64) * float(DEPTH_SCALE))
-        mm = np.where(np.isfinite(mm) & (mm > 0) & (mm <= _DEPTH_MAX_MM), mm, 0)
-        return mm.astype(np.uint16)
-
-    @staticmethod
-    def decode_depth(stored: np.ndarray) -> np.ndarray:
-        """A stored depth back to float32 metres; legacy float32 depths pass through."""
-        stored = np.asarray(stored)
-        if stored.dtype == np.uint16:
-            # The division looper_bridge_node does, so its depth comes back bit-identical.
-            return stored.astype(np.float32) / DEPTH_SCALE
-        return stored
-
     def set_entry(self, key:int,   depth:np.ndarray = None, embedding:np.ndarray = None, semantic_embedding:np.ndarray = None, features:dict | None = None, vlad_descriptor:np.ndarray = None, patch_tokens:np.ndarray = None, infra1_image:np.ndarray = None, rgb_image:np.ndarray = None):
         if infra1_image is not None:
             self.infra1_video_db.write(key, infra1_image)
         if rgb_image is not None and self.rgb_video_db is not None:
             self.rgb_video_db.write(key, rgb_image)
         if depth is not None:
-            self.depths[key] = self.encode_depth(depth)
+            # Non-finite, <= 0 and beyond 65.535 m would wrap in the uint16 cast.
+            mm = np.rint(np.asarray(depth, dtype=np.float64) * float(DEPTH_SCALE))
+            self.depths[key] = np.where(np.isfinite(mm) & (mm > 0) & (mm <= _DEPTH_MAX_MM), mm, 0).astype(np.uint16)
         if embedding is not None:
             self.embeddings[key] = embedding
         if semantic_embedding is not None:
@@ -453,7 +438,7 @@ class TinyNavDB:
                 return None
             return self.infra1_video_db.read(key_int)
 
-        return self.decode_depth(self.depths[key]), self.embeddings[key], self.features[key], rgb_loader, infra1_loader
+        return self.depths[key].astype(np.float32) / DEPTH_SCALE, self.embeddings[key], self.features[key], rgb_loader, infra1_loader
 
     def get_embedding(self, key:int):
         return self.embeddings[key]
