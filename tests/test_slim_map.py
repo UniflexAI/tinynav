@@ -194,6 +194,23 @@ def test_a_refusal_right_before_the_swap_leaves_no_new_store_behind(tmp_path, pi
     assert not any('_slim_' in f for f in os.listdir(tmp_path))
 
 
+def test_a_store_that_reads_back_wrong_after_the_swap_is_swapped_back(tmp_path, monkeypatch, capsys):
+    _write_old_map(tmp_path, np.random.default_rng(22))
+    original = _stores(tmp_path)
+    encode, matches, shelf_class = slim_map.STORES['depths']
+    checks = []
+
+    def wrong_on_read_back(original_entry, new_entry):   # the check before the swap passes
+        checks.append(1)
+        return matches(original_entry, new_entry) and len(checks) <= len(original['depths'])
+
+    monkeypatch.setitem(slim_map.STORES, 'depths', (encode, wrong_on_read_back, shelf_class))
+    assert _run(tmp_path, *NO_CHECKS) == 2
+    assert 'the original is put back' in capsys.readouterr().err
+    assert _stores(tmp_path)['depths'] == original['depths']
+    assert not any(f.startswith('depths_slim_') for f in os.listdir(tmp_path))
+
+
 def test_a_dry_run_reports_a_swap_a_stopped_run_left(tmp_path, capsys):
     _write_old_map(tmp_path, np.random.default_rng(33))
     _stopped_while_writing(tmp_path)
