@@ -287,8 +287,9 @@ def _write_new(map_dir: str, name: str) -> None:
     print(f'    {name}: {len(keys)} entries rewritten and checked in {time.monotonic() - started:.0f}s')
 
 
-def _read_back(map_dir: str, name: str) -> None:
-    """Every entry of the backup, read through the shelf TinyNavDB uses, matches."""
+def _read_back(map_dir: str, name: str, wrong: str = '--restore puts the original back') -> None:
+    """Every entry of the backup, read through the shelf TinyNavDB uses, matches; `wrong`
+    says what to do when one does not."""
     _, matches, shelf_class = STORES[name]
     shelf = shelf_class(os.path.join(map_dir, name), flag='r')
     try:
@@ -299,8 +300,7 @@ def _read_back(map_dir: str, name: str) -> None:
                                    f'was slimmed?); the backup is left: delete {name}{_PREV} by hand once the map checks out')
             for key in keys:
                 if not matches(prev[key], shelf[key]):
-                    raise RuntimeError(f'{name}: entry {key} reads back wrong through TinyNavDB; '
-                                       '--restore puts the original back')
+                    raise RuntimeError(f'{name}: entry {key} reads back wrong through TinyNavDB; {wrong}')
     finally:
         shelf.close()
     print(f'    {name}: all {len(keys)} entries read back right through TinyNavDB')
@@ -343,7 +343,13 @@ def slim(map_dir: str, dry_run: bool, safe) -> None:
         _rename(map_dir, name, name + _PREV)
         _rename(map_dir, name + _NEW, name)
         _fsync(map_dir)
-        _read_back(map_dir, name)
+        try:
+            _read_back(map_dir, name, wrong='the original is put back')
+        except RuntimeError:                     # wrong, not stopped: a stopped run is finished by the next
+            _remove(map_dir, name)               # nothing has read it yet: undo the swap
+            _rename(map_dir, name + _PREV, name)
+            _fsync(map_dir)
+            raise
         print(f'  {name}: {before / 2**30:.2f} -> {_store_bytes(map_dir, name) / 2**30:.2f} GiB; '
               f'the original is kept as {name}{_PREV} {_BACKUP_HINT}')
 
