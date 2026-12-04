@@ -18,7 +18,8 @@ from cv_bridge import CvBridge
 from geometry_msgs.msg import PoseStamped, TransformStamped, Point
 from message_filters import Subscriber, ApproximateTimeSynchronizer
 from nav_msgs.msg import Path, Odometry
-from rclpy.executors import SingleThreadedExecutor
+from rclpy.executors import (ExternalShutdownException, ShutdownException,
+                              SingleThreadedExecutor, TimeoutException)
 from rclpy.node import Node
 from rclpy.serialization import deserialize_message
 from rosbag2_py import SequentialReader, StorageOptions, ConverterOptions
@@ -636,10 +637,12 @@ class BuildMapNode(Node):
         self.tf_broadcaster = TransformBroadcaster(self)
 
         self.camera_info_sub = self.create_subscription(CameraInfo, '/camera/camera/infra2/camera_info', self.info_callback, 10)
-        self.depth_sub = Subscriber(self, Image, '/slam/keyframe_depth')
-        self.keyframe_image_sub = Subscriber(self, Image, '/slam/keyframe_image')
-        self.keyframe_odom_sub = Subscriber(self, Odometry, '/slam/keyframe_odom')
-        self.rgb_image_sub = Subscriber(self, Image, '/camera/camera/color/image_raw')
+        # Deep enough for a burst of keyframes while one is being processed: a reliable
+        # reader that keeps only the last 10 drops what it has not taken yet.
+        self.depth_sub = Subscriber(self, Image, '/slam/keyframe_depth', qos_profile=100)
+        self.keyframe_image_sub = Subscriber(self, Image, '/slam/keyframe_image', qos_profile=100)
+        self.keyframe_odom_sub = Subscriber(self, Odometry, '/slam/keyframe_odom', qos_profile=100)
+        self.rgb_image_sub = Subscriber(self, Image, '/camera/camera/color/image_raw', qos_profile=100)
         self.continuous_odom_sub = self.create_subscription(Odometry, '/slam/odometry', self.continuous_odom_callback, 100)
 
         self.marker_pub = self.create_publisher(MarkerArray, '/mapping/pointcloud_markers', 10)
@@ -1084,6 +1087,31 @@ class ImageTransportsNode(Node):
         image_msg.header.frame_id = msg.header.frame_id
         self.image_pub.publish(image_msg)
 
+#: After the bag ends, the build keeps taking messages until none has come for this long.
+DRAIN_QUIET_S = 1.0
+
+
+def spin_ready(executor, timeout_sec: float) -> int:
+    """Run every callback ready within `timeout_sec`, and return how many ran.
+
+    Not just the first: one bag message can make several (the bridge's odometry and a
+    keyframe's three topics). One per message played left the rest behind the next
+    message, and a keyframe queue (depth 10) overflowed whenever they bunched up, so
+    which keyframes a map kept depended on the bridge's timing.
+    """
+    ran = 0
+    while True:
+        try:
+            handler, _, _ = executor.wait_for_ready_callbacks(timeout_sec=timeout_sec)
+        except (TimeoutException, ShutdownException, ExternalShutdownException):
+            return ran
+        handler()
+        if handler.exception() is not None:
+            raise handler.exception()
+        ran += 1
+        timeout_sec = 0.0
+
+
 if __name__ == '__main__':
     logging.basicConfig(
         level=logging.INFO,
@@ -1108,6 +1136,11 @@ if __name__ == '__main__':
     exec_.add_node(map_node)
     exec_.add_node(image_transports_node)
     while rclpy.ok() and player_node.play_next():
-        exec_.spin_once(timeout_sec=0.001)
+        spin_ready(exec_, 0.001)
+    # The bridge's last keyframes are still on their way when the bag ends.
+    quiet_until = time.monotonic() + DRAIN_QUIET_S
+    while rclpy.ok() and time.monotonic() < quiet_until:
+        if spin_ready(exec_, 0.05):
+            quiet_until = time.monotonic() + DRAIN_QUIET_S
     player_node._publish_percent(100.0)
     map_node.save_mapping()
