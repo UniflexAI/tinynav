@@ -10,29 +10,6 @@
 
 namespace py = pybind11;
 //
-// Function to perform raycasting on a depth image
-//
-// depth_image: np.ndarray (H, W) - depth values
-// T_cam_to_world: np.ndarray (4, 4) - transformation matrix from camera to world
-// grid_shape: list of int - shape of the grid (e.g., [x, y, z])
-// fx, fy, cx, cy: float - camera intrinsic parameters
-// origin: np.ndarray (3,) - origin of the raycasting
-// step: int - step size for raycasting
-// resolution: float - resolution of the grid
-// 
-// source: tinynav/cpp/raycasting.cpp
-// test: tests/test_planning_node.py
-//
-extern Eigen::MatrixXd run_raycasting_cpp(
-    py::array_t<float, py::array::c_style | py::array::forcecast> depth_image,
-    Eigen::Matrix<double, 4, 4, Eigen::RowMajor> T_cam_to_world,
-    std::vector<int> grid_shape,
-    double fx, double fy, double cx, double cy,
-    Eigen::Vector3d origin,
-    int step,
-    double resolution);
-
-//
 // Function to solve the pose graph optimization problem using Ceres Solver
 //
 // camera_poses: dict[int, np.ndarray (4x4)]
@@ -68,15 +45,6 @@ extern py::tuple ba_solve(
 
 PYBIND11_MODULE(tinynav_cpp_bind, m) {
     m.doc() = "tinynav pybind11 binding";
-    m.def("run_raycasting_cpp", &run_raycasting_cpp, "A function that performs raycasting on a depth image",
-          py::arg("depth_image"),
-          py::arg("T_cam_to_world"),
-          py::arg("grid_shape"),
-          py::arg("fx"), py::arg("fy"), py::arg("cx"), py::arg("cy"),
-          py::arg("origin"),
-          py::arg("step"),
-          py::arg("resolution"));
-
    m.def(
         "pose_graph_solve",
         &pose_graph_solve,

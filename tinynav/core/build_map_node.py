@@ -3,47 +3,78 @@ import glob
 import logging
 import os
 import shelve
+import shutil
+import sys
 import time
-from contextlib import contextmanager
+from collections.abc import Callable
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from math import inf
-from typing import Callable, Dict, Literal, Optional
+from typing import Literal
 
 import cv2
 import einops
+import gtsam
 import numpy as np
 import rclpy
 import tyro
 from cv_bridge import CvBridge
-from geometry_msgs.msg import PoseStamped, TransformStamped, Point
-from message_filters import Subscriber, ApproximateTimeSynchronizer
-from nav_msgs.msg import Path, Odometry
+from geometry_msgs.msg import Point, PoseStamped, TransformStamped
+from message_filters import ApproximateTimeSynchronizer, Subscriber
+from nav_msgs.msg import Odometry, Path
 from rclpy.executors import SingleThreadedExecutor
 from rclpy.node import Node
 from rclpy.serialization import deserialize_message
-from rosbag2_py import SequentialReader, StorageOptions, ConverterOptions
+from rosbag2_py import ConverterOptions, SequentialReader, StorageOptions
 from rosgraph_msgs.msg import Clock
 from rosidl_runtime_py.utilities import get_message
 from scipy.spatial import cKDTree
 from scipy.spatial.transform import Rotation as R
-from sensor_msgs.msg import Image, CameraInfo, CompressedImage, PointCloud2
-from std_msgs.msg import Bool, Float32, Header, ColorRGBA
+from sensor_msgs.msg import CameraInfo, CompressedImage, Image, PointCloud2
+from std_msgs.msg import Bool, ColorRGBA, Float32, Header
 from tabulate import tabulate
 from tf2_msgs.msg import TFMessage
 from tf2_ros import TransformBroadcaster
 from tqdm import tqdm
 from visualization_msgs.msg import Marker, MarkerArray
 
-from tinynav.core.math_utils import matrix_to_quat, msg2np, estimate_pose, tf2np, depth_to_cloud
-from tinynav.core.models_trt import LightGlueTRT, Dinov2TRT, SigLIPTRT, SuperPointTRT
+from tinynav.core.atomic_write import fsync_tree
 from tinynav.core.flexglue import FlexGlueTRT
+from tinynav.core.math_utils import (
+    depth_to_cloud,
+    estimate_pose,
+    matrix_to_quat,
+    msg2np,
+    tf2np,
+)
+from tinynav.core.models_trt import Dinov2TRT, LightGlueTRT, SigLIPTRT, SuperPointTRT
 from tinynav.core.planning_node import run_raycasting_loopy
 from tinynav.core.semantic_retrieval import normalize_embedding
 from tinynav.core.vlad import compute_vlad, train_vocabulary_streaming
-from tinynav.tinynav_cpp_bind import pose_graph_solve
 from tool.video_db import VideoDB
 
 logger = logging.getLogger(__name__)
+
+
+#: Depth is stored in whole millimetres; 0 means no depth, as `disparity_to_depth` writes it.
+DEPTH_SCALE = np.float32(1000.0)
+_DEPTH_MAX_MM = np.iinfo(np.uint16).max
+#: The uint16 millimetres are stored lz4-compressed under this tag: losslessly, about 0.56x of
+#: the plain uint16 on Go2 maps (386 vs 688 KB a 640x544 keyframe, decode +0.2 ms on Orin).
+#: A packed entry is a dict, so code that predates it fails where it uses the depth rather than
+#: reading mm as m.
+DEPTH_LZ4 = 'u16mm-lz4'
+
+
+def _lz4_frame():
+    """lz4.frame, imported where a depth is packed or unpacked, so a reader without it still opens
+    a map whose depths are not packed. A missing lz4 is an error, never a silent other format."""
+    try:
+        import lz4.frame
+    except ImportError as e:
+        raise ImportError(f"map depths are stored lz4-compressed ({DEPTH_LZ4!r}) but the lz4 module is "
+                          "missing: install tinynav's dependencies (pip install lz4)") from e
+    return lz4.frame
 
 
 @dataclass(frozen=True)
@@ -52,20 +83,49 @@ class BuildMapArgs:
     map_save_path: str = "tinynav_db"
     play_rate: float = 1.0
     verbose_timer: bool = True
-    # Minimum growth in keyframe count before running global pose-graph solve + TF republish.
+    # Minimum growth in keyframe count before full TF and trajectory publication.
     # Mirrors COLMAP IncrementalPipeline::ba_global_frames_ratio (default 1.1).
     global_frames_ratio: float = 1.1
     feature_matcher: Literal["lightglue", "flexglue"] = "lightglue"
+    # With flexglue: store each keyframe's description compactly (flexglue.COMPACT_KEY)
+    # rather than in full; loop closures then match on the compact form.
+    flexglue_compact: bool = False
+    # Keep the RGB video (rgb_images_db). Nothing a map is navigated with reads it; the colmap/NeRF
+    # export, bundle adjustment and clean_keyframes do. Off unless TINYNAV_MAP_SAVE_RGB=1, for a
+    # rig whose launcher passes no flag but keeps its maps' RGB.
+    save_rgb: bool = os.environ.get("TINYNAV_MAP_SAVE_RGB", "0") == "1"
+
+
+#: The intrinsics the build reads (the Looper bridge republishes the left camera's here).
+CAMERA_INFO_TOPIC = '/camera/camera/infra2/camera_info'
+
+
+class MapBuildError(RuntimeError):
+    """What the replay gathered cannot make a map; the message says why. The process then
+    exits 2 with that message as its last ERROR line, and saves no map (the replay's
+    stores and videos stay where they were written)."""
+
+
+def check_buildable(K, keyframes: int) -> None:
+    """Raise `MapBuildError` when there is nothing to save: no intrinsics, or no keyframe."""
+    if K is None:
+        raise MapBuildError(
+            f"no camera intrinsics: no CameraInfo reached {CAMERA_INFO_TOPIC} "
+            "(does the bag record the camera's camera_info?) -- no map was saved")
+    if keyframes == 0:
+        raise MapBuildError(
+            "0 keyframes: no keyframe image, odometry, depth and colour frame lined up "
+            "(does the bag record the colour stream?) -- no map was saved")
 
 
 def check_global_frames_ratio(num_frames: int, prev_num_frames: int, frames_ratio: float) -> bool:
-    """Return whether to run global refinement (pose graph + TF), using COLMAP's frames-ratio rule.
+    """Return whether to publish the global map, using COLMAP's frames-ratio rule.
 
     Adapted from COLMAP ``IncrementalPipeline::CheckRunGlobalRefinement`` (frames branch only):
     ``NumRegFrames() >= ba_global_frames_ratio * ba_prev_num_reg_frames``.
 
     Here ``num_frames`` is the current keyframe count and ``prev_num_frames`` is the count at the
-    last global refinement. Set ``frames_ratio`` to 1.0 to refine on every keyframe.
+    last publication. Set ``frames_ratio`` to 1.0 to publish on every keyframe.
     """
     return num_frames >= frames_ratio * prev_num_frames
 
@@ -85,8 +145,8 @@ class StageStats:
 
 
 class StageTimer:
-    def __init__(self, verbose_logger: Optional[Callable[[str], None]] = None):
-        self._stats: Dict[str, StageStats] = {}
+    def __init__(self, verbose_logger: Callable[[str], None] | None = None):
+        self._stats: dict[str, StageStats] = {}
         self.verbose_logger = verbose_logger
 
     def record(self, name: str, duration_s: float) -> None:
@@ -166,20 +226,24 @@ def merge_local_into_global(global_grid:np.ndarray, global_origin:np.ndarray, lo
 
     return global_grid, global_origin
 
-def solve_pose_graph(pose_graph_used_pose:dict, relative_pose_constraint:list, max_iteration_num:int = 1024) -> dict:
-    """
-    Solve the bundle adjustment problem.
-    """
-    if len(relative_pose_constraint) == 0:
-        return pose_graph_used_pose
-    min_timestamp = min(pose_graph_used_pose.keys())
-    constant_pose_index_dict = { min_timestamp : True }
+def pose_graph_estimate(isam):
+    values = isam.calculateEstimate()
+    return {int(key): values.atPose3(key).matrix() for key in sorted(values.keys())}
 
-    relative_pose_constraint = [
-        (curr_timestamp, prev_timestamp, T_prev_curr, np.array([10.0, 10.0, 10.0]), np.array([30.0, 30.0, 30.0]))
-        for curr_timestamp, prev_timestamp, T_prev_curr in relative_pose_constraint]
-    optimized_camera_poses = pose_graph_solve(pose_graph_used_pose, relative_pose_constraint, constant_pose_index_dict, max_iteration_num)
-    return {t: optimized_camera_poses[t] for t in sorted(optimized_camera_poses.keys())}
+
+def refine_pose_graph(isam, max_iterations=50):
+    previous = pose_graph_estimate(isam)
+    for _ in range(max_iterations):
+        isam.update()
+        current = pose_graph_estimate(isam)
+        change = max((np.linalg.norm(gtsam.Pose3.Logmap(
+            gtsam.Pose3(previous[t]).between(gtsam.Pose3(current[t]))))
+            for t in current), default=0.0)
+        previous = current
+        if change < 1e-7:
+            break
+    return previous
+
 
 def find_loop(target_embedding:np.ndarray, embeddings:np.ndarray, loop_similarity_threshold:float, loop_top_k:int) -> list[tuple[int, float]]:
     if len(embeddings) == 0:
@@ -192,7 +256,7 @@ def find_loop(target_embedding:np.ndarray, embeddings:np.ndarray, loop_similarit
             loop_list.append((idx, similarity_array[idx]))
     return loop_list[-loop_top_k:]
 
-def generate_occupancy_map(poses, db, K, baseline, resolution = 0.1, step = 100, stage_timer: Optional[StageTimer] = None):
+def generate_occupancy_map(poses, db, K, baseline, resolution = 0.1, step = 100, stage_timer: StageTimer | None = None):
     """
         Generate a occupancy grid map from the depth images.
         The occupancy grid map is a 3D grid with the following values:
@@ -204,7 +268,7 @@ def generate_occupancy_map(poses, db, K, baseline, resolution = 0.1, step = 100,
     fx, fy, cx, cy = K[0, 0], K[1, 1], K[0, 2], K[1, 2]
     odom_pose_min_position = np.array([np.inf, np.inf, np.inf], dtype=np.float32)
     odom_pose_max_position = np.array([-np.inf, -np.inf, -np.inf], dtype=np.float32)
-    for timestamp, odom_pose in poses.items():
+    for odom_pose in poses.values():
         odom_translation = odom_pose[:3, 3]
         odom_pose_min_position = np.minimum(odom_pose_min_position, odom_translation)
         odom_pose_max_position = np.maximum(odom_pose_max_position, odom_translation)
@@ -290,14 +354,24 @@ def generate_occupancy_map(poses, db, K, baseline, resolution = 0.1, step = 100,
     x_y_plane_image = (x_y_plane_image * 255).astype(np.uint8)
     return grid_type, global_origin, x_y_plane_image, sdf_map
 
+def shelf_files(path: str) -> list:
+    """The files of the shelf at `path`: dbm backends use either one file or a set of sidecars."""
+    return [path + suffix for suffix in ("", ".db", ".dat", ".dir", ".bak", ".pag")
+            if os.path.isfile(path + suffix)]
+
+
 class IntKeyShelf:
-    def __init__(self, filename):
-        self.db = shelve.open(filename)
+    def __init__(self, filename, *, defer_create=False, flag='c'):
+        self._pending_path = filename if defer_create else None
+        self.db = shelve.Shelf({}) if defer_create else shelve.open(filename, flag=flag)
 
     def __getitem__(self, key: int):
         return self.db[str(key)]
 
     def __setitem__(self, key: int, value):
+        if self._pending_path is not None:
+            self.db = shelve.open(self._pending_path)
+            self._pending_path = None
         self.db[str(key)] = value
 
     def __delitem__(self, key: int):
@@ -307,10 +381,22 @@ class IntKeyShelf:
         return str(key) in self.db
 
     def keys(self):
-        return [int(k) for k in self.db.keys()]
+        return [int(k) for k in self.db]
 
     def close(self):
         self.db.close()
+
+
+class DepthShelf(IntKeyShelf):
+    """The depths shelf. Stores what `TinyNavDB.pack_depth` makes of a depth and reads any
+    entry -- packed, plain uint16 mm or a legacy float32 -- back as float32 metres, so whoever
+    reads `TinyNavDB.depths` directly gets metres too."""
+
+    def __getitem__(self, key: int):
+        return TinyNavDB.decode_depth(super().__getitem__(key))
+
+    def __setitem__(self, key: int, value):
+        super().__setitem__(key, TinyNavDB.pack_depth(value))
 
 
 class OdomPoseRecorder:
@@ -323,7 +409,7 @@ class OdomPoseRecorder:
         self.save_path = save_path
         self.prefix = prefix
         self.file_save_path = os.path.join(save_path, f"{prefix}_continuous_odom.npy")
-        self.poses: Dict[int, np.ndarray] = {}  # timestamp_ns -> 4x4 pose matrix
+        self.poses: dict[int, np.ndarray] = {}  # timestamp_ns -> 4x4 pose matrix
 
         os.makedirs(save_path, exist_ok=True)
 
@@ -357,16 +443,20 @@ class OdomPoseRecorder:
                 f"[PoseRecorder] Loaded {len(self.poses)} poses from {self.file_save_path}"
             )
             return True
-        except Exception as e:
-            logger.error(f"Failed to load poses from {self.file_save_path}: {e}")
+        except Exception:
+            logger.exception(f"Failed to load poses from {self.file_save_path}")
             return False
 
     def clear(self) -> None:
         self.poses.clear()
 
 
-class TinyNavDB():
-    def __init__(self, map_save_path:str, is_scratch:bool = True):
+class TinyNavDB:
+    """Keyframe storage. Depth is exposed in metres and descriptors retain their dtype."""
+
+    def __init__(self, map_save_path:str, is_scratch:bool = True, save_rgb:bool = True):
+        if is_scratch:
+            _lz4_frame()  # a writer packs every depth: fail before opening anything, not at its first keyframe
         self.map_save_path = map_save_path
         self.is_scratch = is_scratch
         mode = "write" if is_scratch else "read"
@@ -375,11 +465,16 @@ class TinyNavDB():
             mode=mode,
             fps=30,
         )
-        self.rgb_video_db = VideoDB(
-            dir_path=f"{map_save_path}/rgb_images_db",
-            mode=mode,
-            fps=30,
-        )
+        # A writer that keeps no RGB has no rgb_video_db; a reader always has one (empty when the map has none).
+        self.rgb_video_db = None
+        if save_rgb or not is_scratch:
+            self.rgb_video_db = VideoDB(
+                dir_path=f"{map_save_path}/rgb_images_db",
+                mode=mode,
+                fps=30,
+            )
+        else:
+            shutil.rmtree(f"{map_save_path}/rgb_images_db", ignore_errors=True)
         if is_scratch:
             for db_file in glob.glob(f"{map_save_path}/*.db"):
                 os.remove(db_file)
@@ -387,14 +482,59 @@ class TinyNavDB():
         self.embeddings = IntKeyShelf(f"{map_save_path}/embeddings")
         self.semantic_embeddings = IntKeyShelf(f"{map_save_path}/semantic_embeddings")
         self.vlad_descriptors = IntKeyShelf(f"{map_save_path}/vlad_descriptors")
-        self.patch_tokens = IntKeyShelf(f"{map_save_path}/patch_tokens")
-        self.depths = IntKeyShelf(f"{map_save_path}/depths")
+        self.patch_tokens = IntKeyShelf(f"{map_save_path}/patch_tokens",
+                                        defer_create=not is_scratch and not self._patch_token_files())
+        self.depths = DepthShelf(f"{map_save_path}/depths")
         self.metadata = shelve.open(f"{map_save_path}/metadata")
 
-    def set_entry(self, key:int,   depth:np.ndarray = None, embedding:np.ndarray = None, semantic_embedding:np.ndarray = None, features:dict = None, vlad_descriptor:np.ndarray = None, patch_tokens:np.ndarray = None, infra1_image:np.ndarray = None, rgb_image:np.ndarray = None):
+    @staticmethod
+    def encode_depth(depth: np.ndarray) -> np.ndarray:
+        """Metres (float) to uint16 millimetres, half of float32's size. Non-finite, <= 0
+        and out-of-range depths become 0. Exact for depth already on a mm grid (Looper's)."""
+        mm = np.rint(np.asarray(depth, dtype=np.float64) * float(DEPTH_SCALE))
+        mm = np.where(np.isfinite(mm) & (mm > 0) & (mm <= _DEPTH_MAX_MM), mm, 0)
+        return mm.astype(np.uint16)
+
+    @staticmethod
+    def is_packed_depth(stored) -> bool:
+        return isinstance(stored, dict) and stored.get('codec') == DEPTH_LZ4
+
+    @staticmethod
+    def pack_depth(depth) -> dict:
+        """A depth as the shelf stores it: `encode_depth`'s uint16 mm, lz4-compressed. Takes
+        metres, uint16 mm, or an entry that is packed already."""
+        if TinyNavDB.is_packed_depth(depth):
+            return depth
+        mm = np.asarray(depth)
+        if mm.dtype != np.uint16:
+            mm = TinyNavDB.encode_depth(mm)
+        return {'codec': DEPTH_LZ4, 'shape': mm.shape, 'data': _lz4_frame().compress(np.ascontiguousarray(mm))}
+
+    @staticmethod
+    def unpack_depth(stored):
+        """A packed entry back to uint16 millimetres; anything else as it is."""
+        if TinyNavDB.is_packed_depth(stored):
+            return np.frombuffer(_lz4_frame().decompress(stored['data']), np.uint16).reshape(stored['shape'])
+        return stored
+
+    @staticmethod
+    def decode_depth(stored: np.ndarray) -> np.ndarray:
+        """A stored depth back to float32 metres: packed and plain uint16 mm are converted,
+        float32 metres (a legacy entry, or one decoded already) pass through, and so does an
+        entry this codec does not know."""
+        stored = TinyNavDB.unpack_depth(stored)
+        if isinstance(stored, dict):
+            return stored
+        stored = np.asarray(stored)
+        if stored.dtype == np.uint16:
+            # The division looper_bridge_node does, so its depth comes back bit-identical.
+            return stored.astype(np.float32) / DEPTH_SCALE
+        return stored
+
+    def set_entry(self, key:int,   depth:np.ndarray = None, embedding:np.ndarray = None, semantic_embedding:np.ndarray = None, features:dict | None = None, vlad_descriptor:np.ndarray = None, patch_tokens:np.ndarray = None, infra1_image:np.ndarray = None, rgb_image:np.ndarray = None):
         if infra1_image is not None:
             self.infra1_video_db.write(key, infra1_image)
-        if rgb_image is not None:
+        if rgb_image is not None and self.rgb_video_db is not None:
             self.rgb_video_db.write(key, rgb_image)
         if depth is not None:
             self.depths[key] = depth
@@ -412,7 +552,7 @@ class TinyNavDB():
     def get_depth_embedding_features_images(self, key:int):
         key_int = int(key)
         def rgb_loader():
-            if self.is_scratch:
+            if self.is_scratch or self.rgb_video_db is None:
                 return None
             return self.rgb_video_db.read(key_int)
 
@@ -438,6 +578,19 @@ class TinyNavDB():
     def set_vlad_centres(self, centres: np.ndarray):
         self.metadata["vlad_centres"] = centres
 
+    def _patch_token_files(self):
+        return shelf_files(os.path.join(self.map_save_path, "patch_tokens"))
+
+    def discard_patch_tokens(self) -> int:
+        """Close the token shelf and remove its files. Return the bytes freed."""
+        self.patch_tokens.close()
+        freed = 0
+        for path in self._patch_token_files():
+            freed += os.path.getsize(path)
+            os.remove(path)
+        self.patch_tokens = IntKeyShelf(f"{self.map_save_path}/patch_tokens", defer_create=True)
+        return freed
+
     def close(self):
         self.features.close()
         self.embeddings.close()
@@ -447,7 +600,9 @@ class TinyNavDB():
         self.depths.close()
         self.metadata.close()
         self.infra1_video_db.close()
-        self.rgb_video_db.close()
+        if self.rgb_video_db is not None:
+            self.rgb_video_db.close()
+
 
 class BagPlayer(Node):
     def __init__(
@@ -602,6 +757,8 @@ class BuildMapNode(Node):
         verbose_timer: bool = True,
         global_frames_ratio: float = 1.1,
         feature_matcher: str = "lightglue",
+        flexglue_compact: bool = False,
+        save_rgb: bool = False,
     ):
         super().__init__('build_map_node')
         if global_frames_ratio < 1.0:
@@ -618,6 +775,11 @@ class BuildMapNode(Node):
         if feature_matcher not in ('lightglue', 'flexglue'):
             raise ValueError(f'Unknown feature matcher: {feature_matcher}')
         self.flex_glue_matcher = FlexGlueTRT() if feature_matcher == 'flexglue' else None
+        if flexglue_compact:
+            if self.flex_glue_matcher is None:
+                raise ValueError('flexglue_compact needs feature_matcher flexglue')
+            _ = self.flex_glue_matcher.basis  # an unusable basis fails here, not at the first keyframe
+        self.flexglue_compact = flexglue_compact
         self.light_glue_matcher = LightGlueTRT() if self.flex_glue_matcher is None else None
         self.dinov2_model = Dinov2TRT()
         self.semantic_embedder = SigLIPTRT()
@@ -626,7 +788,7 @@ class BuildMapNode(Node):
 
         self.tf_broadcaster = TransformBroadcaster(self)
 
-        self.camera_info_sub = self.create_subscription(CameraInfo, '/camera/camera/infra2/camera_info', self.info_callback, 10)
+        self.camera_info_sub = self.create_subscription(CameraInfo, CAMERA_INFO_TOPIC, self.info_callback, 10)
         self.depth_sub = Subscriber(self, Image, '/slam/keyframe_depth')
         self.keyframe_image_sub = Subscriber(self, Image, '/slam/keyframe_image')
         self.keyframe_odom_sub = Subscriber(self, Odometry, '/slam/keyframe_odom')
@@ -652,12 +814,21 @@ class BuildMapNode(Node):
         self.baseline = None
         self.odom = {}
         self.pose_graph_used_pose = {}
-        self.relative_pose_constraint = []
+        isam_params = gtsam.ISAM2Params()
+        isam_params.setFactorization("QR")
+        isam_params.setRelinearizeThreshold(0.001)
+        isam_params.relinearizeSkip = 1
+        isam_params.setOptimizationParams(gtsam.ISAM2DoglegParams())
+        self.isam = gtsam.ISAM2(isam_params)
+        self.odometry_noise = gtsam.noiseModel.Diagonal.Sigmas(
+            np.array([1/30.0]*3 + [1/10.0]*3))
+        self.loop_noise = gtsam.noiseModel.Robust.Create(
+            gtsam.noiseModel.mEstimator.Cauchy.Create(5.0), self.odometry_noise)
         self.last_keyframe_timestamp = None
         self.continuous_odom_recorder = OdomPoseRecorder(map_save_path, "mapping")
 
         os.makedirs(f"{map_save_path}", exist_ok=True)
-        self.db = TinyNavDB(map_save_path)
+        self.db = TinyNavDB(map_save_path, save_rgb=save_rgb)
 
         self.marker_id = 0
 
@@ -666,6 +837,8 @@ class BuildMapNode(Node):
 
         self.map_save_path = map_save_path
         self._save_completed = False
+        #: "Map build failed: ..." is said: once, whoever asks to save again.
+        self._failure_said = False
         self.tf_sub = Subscriber(self, TFMessage, "/tf")
         self.tf_sub.registerCallback(self.tf_callback)
         self.tf_static_sub = Subscriber(self, TFMessage, "/tf_static")
@@ -680,7 +853,7 @@ class BuildMapNode(Node):
         T_infra1_optical_to_infra1 = None
         T_rgb_to_link = None
         T_rgb_optical_to_rgb = None
-        tf_messages: Dict[int, Dict[str, np.ndarray]] = {}
+        tf_messages: dict[int, dict[str, np.ndarray]] = {}
         for t in msg.transforms:
             frame_id, child_frame_id, T = tf2np(t)
             timestamp_ns = int(t.header.stamp.sec * 1e9) + int(t.header.stamp.nanosec)
@@ -742,7 +915,9 @@ class BuildMapNode(Node):
                 self.get_logger().info("Published data save finished signal")
 
             except Exception as e:
+                # The [ERROR] line is what pilot's build record reads a reason from; the traceback follows.
                 self.get_logger().error(f"Error during mapping save: {e}")
+                logger.exception("Error during mapping save")
                 # Still publish completion signal even if there was an error
                 save_finished_msg = Bool()
                 save_finished_msg.data = False
@@ -762,6 +937,8 @@ class BuildMapNode(Node):
             if keyframe_image_timestamp != keyframe_odom_timestamp or keyframe_image_timestamp != keyframe_depth_timestamp:
                 self.get_logger().error(f"Keyframe timestamp mismatch: {keyframe_image_timestamp} != {keyframe_odom_timestamp} != {keyframe_depth_timestamp}")
 
+            if self.isam.valueExists(keyframe_image_timestamp):
+                return
             depth = self.bridge.imgmsg_to_cv2(depth_msg, desired_encoding="32FC1")
             odom, _ = msg2np(keyframe_odom_msg)
             infra1_image = self.bridge.imgmsg_to_cv2(keyframe_image_msg, desired_encoding="mono8")
@@ -780,19 +957,34 @@ class BuildMapNode(Node):
         with self.stage_timer.timed("super_point_extractor"):
             features = asyncio.run(self.super_point_extractor.infer(infra1_image))
             if self.flex_glue_matcher is not None:
-                features = self.flex_glue_matcher.add_features(features, infra1_image)
+                features = self.flex_glue_matcher.add_features(features, infra1_image, compact=self.flexglue_compact)
             self.db.set_entry(keyframe_image_timestamp, features = features)
 
+        new_factors = gtsam.NonlinearFactorGraph()
+        new_values = gtsam.Values()
         if len(self.odom) == 0 and self.last_keyframe_timestamp is None:
             self.odom[keyframe_image_timestamp] = odom
-            self.pose_graph_used_pose[keyframe_image_timestamp] = odom
+            new_values.insert(keyframe_image_timestamp, gtsam.Pose3(odom))
+            new_factors.add(gtsam.NonlinearEqualityPose3(
+                keyframe_image_timestamp, gtsam.Pose3(odom)))
         else:
             last_keyframe_odom_pose = self.odom[self.last_keyframe_timestamp]
             T_prev_curr = np.linalg.inv(last_keyframe_odom_pose) @ odom
-            self.relative_pose_constraint.append((keyframe_image_timestamp, self.last_keyframe_timestamp, T_prev_curr))
+            initial_pose = self.pose_graph_used_pose[self.last_keyframe_timestamp] @ T_prev_curr
+            new_values.insert(keyframe_image_timestamp, gtsam.Pose3(initial_pose))
+            new_factors.add(gtsam.BetweenFactorPose3(
+                self.last_keyframe_timestamp, keyframe_image_timestamp,
+                gtsam.Pose3(T_prev_curr), self.odometry_noise))
             self.pose_graph_used_pose[keyframe_image_timestamp] = odom
             self.odom[keyframe_image_timestamp] = odom
-            self.detect_loop_closure(keyframe_image_timestamp)
+            self.detect_loop_closure(keyframe_image_timestamp, new_factors)
+
+        with self.stage_timer.timed("isam_update"):
+            self.isam.update(new_factors, new_values)
+            if new_factors.size() > 1:
+                for _ in range(4):
+                    self.isam.update()
+            self.pose_graph_used_pose = pose_graph_estimate(self.isam)
 
         refined = self.maybe_run_global_refinement()
 
@@ -809,9 +1001,9 @@ class BuildMapNode(Node):
         # shape: (1, 768)
         return asyncio.run(self.dinov2_model.infer(image))
 
-    def detect_loop_closure(self, timestamp: int) -> None:
+    def detect_loop_closure(self, timestamp: int, new_factors: gtsam.NonlinearFactorGraph) -> None:
         target_embedding = self.db.get_embedding(timestamp)
-        valid_timestamp = [t for t in self.pose_graph_used_pose.keys() if t + 10 * 1e9 < timestamp]
+        valid_timestamp = [t for t in self.pose_graph_used_pose if t + 10 * 1e9 < timestamp]
         valid_embeddings = np.array([self.db.get_embedding(t) for t in valid_timestamp])
         idx_to_timestamp = {i: t for i, t in enumerate(valid_timestamp)}
 
@@ -821,37 +1013,36 @@ class BuildMapNode(Node):
             for idx, _similarity in loop_list:
                 prev_timestamp = idx_to_timestamp[idx]
                 curr_timestamp = timestamp
-                prev_depth, _, prev_features, _, _ = self.db.get_depth_embedding_features_images(prev_timestamp)
+                _prev_depth, _, prev_features, _, _ = self.db.get_depth_embedding_features_images(prev_timestamp)
                 curr_depth, _, curr_features, _, _ = self.db.get_depth_embedding_features_images(curr_timestamp)
                 prev_matched_keypoints, curr_matched_keypoints, _matches = self.match_keypoints(prev_features, curr_features)
                 success, T_prev_curr, _, _, inliers = estimate_pose(prev_matched_keypoints, curr_matched_keypoints, curr_depth, self.K)
                 if success and len(inliers) >= 100:
-                    self.relative_pose_constraint.append((curr_timestamp, prev_timestamp, T_prev_curr))
+                    new_factors.add(gtsam.BetweenFactorPose3(
+                        prev_timestamp, curr_timestamp,
+                        gtsam.Pose3(T_prev_curr), self.loop_noise))
                     print(f"Added loop relative pose constraint: {curr_timestamp} -> {prev_timestamp}")
 
     def maybe_run_global_refinement(self) -> bool:
-        """Run pose-graph optimization and full TF publish when the map has grown enough.
+        """Publish global TF at the configured map-growth interval.
 
-        Loop detection still runs every keyframe; this batches the expensive global steps using
-        COLMAP's ``ba_global_frames_ratio`` policy (see ``check_global_frames_ratio``).
-        A final full solve runs in ``save_mapping`` regardless of this gate.
+        iSAM2 is updated on every keyframe; the existing frames-ratio policy
+        controls expensive full TF and trajectory publication.
         """
         num_frames = len(self.pose_graph_used_pose)
         if not check_global_frames_ratio(num_frames, self._global_prev_num_frames, self.global_frames_ratio):
             return False
 
-        with self.stage_timer.timed("solve_pose_graph_online"):
-            self.pose_graph_used_pose = solve_pose_graph(
-                self.pose_graph_used_pose, self.relative_pose_constraint, max_iteration_num=5
-            )
         with self.stage_timer.timed("tf_publish"):
             self.publish_all_transforms()
         self._global_prev_num_frames = num_frames
         return True
 
-    def match_keypoints(self, feats0:dict, feats1:dict, image_shape = np.array([848, 480], dtype = np.int64), image0=None, image1=None) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    def match_keypoints(self, feats0:dict, feats1:dict, image_shape: np.ndarray | None = None, image0=None, image1=None) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         if self.flex_glue_matcher is not None:
             return self.flex_glue_matcher.match_keypoints(feats0, feats1, image0, image1)
+        if image_shape is None:
+            image_shape = np.array([848, 480], dtype=np.int64)
         match_result = asyncio.run(self.light_glue_matcher.infer(feats0["kpts"], feats1["kpts"], feats0['descps'], feats1['descps'], feats0['mask'], feats1['mask'], image_shape, image_shape))
         match_indices = match_result["match_indices"][0]
         valid_mask = match_indices != -1
@@ -888,17 +1079,20 @@ class BuildMapNode(Node):
             self.get_logger().info("Mapping data already saved, skipping duplicate save")
             return
 
-        if self.K is None:
-            self.get_logger().info("No camera intrinsics available, skipping save")
-            return
-
+        try:
+            check_buildable(self.K, len(self.pose_graph_used_pose))
+        except MapBuildError as e:
+            if not self._failure_said:      # the last ERROR line pilot reads as the reason
+                self._failure_said = True
+                self.get_logger().error(f"Map build failed: {e}")
+            raise
         self.get_logger().info("Saving mapping data...")
 
         # Save continuous poses
         self.continuous_odom_recorder.save_to_disk()
 
         with self.stage_timer.timed("final_pose_graph"):
-            self.pose_graph_used_pose = solve_pose_graph(self.pose_graph_used_pose, self.relative_pose_constraint)
+            self.pose_graph_used_pose = refine_pose_graph(self.isam)
 
         with self.stage_timer.timed("tf_publish"):
             self.publish_all_transforms()
@@ -947,13 +1141,17 @@ class BuildMapNode(Node):
             occupancy_step,
             stage_timer=self.stage_timer,
         )
+        freed = occupancy_db.discard_patch_tokens()
         occupancy_db.close()
+        self.get_logger().info(f"patch_tokens dropped: {freed / 2**20:.0f} MB")
         with self.stage_timer.timed("occupancy_save_files"):
             occupancy_meta = np.array([occupancy_origin[0], occupancy_origin[1], occupancy_origin[2], occupancy_resolution], dtype=np.float32)
             np.save(f"{self.map_save_path}/occupancy_grid.npy", occupancy_grid)
             np.save(f"{self.map_save_path}/occupancy_meta.npy", occupancy_meta)
             np.save(f"{self.map_save_path}/sdf_map.npy", sdf_map)
             cv2.imwrite(f"{self.map_save_path}/occupancy_2d_image.png", occupancy_2d_image)
+        with self.stage_timer.timed("fsync"):
+            fsync_tree(self.map_save_path)
 
         self._save_completed = True
         self.get_logger().info("Full mapping data saved successfully")
@@ -1048,12 +1246,15 @@ class BuildMapNode(Node):
         
 
     def destroy_node(self):
+        """Save what is not saved yet, then destroy the node whatever happened. A map
+        that cannot be built was said by save_mapping; any other error goes on up."""
         try:
             self.save_mapping()
-            super().destroy_node()
-        except Exception:
-            # Ignore errors during destruction as resources may already be freed
+        except MapBuildError:
             pass
+        finally:
+            with suppress(Exception):       # its resources may already be freed
+                super().destroy_node()
 
 class ImageTransportsNode(Node):
     def __init__(self):
@@ -1092,6 +1293,8 @@ if __name__ == '__main__':
         verbose_timer=parsed_args.verbose_timer,
         global_frames_ratio=parsed_args.global_frames_ratio,
         feature_matcher=parsed_args.feature_matcher,
+        flexglue_compact=parsed_args.flexglue_compact,
+        save_rgb=parsed_args.save_rgb,
     )
     image_transports_node = ImageTransportsNode()
     exec_.add_node(player_node)
@@ -1100,4 +1303,7 @@ if __name__ == '__main__':
     while rclpy.ok() and player_node.play_next():
         exec_.spin_once(timeout_sec=0.001)
     player_node._publish_percent(100.0)
-    map_node.save_mapping()
+    try:
+        map_node.save_mapping()
+    except MapBuildError:                   # said by save_mapping
+        sys.exit(2)

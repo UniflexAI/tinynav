@@ -10,6 +10,8 @@ from tinynav.core.func import alru_cache_numpy
 from cuda import cudart
 import ctypes
 import einops
+import json
+import re
 import logging
 from pathlib import Path
 
@@ -544,6 +546,131 @@ class RetinifyTRT(TRTBase):
 
 
 StereoEngineTRT = RetinifyTRT
+
+
+class YoloSegTRT(TRTBase):
+    """YOLO26 NMS-free instance segmentation over a dynamic uint8 [1, 1, H, W] grayscale input.
+
+    output0 [1, 300, 38]: (x1, y1, x2, y2, score, class) + 32 mask coefficients per row.
+    output1 [1, 32, H/4, W/4]: mask prototypes. Frames are padded bottom/right to a multiple of 32,
+    so boxes are already in input image pixels. The input shape differs per camera, so a CUDA graph is
+    captured per input shape on first use instead of once at load.
+    """
+
+    def __init__(
+        self,
+        engine_path=f"/tinynav/tinynav/models/yoloe26n_seg_movers_dynamic_{platform.machine()}.plan",
+        names_path=None,
+        conf=0.25,
+    ):
+        super().__init__(engine_path)
+        if len(self.inputs) != 1 or len(self.outputs) != 2:
+            raise RuntimeError(f"YOLO seg engine must have 1 input and 2 outputs, got {len(self.inputs)}/{len(self.outputs)}")
+        self.names = json.loads(Path(names_path or self.names_path(engine_path)).read_text())
+        self.conf = conf
+        self.input_name = self.inputs[0]["name"]
+        self.out = {o["name"]: o for o in self.outputs}
+        self.graphs = {}  # (hp, wp) -> (graph exec, output shapes)
+
+    @staticmethod
+    def names_path(engine_path) -> Path:
+        """The class names of an engine: `<its ONNX's stem>.names.json` beside it (the stem less `_<arch>`).
+        An engine without its own list raises FileNotFoundError rather than being read with another
+        model's classes."""
+        p = Path(engine_path)
+        stem = re.sub(r"_(x86_64|aarch64)$", "", p.stem)
+        own = p.with_name(stem + ".names.json")
+        if own.exists():
+            return own
+        raise FileNotFoundError(f"{own} (the class names of {p.name})")
+
+    def _get_static_shape(self, name):
+        # output1 is dynamic; resolve every tensor at the max input profile so buffers fit any frame.
+        input_name = next(n for n in (self.engine.get_tensor_name(i) for i in range(self.engine.num_io_tensors))
+                          if self.engine.get_tensor_mode(n) == trt.TensorIOMode.INPUT)
+        _, _, max_shape = self.engine.get_tensor_profile_shape(input_name, 0)
+        self.context.set_input_shape(input_name, tuple(max_shape))
+        return tuple(self.context.get_tensor_shape(name))
+
+    def capture_graph(self):
+        for i in range(self.engine.num_io_tensors):
+            self.context.set_tensor_address(self.engine.get_tensor_name(i), self.bindings[i])
+        return None
+
+    def _graph(self, hp: int, wp: int):
+        """The CUDA graph and output shapes for a (1, 1, hp, wp) input, captured on first use."""
+        if (hp, wp) not in self.graphs:
+            self.context.set_input_shape(self.input_name, (1, 1, hp, wp))
+            # TensorRT has to run a new shape once before it can be captured.
+            self.context.execute_async_v3(stream_handle=self.stream)
+            cudart.cudaStreamSynchronize(self.stream)
+            cudart.cudaStreamBeginCapture(self.stream, cudart.cudaStreamCaptureMode.cudaStreamCaptureModeGlobal)
+            self.context.execute_async_v3(stream_handle=self.stream)
+            _, graph = cudart.cudaStreamEndCapture(self.stream)
+            _, graph_exec = cudart.cudaGraphInstantiate(graph, 0)
+            shapes = {name: tuple(self.context.get_tensor_shape(name)) for name in self.out}
+            self.graphs[(hp, wp)] = (graph_exec, shapes)
+        return self.graphs[(hp, wp)]
+
+    def _execute(self, hp: int, wp: int) -> dict[str, np.ndarray]:
+        """Run on the first hp*wp bytes of the input buffer; return views of the outputs at that size."""
+        zero_copy = "aarch64" in platform.machine()
+        graph_exec, shapes = self._graph(hp, wp)
+        inp = self.inputs[0]
+        if not zero_copy:
+            cudart.cudaMemcpyAsync(inp["device"], inp["host"].ctypes.data, hp * wp,
+                                   cudart.cudaMemcpyKind.cudaMemcpyHostToDevice, self.stream)
+        cudart.cudaGraphLaunch(graph_exec, self.stream)
+        results = {}
+        for name, out in self.out.items():
+            shape = shapes[name]
+            flat = out["host"].reshape(-1)[: trt.volume(shape)]
+            if not zero_copy:
+                cudart.cudaMemcpyAsync(flat.ctypes.data, out["device"], flat.nbytes,
+                                       cudart.cudaMemcpyKind.cudaMemcpyDeviceToHost, self.stream)
+            results[name] = flat.reshape(shape)
+        cudart.cudaStreamSynchronize(self.stream)
+        return results
+
+    @staticmethod
+    def _decode_masks(coef: np.ndarray, det: np.ndarray, protos: np.ndarray, shape: tuple[int, int]) -> np.ndarray:
+        """coef @ protos, bilinearly upsampled inside each box only, thresholded at logit 0 (sigmoid 0.5)."""
+        h, w = shape
+        logits = (coef @ protos.reshape(len(protos), -1)).reshape(len(det), *protos.shape[1:])
+        s = 1 / 4  # prototypes are at stride 4 of the padded input, which shares the image's top-left corner
+        masks = np.zeros((len(det), h, w), dtype=bool)
+        boxes = np.ceil(det[:, :4]).clip(0, [w, h, w, h]).astype(int)
+        for mask, logit, (x1, y1, x2, y2) in zip(masks, logits, boxes):
+            if x2 > x1 and y2 > y1:
+                # Same sampling as cv2.resize of the full map followed by a crop.
+                m = np.array([[s, 0, (x1 + 0.5) * s - 0.5], [0, s, (y1 + 0.5) * s - 0.5]])
+                roi = cv2.warpAffine(logit, m, (x2 - x1, y2 - y1),
+                                     flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP, borderMode=cv2.BORDER_REPLICATE)
+                mask[y1:y2, x1:x2] = roi > 0
+        return masks
+
+    async def detect(self, image: np.ndarray, conf: float | None = None):
+        """uint8 HxW image -> (det float32 (N, 6) rows of (x1, y1, x2, y2, score, class) scoring at least
+        `conf` (self.conf when None), their mask coefficients (N, 32), the prototypes). Decode the masks
+        wanted with `masks`; the prototypes are a view of the engine's buffer until the next call."""
+        h, w = image.shape
+        hp, wp = -(-h // 32) * 32, -(-w // 32) * 32
+        inp = self.inputs[0]["host"].reshape(-1)[: hp * wp].reshape(hp, wp)
+        inp[:h, :w] = image
+        inp[h:] = inp[:h, w:] = 114  # Ultralytics letterbox padding value
+        results = self._execute(hp, wp)
+        out = results["output0"][0]
+        out = out[out[:, 4] >= (self.conf if conf is None else conf)]
+        return out[:, :6].copy(), out[:, 6:].copy(), results["output1"][0]
+
+    def masks(self, det: np.ndarray, coef: np.ndarray, protos: np.ndarray, shape: tuple[int, int]) -> np.ndarray:
+        """bool (len(det), H, W) masks of the rows `det`, with their coefficients `coef`, from `detect`."""
+        return self._decode_masks(coef, det, protos, shape)
+
+    async def infer(self, image: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """uint8 HxW image -> (det float32 (N, 6) rows of (x1, y1, x2, y2, score, class), masks bool (N, H, W))."""
+        det, coef, protos = await self.detect(image)
+        return det, self.masks(det, coef, protos, image.shape)
 
 
 def main(

@@ -38,7 +38,9 @@ We’ve launched our bounty program! Check the [list](https://docs.google.com/sp
 
 Mapping and relocalization use LightGlue by default. To use FlexGlue, build both
 TensorRT engines on the target GPU, then pass `--feature_matcher flexglue` to
-`build_map_node` or `map_node`.
+`build_map_node` or `map_node`. `build_map_node` then stores each keyframe's FlexGlue
+description in the map (~2.1 MB); add `--flexglue_compact` to store it compactly
+(PCA-32 + INT8, ~131 KB), which matching expands back.
 
 ```bash
 git lfs pull --include="tinynav/models/flexglue*"
@@ -55,6 +57,27 @@ Jetson Orin Nano Super 8GB, 15W · TensorRT 10.3 · 64 real-corridor requests.
 
 Pose consistency uses the optimized map reference (position error <0.75 m and
 rotation error <10°). Timing covers matching only.
+
+## Map storage
+
+`build_map_node` stores each keyframe's depth as uint16 millimetres, lz4-compressed
+(~0.39 MB at 640x544 instead of 1.36 MB of float32), SuperPoint descriptors in the dtype
+the engine returns (FP16 once `make -C tinynav/models superpoint lightglue` has rebuilt
+them), and keeps the RGB video only with `--save_rgb` (or `TINYNAV_MAP_SAVE_RGB=1` in
+its environment). `TinyNavDB` still reads older maps and always returns depth in metres;
+a map written this way needs this version of tinynav to be read. To shrink a map built before:
+
+```bash
+python3 tool/slim_map.py <map_dir> --dry-run                      # what would be re-encoded
+python3 tool/slim_map.py <map_dir> --pilot none                   # originals kept as *_slim_prev
+python3 tool/slim_map.py <map_dir> --pilot none --drop-backups    # once the map relocalizes
+python3 tool/slim_map.py <map_dir> --pilot none --restore         # or put the originals back
+```
+
+Run it where tinynav runs (it imports `build_map_node`), in a container started with
+`--pid=host --privileged --network=host`: it refuses while any process has the map open,
+and, without `--pilot none`, while pilot (asked on 127.0.0.1:8000) has nav on or does
+not answer.
 
 # Stereo Cameras
 
