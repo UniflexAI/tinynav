@@ -1,5 +1,5 @@
 import array
-from dataclasses import asdict
+from dataclasses import asdict, replace
 import json
 import hashlib
 import os
@@ -355,7 +355,7 @@ class PlanningNode(Node):
             f"z_band=[{ROBOT_CONFIG.obstacle.robot_z_bottom}, {ROBOT_CONFIG.obstacle.robot_z_top}]m)"
         )
         self.bridge = CvBridge()
-        self.navigation_limits = NavigationLimits.from_environment() if shared_safety() else None
+        self.navigation_limits = NavigationLimits.from_environment() if PLANNER != "ego" and shared_safety() else None
         self.response_profile = None
         if go2_response_guard(ROBOT_CONFIG.name):
             from pathlib import Path as FilePath
@@ -449,6 +449,31 @@ class PlanningNode(Node):
         self.poi_change_sub = self.create_subscription(Odometry, "/mapping/poi_change", self.poi_change_callback, 10)
 
         self.rl = None
+        self.ego = None
+        if PLANNER == "ego":
+            if os.environ.get("TINYNAV_EGO_SPARK") != "1" or ROBOT_CONFIG.name != "go2":
+                raise ValueError("EGO prototype requires Spark Go2 simulation")
+            from tf2_ros import Buffer, TransformListener
+            from tinynav.core.ego_door import DoorAlignment
+            from tinynav.core.ego_local_planner import EgoLocalPlanner
+            from tinynav.core.ego_safety import edge_points
+
+            self.ego = EgoLocalPlanner()
+            self.ego_edge = edge_points()
+            self.ego_door = DoorAlignment()
+            self.ego_cached = None
+            self.ego_goal = None
+            self.ego_stamp = -float("inf")
+            self.ego_fine_active = False
+            self.obstacle_config = replace(self.obstacle_config,robot_z_bottom=self.obstacle_config.robot_z_bottom-.12)
+            self.global_route = None
+            self.route_tf_buffer = Buffer()
+            self.route_tf_listener = TransformListener(self.route_tf_buffer,self)
+            self.create_subscription(Path,'/mapping/global_plan',self.global_route_callback,10)
+            self.ego_guard_pub = self.create_publisher(OccupancyGrid,'/planning/ego_guard_grid',10)
+            self.ego_cmd_pub = self.create_publisher(TwistStamped,'/planning/ego_cmd',10)
+            self.ego_door_cmd_pub = self.create_publisher(TwistStamped,'/planning/ego_door_cmd',10)
+            self.get_logger().info("Spark EGO: 10 cm OCC, selective 5 cm alignment and bypass side memory")
         self.poi_trace = None
         if PLANNER == "rl" and os.environ.get("TINYNAV_POI_DIAGNOSTICS") == "1":
             self.poi_trace = self.create_publisher(String, "/planning/poi_diagnostics", 10)
@@ -580,6 +605,13 @@ class PlanningNode(Node):
 
     def poi_change_callback(self, msg):
         self.target_pose = None
+        if self.ego is not None:
+            self.global_route = None
+            self.ego.reset_side()
+            self.ego_door.reset()
+            self.ego_cached = None
+            self.ego_goal = None
+            self.ego_stamp = -float("inf")
         if getattr(self, "ppo_route_guidance", False):
             self.global_route = None
             self.rl.reset()
@@ -941,6 +973,11 @@ class PlanningNode(Node):
                 "sync_to_diagnostics_done_ms": (start_ns, perf_counter_ns()),
             }, pair_ready_ns)
 
+        if self.ego is not None:
+            self.ego_plan(T,stamp,odom_msg.header,depth)
+            self.last_T,self.last_stamp=T,stamp
+            return
+
         if self.rl is not None:
             self.last_T, self.last_stamp = T, stamp
             with Timer(name='rl policy', text="[{name}] Elapsed time: {milliseconds:.0f} ms"):
@@ -1014,6 +1051,96 @@ class PlanningNode(Node):
                 return
 
             self.publish_selected_path(trajectories, top_indices, depth_msg.header)
+
+    def destroy_node(self):
+        if self.ego is not None:
+            self.ego.close()
+        return super().destroy_node()
+
+    def ego_plan(self,T,stamp,header,depth):
+        from tinynav.core.ego_safety import MAX_FORWARD, MAX_TURN
+
+        center=self.camera_to_robot_center(T)
+        yaw=float(np.arctan2(T[1,2],T[0,2]))
+        direction=np.array([np.cos(yaw),np.sin(yaw)])
+        speed=0.
+        if self.last_T is not None and stamp>self.last_stamp:
+            previous=self.camera_to_robot_center(self.last_T)
+            speed=float((center[:2]-previous[:2])@direction/(stamp-self.last_stamp))
+
+        coarse=build_obstacle_map(self.occupancy_grid,self.origin,self.resolution,T[2,3],
+                                  replace(self.obstacle_config,dilation_cells=0))
+        self.raw_obstacle_mask=coarse
+        occupied,origin,resolution=coarse,self.origin[:2],self.resolution
+        points=np.repeat(center[None,:2],2,axis=0)
+        command=(0.,0.)
+        alignment=None
+        if self.target_pose is not None and np.linalg.norm(self.target_pose[:2]-center[:2])>.20:
+            goal=self.target_pose[:2]
+            route=self.route_in_world()
+            if self.ego_goal is None or np.linalg.norm(goal-self.ego_goal)>.08:
+                self.ego_cached=None
+                self.ego_stamp=-float("inf")
+                self.ego_goal=goal.copy()
+            if stamp-self.ego_stamp>=.20:
+                proposal=self.ego.plan(center[:2],yaw,speed,goal,route,coarse,self.origin,self.resolution)
+                self.ego_stamp=stamp
+                if len(proposal)>2 and np.linalg.norm(proposal[0]-center[:2])<.45:
+                    self.ego_cached=(proposal,stamp)
+                elif self.ego.memory_enabled:
+                    self.ego_cached=None
+            if self.ego_cached is not None:
+                proposal,planned=self.ego_cached
+                near=np.linalg.norm(proposal-center[:2],axis=1).argmin()
+                if stamp-planned<=.55 and np.linalg.norm(proposal[near]-center[:2])<.35:
+                    points=np.vstack((center[:2],proposal[near+1::2]))
+            if len(points)>1:
+                distance=np.r_[0.,np.cumsum(np.linalg.norm(np.diff(points,axis=0),axis=1))]
+                if distance[-1]>1e-4:
+                    aim=points[min(np.searchsorted(distance,.46),len(points)-1)]-center[:2]
+                    heading=float(np.arctan2(direction[0]*aim[1]-direction[1]*aim[0],direction@aim))
+                    v=min(MAX_FORWARD,max(ROBOT_CONFIG.min_linear_vel,.85*distance[-1]))
+                    command=(0. if abs(heading)>.60 else v*max(.45,np.cos(heading)),
+                             float(np.clip(1.7*heading,-MAX_TURN,MAX_TURN)))
+
+            alignment=self.ego_door.step(np.r_[center[:2],yaw],goal,route,self.ego.side,
+                                         coarse,self.origin,depth,T,self.K,self.step,
+                                         self.obstacle_config,self.ego_edge)
+            if alignment is not None:
+                command,points,occupied,origin=alignment
+                resolution=self.ego_door.resolution
+        else:
+            self.ego_cached=None
+            self.ego.reset_side()
+
+        fine=alignment is not None
+        if fine != self.ego_fine_active:
+            self.get_logger().info(f"EGO guard OCC: {resolution:.2f} m")
+            self.ego_fine_active=fine
+        grid=OccupancyGrid()
+        grid.header.stamp=header.stamp
+        grid.header.frame_id="world"
+        grid.info.resolution=resolution
+        grid.info.width,grid.info.height=occupied.shape
+        grid.info.origin.position.x,grid.info.origin.position.y=map(float,origin)
+        grid.info.origin.orientation.w=1.
+        grid.data=(occupied.T.ravel().astype(np.int8)*100).tolist()
+        self.ego_guard_pub.publish(grid)
+
+        path=Path()
+        path.header=grid.header
+        for x,y in points:
+            point=PoseStamped()
+            point.header=path.header
+            point.pose.position.x,point.pose.position.y,point.pose.position.z=float(x),float(y),float(center[2])
+            point.pose.orientation.w=1.
+            path.poses.append(point)
+        self.path_pub.publish(path)
+        msg=TwistStamped()
+        msg.header=grid.header
+        msg.twist.linear.x,msg.twist.angular.z=map(float,command)
+        publisher=self.ego_door_cmd_pub if fine else self.ego_cmd_pub
+        publisher.publish(msg)
 
     def rl_plan(self, T, stamp, ESDF_map, header):
         diagnostic = self.poi_trace is not None

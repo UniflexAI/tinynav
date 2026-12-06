@@ -1,0 +1,14 @@
+--- a/src/EgoPlanner-ROS2/planner/plan_manage/src/planner_interface.cpp
++++ b/src/EgoPlanner-ROS2/planner/plan_manage/src/planner_interface.cpp
+@@ -126,0 +127 @@
++        _plan_traj_results_.clear();
+@@ -156,2 +157,2 @@
+-        start_vel[0] = cos(cur_pose_.z);  //根据实际需求修改接入
+-        start_vel[1] = sin(cur_pose_.z);
++        start_vel[0] = cur_pose_.v * cos(cur_pose_.z);  //根据实际需求修改接入
++        start_vel[1] = cur_pose_.v * sin(cur_pose_.z);
+@@ -164,2 +165,2 @@
+-        start_acc[0] =  cos(cur_pose_.z);   //根据实际需求修改接入
+-        start_acc[1] =  sin(cur_pose_.z);
++        start_acc[0] =  0.0;   //根据实际需求修改接入
++        start_acc[1] =  0.0;

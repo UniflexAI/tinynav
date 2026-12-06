@@ -7,7 +7,7 @@ from pathlib import Path
 def planner_mode(environ=None):
     environ = os.environ if environ is None else environ
     name = environ.get("TINYNAV_PLANNER", "library").strip().lower()
-    modes = {"library": "library", "dwa": "library", "rl": "rl", "ppo": "rl"}
+    modes = {"library": "library", "dwa": "library", "rl": "rl", "ppo": "rl", "ego": "ego"}
     if name not in modes:
         raise ValueError(f"Unsupported TINYNAV_PLANNER: {name!r}")
     return modes[name]

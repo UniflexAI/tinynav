@@ -6,7 +6,7 @@ from tinynav.core.planner_config import planner_mode, policy_engine_path, route_
 class PlannerSelectionTests(unittest.TestCase):
     def test_public_names_and_legacy_names(self):
         for name, expected in (("library", "library"), ("dwa", "library"),
-                               ("rl", "rl"), ("ppo", "rl"), (" PPO ", "rl")):
+                               ("rl", "rl"), ("ppo", "rl"), (" PPO ", "rl"), ("ego", "ego")):
             with self.subTest(name=name):
                 self.assertEqual(planner_mode({"TINYNAV_PLANNER": name}), expected)
         self.assertEqual(planner_mode({}), "library")
@@ -16,6 +16,7 @@ class PlannerSelectionTests(unittest.TestCase):
             self.assertTrue(shared_safety({"TINYNAV_PLANNER": name}))
             self.assertFalse(shared_safety({"TINYNAV_PLANNER": name, "TINYNAV_NAV_SHARED_SAFETY": "0"}))
         self.assertFalse(shared_safety({"TINYNAV_PLANNER": "library"}))
+        self.assertFalse(shared_safety({"TINYNAV_PLANNER": "ego"}))
         self.assertTrue(shared_safety({"TINYNAV_PLANNER": "rl", "TINYNAV_NAV_SHARED_SAFETY": "1"}))
 
     def test_ppo_selects_route_guidance(self):
