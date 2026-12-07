@@ -10,6 +10,7 @@ and a reverse gate. With no route available it falls back to distance-to-goal.
 
 import heapq
 import json
+import time
 import array
 from functools import partial
 import rclpy
@@ -1569,29 +1570,40 @@ class PlanningNode(Node):
         return cols
 
     @Timer(name="Planning Loop", text="\n\n[{name}] Elapsed time: {milliseconds:.0f} ms")
+    def _timed(self, name):
+        """Timer that also keeps its milliseconds in this frame's `_step_ms`."""
+        def text(seconds):
+            self._step_ms[name] = round(seconds * 1e3, 1)
+            return f"[{name}] Elapsed time: {seconds * 1e3:.0f} ms"
+        return Timer(name=name, text=text)
+
     def sync_callback(self, depth_msg, odom_msg):
         if self.K is None:
             return
-        with Timer(name='preprocess', text="[{name}] Elapsed time: {milliseconds:.0f} ms"):
+        # wait: the frame's camera stamp to this callback, transport and queue included.
+        stamp = depth_msg.header.stamp.sec + depth_msg.header.stamp.nanosec * 1e-9
+        self._step_ms = {'wait': round((time.time() - stamp) * 1e3, 1)}
+        self._step_t0 = time.perf_counter()
+        with self._timed('preprocess'):
             depth = self.bridge.imgmsg_to_cv2(depth_msg, desired_encoding='32FC1')
             T,_ = msg2np(odom_msg)
             fx, fy = self.K[0, 0], self.K[1, 1]
             cx, cy = self.K[0, 2], self.K[1, 2]
 
-        with Timer(name='raycasting', text="[{name}] Elapsed time: {milliseconds:.0f} ms"):
+        with self._timed('raycasting'):
             self.update_occupancy_grid(depth, T, fx, fy, cx, cy)
 
-        with Timer(name='obstacle map', text="[{name}] Elapsed time: {milliseconds:.0f} ms"):
+        with self._timed('obstacle map'):
             climb_region, obstacle_mask, ESDF_map = self.build_obstacle_and_esdf(T)
 
-        with Timer(name='vis', text="[{name}] Elapsed time: {milliseconds:.0f} ms"):
+        with self._timed('vis'):
             self.publish_obstacle_mask(obstacle_mask, depth_msg.header.stamp)
             if self.occupancy_3d_pub.get_subscription_count() > 0:
                 # float32 halves the ~1 MB a frame; its readers only threshold it at 0.1.
                 self.occupancy_3d_pub.publish(self.bridge.cv2_to_imgmsg(
                     self.occupancy_grid.astype(np.float32), header=depth_msg.header))
 
-        with Timer(name='traj gen', text="[{name}] Elapsed time: {milliseconds:.0f} ms"):
+        with self._timed('traj gen'):
             init_p = self.camera_to_robot_center(T)
             init_q = np.array([odom_msg.pose.pose.orientation.x, odom_msg.pose.pose.orientation.y, odom_msg.pose.pose.orientation.z, odom_msg.pose.pose.orientation.w])
             # Forward clearance drives both the peak-speed schedule and the reverse gate.
@@ -1616,7 +1628,7 @@ class PlanningNode(Node):
                 row = self.last_param if self._turn_heading is None else (self._vx_min, 0.0)
                 carry = carried_row(params, is_turn, row[0], row[1])
 
-        with Timer(name='route fields', text="[{name}] Elapsed time: {milliseconds:.0f} ms"):
+        with self._timed('route fields'):
             route_xy = self._route_in_world()
             path_dist_map, remaining_map, route_heading_map, has_route = build_route_fields(
                 route_xy if route_xy is not None else [], ESDF_map.shape, self.origin, self.resolution,
@@ -1651,13 +1663,13 @@ class PlanningNode(Node):
             # 2 standing.
             follow = 2 if route_blocked else int(aim_stop)
 
-        with Timer(name='traj score', text="[{name}] Elapsed time: {milliseconds:.0f} ms"):
+        with self._timed('traj score'):
             (scores, occ_points, path_costs, end_remainings, end_heading_errs, arrive_ts,
              end_devs, end_goal_errs, end_goal_dxys) = self.score_trajectories(
                 trajectories, params, ESDF_map, path_dist_map, remaining_map, route_heading_map,
                 target, has_route)
 
-        with Timer(name='pub', text="[{name}] Elapsed time: {milliseconds:.0f} ms"):
+        with self._timed('pub'):
             n_fwd_ok = sum(1 for i in range(len(trajectories))
                            if params[i][0] > 1e-3 and scores[i] != float('inf'))
             should_reverse = reverse_armed(front_clearance, self.resolution,
@@ -1767,6 +1779,8 @@ class PlanningNode(Node):
                 'sel_vx': round(sel_vx, 3),
                 'sel_omega': round(sel_omega, 3),
                 'follow': follow,
+                'ms': {**self._step_ms,
+                       'step': round((time.perf_counter() - self._step_t0) * 1e3, 1)},
             })))
 
             self.publish_selected_path(trajectories, [sel], depth_msg.header)
