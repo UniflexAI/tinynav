@@ -1191,10 +1191,10 @@ class PlanningNode(Node):
         # but it let the planner commit to trajectories it had not fully vetted, and the
         # freeze it was meant to prevent turned out to have other causes.
 
-        self.occupancy_grid = np.zeros(self.grid_shape)
         # The grid: scan_grid's per-voxel vote (SCAN-Planner's log-odds, a voxel unknown until
         # a ray touches it) plus a dynamic layer fed by the segmentation masks; an occupied voxel
-        # no ray hits for scan_grid.OCC_FORGET_S is forgotten.
+        # no ray hits for scan_grid.OCC_FORGET_S is forgotten. `occupancy_grid` is a property
+        # over this cache — the eager np.zeros allocation predates SCAN and died on it.
         self._occupancy_grid = None
         self._layers = ScanGrid(self.grid_shape, self.resolution)
         self._cols = None       # the layers' grid by column since the last update (_layer_columns)
