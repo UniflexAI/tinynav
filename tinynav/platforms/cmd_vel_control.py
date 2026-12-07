@@ -360,6 +360,10 @@ class CmdVelControlNode(Node):
             f"cmd vx={self.latest_cmd.linear.x:.3f} vyaw={self.latest_cmd.angular.z:.3f} "
             f"path_age={age:.2f}s path_dt_ema={self.path_period_ema:.2f}s lookahead={step_idx}"
         )
+        # Sent now rather than on the next tick (up to 1/cmd_rate_hz later); the timer
+        # restarts so it only fills in while the planner is late.
+        self.cmd_timer.reset()
+        self.cmd_timer_callback()
 
     def destroy_node(self):
         self.logger.info("Destroying cmd_vel_control connection.")

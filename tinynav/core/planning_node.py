@@ -1496,7 +1496,9 @@ class PlanningNode(Node):
                                     fwd[:2] / n, *self._collision_fp)
             self.occupancy_grid[under] *= self._footprint_decay
         self.occupancy_grid += new_occ
-        self.occupancy_grid = np.clip(self.occupancy_grid, -0.2, 0.2)
+        # Free floors at -0.1, not -0.2: a voxel seen free is occupied on its second
+        # hit instead of its third, ~200 ms sooner for someone stepping into view.
+        self.occupancy_grid = np.clip(self.occupancy_grid, -0.1, 0.2)
 
     def build_obstacle_and_esdf(self, T):
         climb_region = self._climb_region(self.origin, self.resolution,
