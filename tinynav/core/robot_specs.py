@@ -386,9 +386,9 @@ FOOTPRINT_SCALE_RANGE = (0.5, 1.0)
 #: with footprint_scale: a map's narrower outline is a passage, the margin is a rig's.
 SAFETY_RADIUS_TOPIC = '/planning/safety_radius'
 SAFETY_RADIUS_IN_USE_TOPIC = '/planning/safety_radius_in_use'
-#: What the plugin may set: under this the margin stops covering the chassis' own
-#: stopping distance; over it no passage the robot drives fits.
-SAFETY_RADIUS_RANGE = (0.0, 0.5)
+#: What the plugin may set: 1 m is a typing guard rather than a limit -- at that the
+#: margin is wider than the body, and any passage the robot drives is judged blocked.
+SAFETY_RADIUS_RANGE = (0.0, 1.0)
 
 
 def safety_radius_valid(value) -> bool:
