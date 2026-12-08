@@ -38,7 +38,11 @@ We’ve launched our bounty program! Check the [list](https://docs.google.com/sp
 
 Mapping and relocalization use LightGlue by default. To use FlexGlue, build both
 TensorRT engines on the target GPU, then pass `--feature_matcher flexglue` to
-`build_map_node` or `map_node`.
+`build_map_node` or `map_node`. `build_map_node` then stores each keyframe's FlexGlue
+description in the map (~2.1 MB); add `--flexglue_compact` to store it compactly
+(PCA to 128 components + INT8, ~0.52 MB), which matching expands back. To get a compact
+map from one already built, `tool/convert_flexglue.py MAP NEW_MAP` writes a converted
+copy and only reads the original.
 
 ```bash
 git lfs pull --include="tinynav/models/flexglue*"
