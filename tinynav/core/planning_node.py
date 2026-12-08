@@ -1025,11 +1025,12 @@ class PlanningNode(Node):
         #: corridor opens past REVERSE_EXIT_M. It was lost in merge `3a69dbc`, whose
         #: subject says it brings in #247's reverse gate.
         self.reverse_engaged = False
-        # Two, not one: the Looper sends depth in pairs ~10ms apart, and a queue of one
-        # drops the first of each pair while a frame (~70ms) is being planned.
+        # One: depth arrives evenly (~80 ms apart) and a frame takes nearly as long to
+        # plan, so a deeper queue makes planning take the older waiting frame, a frame late.
         latest_depth_only = QoSProfile(
-            history=HistoryPolicy.KEEP_LAST, depth=2, reliability=ReliabilityPolicy.RELIABLE
+            history=HistoryPolicy.KEEP_LAST, depth=1, reliability=ReliabilityPolicy.RELIABLE
         )
+        self._frame_end = None
         poses_covering_one_depth_frame = QoSProfile(
             history=HistoryPolicy.KEEP_LAST, depth=10, reliability=ReliabilityPolicy.RELIABLE
         )
@@ -1569,7 +1570,6 @@ class PlanningNode(Node):
                 col[back] = moved
         return cols
 
-    @Timer(name="Planning Loop", text="\n\n[{name}] Elapsed time: {milliseconds:.0f} ms")
     def _timed(self, name):
         """Timer that also keeps its milliseconds in this frame's `_step_ms`."""
         def text(seconds):
@@ -1578,12 +1578,24 @@ class PlanningNode(Node):
         return Timer(name=name, text=text)
 
     def sync_callback(self, depth_msg, odom_msg):
+        start = time.perf_counter()
+        # idle: since the previous frame's callback ended; ~0 means planning runs flat out.
+        idle = None if self._frame_end is None else round((start - self._frame_end) * 1e3, 1)
+        try:
+            self._plan_frame(depth_msg, odom_msg, start, idle)
+        finally:
+            self._frame_end = time.perf_counter()
+
+    @Timer(name="Planning Loop", text="\n\n[{name}] Elapsed time: {milliseconds:.0f} ms")
+    def _plan_frame(self, depth_msg, odom_msg, start, idle):
         if self.K is None:
             return
         # wait: the frame's camera stamp to this callback, transport and queue included.
         stamp = depth_msg.header.stamp.sec + depth_msg.header.stamp.nanosec * 1e-9
         self._step_ms = {'wait': round((time.time() - stamp) * 1e3, 1)}
-        self._step_t0 = time.perf_counter()
+        if idle is not None:
+            self._step_ms['idle'] = idle
+        self._step_t0 = start
         with self._timed('preprocess'):
             depth = self.bridge.imgmsg_to_cv2(depth_msg, desired_encoding='32FC1')
             T,_ = msg2np(odom_msg)
