@@ -38,7 +38,8 @@ from tinynav.core.robot_specs import (ROBOT_CONFIG, ObstacleConfig, FLOOR_CLEARA
                                       footprint_scale_label, footprint_scale_valid,
                                       rig_footprint, FOOTPRINT_SCALE_DIRECTIONS,
                                       FOOTPRINT_SCALE_TOPIC, FOOTPRINT_SCALE_IN_USE_TOPIC,
-                                      FOOTPRINT_TOPIC)
+                                      FOOTPRINT_TOPIC, SAFETY_RADIUS_TOPIC,
+                                      SAFETY_RADIUS_IN_USE_TOPIC, safety_radius_in_use)
 
 # === Helper functions ===
 @njit(cache=True)
@@ -1207,6 +1208,21 @@ class PlanningNode(Node):
             String, FOOTPRINT_TOPIC, QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
         self._footprint_pub.publish(String(data=json.dumps(rig_footprint(ROBOT_CONFIG))))
 
+        # The operator's safety margin (`planner.safety_radius`), sent each second by the
+        # plugin `footprint`, the way a map's scale is: NaN, out of range or stale is
+        # the type's. It feeds the sample lattice, the scorer's margin and the
+        # strict-follow band, so a change lands on the next planning cycle.
+        self.declare_parameter('safety_radius_ttl_s', MAP_FOOTPRINT_SCALE_TTL_S)
+        self._safety_radius_ttl_ns = int(
+            float(self.get_parameter('safety_radius_ttl_s').value) * 1e9)
+        self._safety_radius_sent = float('nan')
+        self._safety_radius_stamp_ns = None
+        self._safety_radius = float(ROBOT_CONFIG.safety_radius)
+        self._safety_radius_in_use_pub = self.create_publisher(
+            Float32, SAFETY_RADIUS_IN_USE_TOPIC, 10)
+        self.create_subscription(Float32, SAFETY_RADIUS_TOPIC, self.safety_radius_callback, 10)
+        self.create_timer(1.0, self._safety_radius_tick)
+
     # --- callbacks ---------------------------------------------------------
     def climb_region_callback(self, msg):
         # An empty cloud is a real answer ("no region here"), not a missed message:
@@ -1252,6 +1268,27 @@ class PlanningNode(Node):
         self._map_footprint_scale[direction] = float(msg.data)
         self._map_footprint_scale_stamp_ns[direction] = self.get_clock().now().nanoseconds
         self._refresh_footprint_scale()
+
+    def safety_radius_callback(self, msg):
+        self._safety_radius_sent = float(msg.data)
+        self._safety_radius_stamp_ns = self.get_clock().now().nanoseconds
+        self._refresh_safety_radius()
+
+    def _safety_radius_tick(self):
+        """Once a second: hand a stale margin back to the type's, and say the one in use."""
+        self._refresh_safety_radius()
+        self._safety_radius_in_use_pub.publish(Float32(data=self._safety_radius))
+
+    def _refresh_safety_radius(self):
+        value = safety_radius_in_use(
+            self._safety_radius_sent,
+            self._signal_fresh(self._safety_radius_stamp_ns, self._safety_radius_ttl_ns),
+            ROBOT_CONFIG.safety_radius)
+        if abs(value - self._safety_radius) <= 1e-6:
+            return
+        self._safety_radius = value
+        self.get_logger().info(f"safety radius {value:.3f} m (the type's: "
+                               f"{ROBOT_CONFIG.safety_radius:.3f} m)")
 
     def _footprint_scale_tick(self):
         """Once a second: hand a direction whose map factor has gone stale back to the
@@ -1551,7 +1588,7 @@ class PlanningNode(Node):
         def score(trajs):
             return score_trajectories_by_ESDF(
                 np.ascontiguousarray(trajs), ESDF_map, path_dist_map, remaining_map,
-                route_heading_map, self.origin, self.resolution, ROBOT_CONFIG.safety_radius,
+                route_heading_map, self.origin, self.resolution, self._safety_radius,
                 front_len, rear_len, half_w, float(target[0]), float(target[1]),
                 float(cam[0]), float(cam[1]), float(cam[2]), ARRIVE_M, ARRIVE_TICKS,
                 int(round(ARRIVE_TICK_S / self._traj_dt)), self.route_terminal_band,
@@ -1735,7 +1772,7 @@ class PlanningNode(Node):
             v_nom = max(float(v_allow), self._vx_min, 0.1)
             # A row's way to the target, and the heading it is judged by, go around what
             # is in it: a target past a corner otherwise draws the rows into its inside.
-            band = half_w + ROBOT_CONFIG.safety_radius
+            band = half_w + self._safety_radius
             end_goal_dxys, end_goal_errs = around_obstacles(
                 trajectories[:, -1, :2], [heading_of_pose7(t[-1]) for t in trajectories],
                 end_goal_dxys, end_goal_errs, scores, target, ESDF_map >= band, self.origin,

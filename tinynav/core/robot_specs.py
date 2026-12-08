@@ -248,8 +248,10 @@ AS2_CONFIG = RobotConfig(
 
 AS2W_CONFIG = replace(
     AS2_CONFIG, name='as2w',
-    # [SPEC] 721 x 493 x 521 mm; [ROS] as2w ~0.337 / 0.37-0.39.
-    front_len=0.34, rear_len=0.39, half_width=0.25,
+    # [CAD] 0.354 / 0.359 / 0.228, the as2 assembly's standing envelope with the mount
+    # (the wheeled variant mounts like it); [SPEC] 721 x 493 x 521 mm; [ROS] as2w
+    # ~0.337 / 0.37-0.39. CAD by the operator's call: the margin is the safety radius's.
+    front_len=0.354, rear_len=0.359, half_width=0.228,
     # The camera mounts as on as2 [CAD].
     # Origin ~0.39 m up ([SPEC] 0.521 less [ROS]'s shell top 0.135) + [CAD] 0.178 =
     # 0.57 m camera height -> -0.50. No documented height.
@@ -378,6 +380,29 @@ FOOTPRINT_TOPIC = '/planning/footprint'
 #: The factor a rig or a map may set in each direction: a scale is for a passage a
 #: little narrower than the outline. A bigger body is FOOTPRINT_FIELDS' job.
 FOOTPRINT_SCALE_RANGE = (0.5, 1.0)
+#: The operator's safety margin around whatever collision is checked against, metres,
+#: live: the pilot plugin `footprint` sends it each second (capability
+#: `planner.safety_radius`); NaN, out of range or stale is the type's. It is not scaled
+#: with footprint_scale: a map's narrower outline is a passage, the margin is a rig's.
+SAFETY_RADIUS_TOPIC = '/planning/safety_radius'
+SAFETY_RADIUS_IN_USE_TOPIC = '/planning/safety_radius_in_use'
+#: What the plugin may set: under this the margin stops covering the chassis' own
+#: stopping distance; over it no passage the robot drives fits.
+SAFETY_RADIUS_RANGE = (0.0, 0.5)
+
+
+def safety_radius_valid(value) -> bool:
+    """Whether `value` is a margin a rig may be given: finite, inside SAFETY_RADIUS_RANGE."""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return False
+    return math.isfinite(number) and SAFETY_RADIUS_RANGE[0] <= number <= SAFETY_RADIUS_RANGE[1]
+
+
+def safety_radius_in_use(value, fresh: bool, type_value: float) -> float:
+    """What planning uses now: `value` while fresh and valid, else the type's."""
+    return float(value) if fresh and safety_radius_valid(value) else float(type_value)
 
 
 def footprint_scale_in_range(value, source):
@@ -459,6 +484,8 @@ def with_measured_camera(config, path=CAMERA_OFFSET_PATH):
         if 'footprint_scale' in doc:
             out = replace(out, footprint_scale=footprint_scale_of(
                 doc['footprint_scale'], path))
+        if 'safety_radius' in doc and safety_radius_valid(doc['safety_radius']):
+            out = replace(out, safety_radius=float(doc['safety_radius']))
         if 'floor_at' in doc:
             out = replace(out, obstacle=replace(
                 out.obstacle, robot_z_bottom=-(float(doc['up_m']) - FLOOR_CLEARANCE_M)))

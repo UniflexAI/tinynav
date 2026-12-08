@@ -717,6 +717,7 @@ class _Grid:
         self.origin, self.resolution = origin, resolution
         self._traj_dt, self.route_terminal_band = 0.1, 0.5
         self._collision_fp = planning_node.ROBOT_CONFIG.collision_footprint()
+        self._safety_radius = planning_node.ROBOT_CONFIG.safety_radius
 
 
 _SHAPE, _RES, _ORIGIN = (160, 160), 0.05, np.array([-3.0, -3.0])
