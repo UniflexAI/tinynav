@@ -254,7 +254,7 @@ AS2W_CONFIG = replace(
     # Origin ~0.39 m up ([SPEC] 0.521 less [ROS]'s shell top 0.135) + [CAD] 0.178 =
     # 0.57 m camera height -> -0.50. No documented height.
     obstacle=ObstacleConfig(robot_z_bottom=-0.50),
-    # Measured: -0.10 and -0.15 m/s do not move it (docs/gotchas.md).
+    # Measured: -0.10 and -0.15 m/s do not move it (pilot's docs/gotchas.md).
     min_reverse_vel=0.2,
 )
 

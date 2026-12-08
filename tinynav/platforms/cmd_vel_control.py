@@ -109,7 +109,7 @@ class CmdVelControlNode(Node):
         self._bias_heading = None
         self._bias_settle = 0.0
         # Driving a turn: the integral of (asked - turned) from odometry is added to it,
-        # reset whenever the turn ends or changes side. docs/gotchas.md has the AS2W case.
+        # reset whenever the turn ends or changes side. pilot's docs/gotchas.md has the AS2W case.
         self.turn_rate_tau_s = 0.5
         self.turn_rate_max_correction = 0.2  # rad/s
         self._turn_i = 0.0
