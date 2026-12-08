@@ -1,7 +1,7 @@
 import rclpy
 from rclpy.node import Node
-from geometry_msgs.msg import Twist
-from nav_msgs.msg import Path
+from geometry_msgs.msg import Twist, TwistStamped
+from nav_msgs.msg import Path, OccupancyGrid
 from nav_msgs.msg import Odometry
 from std_msgs.msg import Bool
 from rclpy.qos import DurabilityPolicy, QoSProfile
@@ -9,6 +9,7 @@ from scipy.spatial.transform import Rotation as R
 import numpy as np
 import logging
 import time
+from tinynav.core.planner_mode import use_ego
 from tinynav.core.robot_specs import ROBOT_CONFIG
 
 # Module-level logger for cases where self.get_logger() is not available
@@ -20,8 +21,23 @@ class CmdVelControlNode(Node):
         self.robot = ROBOT_CONFIG
         self.logger = self.get_logger()  # Use ROS2 logger
         self.cmd_pub = self.create_publisher(Twist, '/cmd_vel', 10)
-        self.pose_sub = self.create_subscription(Odometry, '/slam/odometry', self.pose_callback, 10)
-        self.create_subscription(Path, '/planning/trajectory_path', self.path_callback, 10)
+        self.ego_enabled = use_ego()
+        pose_topic = '/slam/odometry_visual' if self.ego_enabled else '/slam/odometry'
+        self.pose_sub = self.create_subscription(Odometry, pose_topic, self.pose_callback, 10)
+        if self.ego_enabled:
+            from tinynav.core.ego_safety import edge_points
+            self.ego_grid = None
+            self.ego_stamp = None
+            self.ego_precision = False
+            self.ego_received = 0.
+            self.ego_pose_received = 0.
+            self.ego_edge = edge_points()
+            self.create_subscription(OccupancyGrid, '/planning/ego_guard_grid', self.ego_grid_callback, 10)
+            self.create_subscription(TwistStamped, '/planning/ego_cmd', self.ego_command_callback, 10)
+            self.create_subscription(TwistStamped, '/planning/ego_door_cmd', self.ego_door_callback, 10)
+            self.create_subscription(Odometry, '/mapping/poi_change', self.ego_reset_callback, 10)
+        else:
+            self.create_subscription(Path, '/planning/trajectory_path', self.path_callback, 10)
         self.T_robot_to_camera = np.array([
             [0, -1, 0, 0],
             [0, 0, -1, 0],
@@ -44,6 +60,11 @@ class CmdVelControlNode(Node):
         self.max_angular_acc = 0.8  # rad/s^2
         self.max_angular_speed = self.robot.max_angular_vel  # rad/s
         self.max_forward_speed = self.robot.max_linear_vel  # m/s
+        if self.ego_enabled:
+            from tinynav.core.ego_safety import LINEAR_ACC, MAX_FORWARD, MAX_TURN
+            self.max_linear_acc = LINEAR_ACC
+            self.max_forward_speed = MAX_FORWARD
+            self.max_angular_speed = MAX_TURN
         self.planner_dt = 0.1       # trajectory dt in planning_node
         # planning_node publishes path with for j in range(..., step=10), so points are ~1.0 s apart.
         self.path_pose_stride = 10
@@ -83,12 +104,71 @@ class CmdVelControlNode(Node):
             self.latest_cmd = Twist()
             self.prev_cmd = Twist()
             self.last_path_update_time = None
+            if self.ego_enabled:
+                self.ego_reset_callback(None)
             # Send one stop when navigation is deactivated, then stay silent so
             # manual teleop can own /cmd_vel without being overwritten by zeros.
             self.cmd_pub.publish(Twist())
 
     def pose_callback(self, msg):
         self.pose = msg
+        if self.ego_enabled:
+            self.ego_pose_received = time.monotonic()
+
+    def ego_reset_callback(self, msg):
+        self.ego_grid = None
+        self.ego_received = 0.
+        self.latest_cmd = Twist()
+        self.last_path_update_time = None
+
+    @staticmethod
+    def ego_header_stamp(msg):
+        stamp=msg.header.stamp
+        return stamp.sec*10**9+stamp.nanosec
+
+    def ego_grid_callback(self,msg):
+        from scipy.ndimage import distance_transform_edt
+
+        width,height=msg.info.width,msg.info.height
+        resolution=msg.info.resolution
+        if not width or not height or len(msg.data) != width * height or not .049 <= resolution <= .101:
+            self.ego_grid=None
+            return
+        occupied=np.asarray(msg.data).reshape(height,width).T>0
+        xy=msg.info.origin.position
+        esdf=(distance_transform_edt(~occupied)*resolution if occupied.any()
+              else np.full(occupied.shape,10.))
+        self.ego_grid=self.ego_header_stamp(msg),esdf,(xy.x,xy.y),resolution
+
+    def ego_command_callback(self,msg,precision=False):
+        stamp=self.ego_header_stamp(msg)
+        if not self._nav_active or (self.ego_stamp is not None and stamp<self.ego_stamp):
+            return
+        self.ego_stamp=stamp
+        self.ego_precision=precision
+        self.ego_received=time.monotonic()
+        self.last_path_update_time = self.ego_received
+        self.latest_cmd = msg.twist
+
+    def ego_door_callback(self,msg):
+        self.ego_command_callback(msg,precision=True)
+
+    def ego_guard(self,out,now):
+        from tinynav.core.ego_safety import MIN_CLEARANCE, command_clearance
+
+        if self.pose is None or self.ego_grid is None or now-self.ego_received>.4 or now-self.ego_pose_received>.4:
+            return Twist()
+        stamp,esdf,origin,resolution=self.ego_grid
+        if stamp != self.ego_stamp or abs(stamp - self.ego_header_stamp(self.pose)) > 400_000_000:
+            return Twist()
+        position,orientation=self.pose.pose.pose.position,self.pose.pose.pose.orientation
+        rotation=R.from_quat([orientation.x,orientation.y,orientation.z,orientation.w]).as_matrix()
+        center=np.array([position.x,position.y,position.z])-rotation@self.robot.cam_offset_3d
+        heading=np.arctan2(rotation[1,2],rotation[0,2])
+        clearance=command_clearance(np.r_[center[:2],heading],(out.linear.x,out.angular.z),
+                                    (self.prev_cmd.linear.x,self.prev_cmd.angular.z),
+                                    esdf,origin,resolution,self.ego_edge)
+        return out if np.isfinite(clearance) and clearance>=MIN_CLEARANCE else Twist()
 
     def _clamp_step(self, target: float, current: float, max_delta: float) -> float:
         return float(np.clip(target - current, -max_delta, max_delta) + current)
@@ -125,6 +205,8 @@ class CmdVelControlNode(Node):
 
         # Reverse is a predefined planner vocabulary: straight back at fixed speed.
         # Do not smooth or re-lock it here; just pass it through while stale/paused guards still work.
+        if self.ego_enabled:
+            target_cmd.linear.x = float(np.clip(target_cmd.linear.x, 0., self.max_forward_speed))
         if target_cmd.linear.x < 0.0:
             out.linear.x = target_cmd.linear.x
             out.angular.z = 0.0
@@ -149,15 +231,17 @@ class CmdVelControlNode(Node):
             out.linear.x = 0.0
 
         # Angular z: same idea; tiny requested turns snap to executable min, decays snap to 0.
-        if 0.0 < abs(out.angular.z) < self.min_effective_angular_speed:
+        if not (self.ego_enabled and self.ego_precision) and 0.0 < abs(out.angular.z) < self.min_effective_angular_speed:
             if abs(target_cmd.angular.z) >= self.min_effective_angular_speed:
                 out.angular.z = float(np.sign(target_cmd.angular.z) * self.min_effective_angular_speed)
             else:
                 out.angular.z = 0.0
 
+        if self.ego_enabled:
+            out = self.ego_guard(out, now)
         self.cmd_pub.publish(out)
         self.prev_cmd = out
-        
+
     def path_callback(self, msg):
         if not self._nav_active:
             return

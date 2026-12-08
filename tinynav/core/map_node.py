@@ -39,6 +39,8 @@ from tinynav.core.math_utils import (
 )
 from tinynav.core.models_trt import Dinov2TRT, LightGlueTRT, SuperPointTRT
 from tinynav.core.vlad import compute_vlad
+from tinynav.core.planner_mode import use_ego
+from tinynav.core.robot_specs import ROBOT_CONFIG
 
 logger = logging.getLogger(__name__)
 
@@ -271,6 +273,10 @@ class MapNode(Node):
 
         self.odom = {}
         self.latest_odom_pose = None
+        self.ego_enabled = use_ego()
+        self.ego_odom_received = 0.
+        self.ego_settle_sample = None
+        self.ego_settle_since = None
         self.pose_graph_used_pose = {}
         isam_params = gtsam.ISAM2Params()
         isam_params.setFactorization("QR")
@@ -381,6 +387,9 @@ class MapNode(Node):
             self._speed_estimate = None
             self.cached_nav_path_in_map = None
             self.cached_nav_path_poi_index = -1
+            if self.ego_enabled:
+                self.ego_settle_sample = self.ego_settle_since = None
+                self.poi_change_pub.publish(np2msg(np.eye(4), self.get_clock().now().to_msg(), "world", "map"))
             self.get_logger().info(f"Parsed POIs: {self.pois}")
         except json.JSONDecodeError as e:
             self.get_logger().error(f"Failed to parse POIs JSON: {e}")
@@ -398,6 +407,8 @@ class MapNode(Node):
     def continuous_odom_callback(self, odom_msg: Odometry):
         self.continuous_odom_recorder.record_odometry_msg(odom_msg)
         self.latest_odom_pose, _ = msg2np(odom_msg)
+        if self.ego_enabled:
+            self.ego_odom_received = time.monotonic()
 
     def localization_stop_callback(self, msg: Bool):
         if msg.data:
@@ -693,9 +704,9 @@ class MapNode(Node):
             gtsam.LevenbergMarquardtOptimizer(graph, initial).optimize().atPose3(0).matrix()
         )
 
-    def _publish_global_plan(self, paths_in_map: np.ndarray):
+    def _publish_global_plan(self, paths_in_map: np.ndarray, stamp=None):
         path_msg = Path()
-        path_msg.header.stamp = self.get_clock().now().to_msg()
+        path_msg.header.stamp = stamp if stamp is not None else self.get_clock().now().to_msg()
         path_msg.header.frame_id = "map"
         for x, y, z in paths_in_map:
             pose = PoseStamped()
@@ -732,6 +743,28 @@ class MapNode(Node):
         estimated_remaining_s = remaining_length / self._speed_estimate if self._speed_estimate else -1.0
         return percent, estimated_remaining_s
 
+    def _ego_poi_reached(self, poi, pose_in_map):
+        now = time.monotonic()
+        rotation = pose_in_map[:3, :3]
+        center = pose_in_map[:3, 3] - rotation @ ROBOT_CONFIG.cam_offset_3d
+        yaw = np.arctan2(rotation[1, 2], rotation[0, 2])
+        previous = self.ego_settle_sample
+        self.ego_settle_sample = (now, center, yaw)
+        settled = False
+        if previous and now - self.ego_odom_received < .4:
+            last_time, last_center, last_yaw = previous
+            dt = now - last_time
+            velocity = np.linalg.norm(center[:2] - last_center[:2]) / dt
+            turn_rate = abs(np.angle(np.exp(1j * (yaw - last_yaw)))) / dt
+            settled = (dt <= .8 and np.linalg.norm(poi[:2] - center[:2]) < .30
+                       and abs(poi[2] - center[2]) < 2. and velocity < .09 and turn_rate < .14)
+        if not settled:
+            self.ego_settle_since = None
+            return False
+        if self.ego_settle_since is None:
+            self.ego_settle_since = now
+        return now - self.ego_settle_since >= 1.
+
     def nav_target_timer_callback(self):
         if (
             self.poi_index < 0
@@ -753,7 +786,9 @@ class MapNode(Node):
         poi = self.pois[self.poi_index]
         pos = pose_in_map[:3, 3]
 
-        if poi_reached(poi, pos):
+        reached = self._ego_poi_reached(poi, pose_in_map) if self.ego_enabled else poi_reached(poi, pos)
+        if reached:
+            self.ego_settle_sample = self.ego_settle_since = None
             if self._leg_initial_length is not None:
                 self.publish_nav_progress(100.0, 0.0, round(self._leg_initial_length, 2), 0.0)
             self.poi_index += 1
@@ -790,7 +825,8 @@ class MapNode(Node):
                 return
 
         paths = self.cached_nav_path_in_map
-        self._publish_global_plan(paths)
+        planning_stamp = self.get_clock().now().to_msg() if self.ego_enabled else None
+        self._publish_global_plan(paths, planning_stamp)
         closest_idx = int(np.argmin(np.linalg.norm(paths[:, :2] - pos[:2], axis=1)))
 
         remaining_length = sum(
@@ -809,8 +845,8 @@ class MapNode(Node):
         target_position_in_odom = T[:3, :3] @ target_position + T[:3, 3]
         dummy_pose = np.eye(4)
         dummy_pose[:3, 3] = target_position_in_odom
-        self.target_pose_pub.publish(np2msg(dummy_pose, self.get_clock().now().to_msg(), "world", "camera"))
-        self.tf_broadcaster.sendTransform(np2tf(T, self.get_clock().now().to_msg(), "world", "map"))
+        self.target_pose_pub.publish(np2msg(dummy_pose, planning_stamp or self.get_clock().now().to_msg(), "world", "camera"))
+        self.tf_broadcaster.sendTransform(np2tf(T, planning_stamp or self.get_clock().now().to_msg(), "world", "map"))
 
     def generate_nav_path_in_map(self, pose_in_map: np.ndarray, target_poi: np.ndarray) -> np.ndarray:
         dummy_poi_pose = np.eye(4)
