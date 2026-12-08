@@ -22,24 +22,25 @@ else
     mkdir -p "$(dirname "$output_dir")"
 fi
 
+# The Looper bridge's forwarded streams, not the camera's raw ones. The bridge is
+# already the camera's only USB subscriber (see looper_bridge_cpp.cpp: one infra1
+# subscription feeds both its syncer and the 10 Hz sampler, "no second USB copy");
+# recording /camera/* adds a second reader, and on the USB2 link (031, 41 MB/s) that
+# drops the image streams to 7-10 Hz. /slam/* is local DDS, so it costs the camera
+# nothing. The keyframe triplet is already paired by the bridge and stamped with the
+# pose's stamp, so the offline build needs no triplet sync at all.
+#
 # mcap, like pilot's deploy/record_bag*.sh: one format for every recorded bag. The
 # map build reads the storage id off the bag's metadata.yaml, so it follows.
 ros2 bag record \
     --output "${output_dir}" \
     --storage mcap \
     --max-cache-size 2147483648 \
-    /camera/camera/infra1/camera_info \
-    /camera/camera/infra1/image_rect_raw \
-    /camera/camera/infra1/metadata \
-    /camera/camera/infra2/camera_info \
-    /camera/camera/infra2/image_rect_raw \
-    /camera/camera/infra2/metadata \
-    /camera/camera/depth/image_rect_raw \
-    /camera/camera/extrinsics/depth_to_infra1 \
-    /camera/camera/extrinsics/depth_to_infra2 \
-    /camera/camera/imu \
-    /camera/camera/color/image_raw \
-    /camera/camera/color/camera_info \
-    /camera/camera/color/image_rect_raw/compressed \
-    /camera/camera/vio_image \
+    /slam/keyframe_odom \
+    /slam/keyframe_image \
+    /slam/keyframe_depth \
+    /slam/color_10hz \
+    /slam/camera_info \
+    /slam/infra2/camera_info \
+    /slam/color/camera_info \
     /tf_static
