@@ -13,11 +13,13 @@ import numpy as np
 MODEL_DIR = Path(__file__).resolve().parents[1] / 'models'
 FEATURE_KEY = 'flexglue_v0_1'
 #: The same description stored compactly: the 256 channels of each of the 64x64 cells
-#: projected on a fixed PCA basis, then INT8 per component -- 131 KB a keyframe instead of
-#: FEATURE_KEY's 2.1 MB (FP16). The matcher still gets the full grid, rebuilt in ~15 ms.
-COMPACT_KEY = 'flexglue_v0_1_pca32'
-#: The basis COMPACT_KEY records are written against; a record names its basis by id.
-BASIS_FILE = MODEL_DIR / 'flexglue_v0_1_pca32.npz'
+#: projected on 128 components of a fixed PCA basis, then INT8 per component -- 524 KB a
+#: keyframe instead of FEATURE_KEY's 2.1 MB (FP16). The matcher still gets the full grid,
+#: rebuilt per match.
+COMPACT_KEY = 'flexglue_v0_1_pca128'
+#: The basis COMPACT_KEY records are written against (made by fit_flexglue_basis.py); a record
+#: names its basis by id. Maps are written with it: another basis is another file and key.
+BASIS_FILE = MODEL_DIR / f'{COMPACT_KEY}.npz'
 
 log = logging.getLogger(__name__)
 
@@ -29,9 +31,11 @@ class Basis(NamedTuple):
 
 
 def basis_path(model_dir=None) -> Path:
-    """TINYNAV_FLEXGLUE_BASIS, else the basis beside the engines' model_dir, else the package's."""
+    """TINYNAV_FLEXGLUE_BASIS, else the basis beside the engines in model_dir (by default
+    TINYNAV_FLEXGLUE_MODEL_DIR), else the package's."""
     if os.environ.get('TINYNAV_FLEXGLUE_BASIS'):
         return Path(os.environ['TINYNAV_FLEXGLUE_BASIS'])
+    model_dir = model_dir or os.environ.get('TINYNAV_FLEXGLUE_MODEL_DIR')
     beside = Path(model_dir) / BASIS_FILE.name if model_dir else None
     return beside if beside is not None and beside.is_file() else BASIS_FILE
 
