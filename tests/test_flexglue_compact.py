@@ -294,6 +294,8 @@ class ConvertedCopy(unittest.TestCase):
         os.makedirs(os.path.join(self.src, 'plugin'))
         with open(os.path.join(self.src, 'plugin', 'features.json'), 'w') as f:
             f.write('{}')
+        with open(os.path.join(self.src, 'features_old.db'), 'w') as f:
+            f.write('a store something kept beside the one in use')
         _Glue.built = 0
         self.before = self._files(self.src)
 
@@ -316,6 +318,7 @@ class ConvertedCopy(unittest.TestCase):
             np.testing.assert_array_equal(records[ts][COMPACT_KEY]['q'], self.compact['q'])
         self.assertEqual(_Glue.built, 1)
         self.assertEqual(self._files(self.src), self.before)
+        self.assertFalse(os.path.exists(os.path.join(self.dst, 'features_old.db')))
         others = {f: b for f, b in self._files(self.dst).items() if not f.startswith('features')}
         self.assertEqual(others, {f: b for f, b in self.before.items() if not f.startswith('features')})
 

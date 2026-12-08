@@ -40,7 +40,7 @@ def _size(path: str, skip_features: bool = False) -> int:
 
 
 def _is_features(name: str) -> bool:
-    return name.split('.')[0] == 'features'      # a dbm store is one file or several: features.db, features.dat, ...
+    return name.startswith('features')           # the store (features.db, or several files) and any copy kept of it
 
 
 def convert(src: str, dst: str, full: bool = False, make_glue=FlexGlueTRT) -> tuple[int, int]:
@@ -93,7 +93,9 @@ def convert(src: str, dst: str, full: bool = False, make_glue=FlexGlueTRT) -> tu
                 if sorted(new, key=int) != keys or any(key not in new[k] for k in keys):
                     raise RuntimeError('the written features do not read back')
             shutil.copy2(poses, partial)         # last: the copy loads as a map from here on
+            os.sync()                            # a power cut after the rename finds it whole
             os.rename(partial, dst)
+            os.sync()
         except BaseException:
             shutil.rmtree(partial, ignore_errors=True)
             raise
