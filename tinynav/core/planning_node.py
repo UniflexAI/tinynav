@@ -1025,10 +1025,10 @@ class PlanningNode(Node):
         #: corridor opens past REVERSE_EXIT_M. It was lost in merge `3a69dbc`, whose
         #: subject says it brings in #247's reverse gate.
         self.reverse_engaged = False
-        # Two deep; one deep measured no shorter wait: planning is busy, not backlogged
-        # (pilot's docs/obstacle-latency.md).
+        # One: planning takes the newest depth frame. It measured no shorter wait than two
+        # (pilot's docs/obstacle-latency.md); kept by the operator's choice.
         latest_depth_only = QoSProfile(
-            history=HistoryPolicy.KEEP_LAST, depth=2, reliability=ReliabilityPolicy.RELIABLE
+            history=HistoryPolicy.KEEP_LAST, depth=1, reliability=ReliabilityPolicy.RELIABLE
         )
         self._frame_end = None
         poses_covering_one_depth_frame = QoSProfile(
