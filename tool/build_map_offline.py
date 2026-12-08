@@ -54,6 +54,19 @@ INFRA2_CAMINFO = "/camera/camera/infra2/camera_info"
 COLOR_CAMINFO = "/camera/camera/color/camera_info"
 TF_STATIC = "/tf_static"
 
+# A bag recorded from the Looper bridge's forwarded streams (2026-12-07): the
+# bridge already paired depth/infra/vio into keyframes and stamped all three with
+# the pose's stamp, so `--bag_file` needs no triplet sync and the camera's raw
+# topics (and their second USB copy) are not in the bag at all. Which set a bag
+# carries is detected from its topics; older raw bags keep the path below.
+KF_ODOM_TOPIC = "/slam/keyframe_odom"
+KF_IMAGE_TOPIC = "/slam/keyframe_image"
+KF_DEPTH_TOPIC = "/slam/keyframe_depth"
+BRIDGE_COLOR_TOPIC = "/slam/color_10hz"
+BRIDGE_INFRA2_CAMINFO = "/slam/infra2/camera_info"
+BRIDGE_COLOR_CAMINFO = "/slam/color/camera_info"
+
+
 # The color frame carries no pose: the keyframe's pose is the solved trajectory
 # at the keyframe stamp, and the color is imagery hung on it. Pairing is by
 # NEAREST stamp, not by a sync slop: in bag order the color for a stamp lands
@@ -110,6 +123,12 @@ def main() -> None:
                     help="rosbag2 directory or .db3 file")
     ap.add_argument("--map_save_path", required=True)
     ap.add_argument("--storage", default="sqlite3", help="rosbag2 plugin id")
+    ap.add_argument("--feature_matcher", default="flexglue",
+                    choices=("lightglue", "flexglue"),
+                    help="passed to BuildMapNode (default matches the replay build)")
+    ap.add_argument("--flexglue_compact", action="store_true",
+                    help="store FlexGlue descriptors compactly (the replay build's "
+                         "default when the map provider has FLEXGLUE_COMPACT)")
     ap.add_argument("--keyframe-translation", type=float, default=0.03)
     ap.add_argument("--keyframe-rotation-deg", type=float, default=1.0)
     ap.add_argument("--idle-keyframe-s", type=float, default=3.0)
@@ -131,7 +150,9 @@ def main() -> None:
               flush=True)
 
     rclpy.init()
-    node = BuildMapNode(args.map_save_path, verbose_timer=True)
+    node = BuildMapNode(args.map_save_path, verbose_timer=True,
+                        feature_matcher=args.feature_matcher,
+                        flexglue_compact=args.flexglue_compact)
     bridge = CvBridge()
 
     if os.environ.get('TINYNAV_BUILD_VIZ', '') != '1':
@@ -219,6 +240,12 @@ def main() -> None:
     types = {t.name: t.type for t in reader.get_all_topics_and_types()}
     msg_cls = {name: get_message(t) for name, t in types.items()}
 
+    # Which recording this is: the bridge's already-paired keyframe triplet
+    # (/slam/*, 2026-12-07) or an older bag of the camera's raw topics.
+    bridge_bag = KF_ODOM_TOPIC in types
+    print(f"[build_map_offline] {'bridge' if bridge_bag else 'raw'} recording "
+          f"({len(types)} topics)", flush=True)
+
     triplets = {}  # stamp_ns -> {"vio": PoseStamped, "depth": Image, "infra": Image}
     infra2_done = color_caminfo_done = False
     # (stamp_ns, raw CompressedImage); the decoder stays <=16 ahead, so the
@@ -232,10 +259,9 @@ def main() -> None:
     stats = {"read": 0.0, "process": 0.0}
     t_wall = time.monotonic()
 
-    def handle_keyframe(stamp, parts):
+    def handle_keyframe(stamp, pose, depth_msg, infra_msg, stamp_msg):
         nonlocal last_kf_T, last_kf_stamp_s, n_kf, n_dropped_colorless
-        pose_msg = parts[VIO_IMAGE_TOPIC]
-        T = pose_to_T(pose_msg.pose)
+        T = pose_to_T(pose)
         stamp_s = stamp / 1e9
         is_kf = (
             last_kf_T is None
@@ -262,10 +288,9 @@ def main() -> None:
             return  # the builder's 4-way sync drops colorless keyframes likewise
 
         t0 = time.monotonic()
-        stamp_msg = pose_msg.header.stamp
-        depth_m = bridge.imgmsg_to_cv2(parts[DEPTH_TOPIC], desired_encoding="passthrough")
+        depth_m = bridge.imgmsg_to_cv2(depth_msg, desired_encoding="passthrough")
         depth_m = np.asarray(depth_m)
-        if parts[DEPTH_TOPIC].encoding in ("mono16", "16UC1"):
+        if depth_msg.encoding in ("mono16", "16UC1"):
             depth_m = depth_m.astype(np.float32) / 1000.0
         else:
             depth_m = depth_m.astype(np.float32)
@@ -273,7 +298,7 @@ def main() -> None:
         depth_out.header.stamp = stamp_msg
         depth_out.header.frame_id = "camera"
 
-        image_out = parts[INFRA_TOPIC]  # driver owns it; re-stamp in place
+        image_out = infra_msg  # driver owns it; re-stamp in place
         image_out.header.stamp = stamp_msg
         image_out.header.frame_id = "camera"
 
@@ -290,11 +315,40 @@ def main() -> None:
         n_read += 1
         report_percent(n_read)
         t0 = time.monotonic()
-        if topic in (DEPTH_TOPIC, INFRA_TOPIC, VIO_IMAGE_TOPIC):
+        if bridge_bag:
+            if topic in (KF_DEPTH_TOPIC, KF_IMAGE_TOPIC, KF_ODOM_TOPIC):
+                msg = deserialize_message(raw, cls)
+                triplets.setdefault(stamp_ns(msg.header.stamp), {})[topic] = msg
+                for s in [s for s, p in triplets.items() if len(p) == 3]:
+                    parts = triplets.pop(s)
+                    odom = parts[KF_ODOM_TOPIC]
+                    handle_keyframe(s, odom.pose.pose, parts[KF_DEPTH_TOPIC],
+                                    parts[KF_IMAGE_TOPIC], odom.header.stamp)
+                if len(triplets) > 8:  # published together; safety only
+                    newest = max(triplets)
+                    for s in [s for s in triplets if newest - s > 2_000_000_000]:
+                        del triplets[s]
+            elif topic == BRIDGE_INFRA2_CAMINFO and not infra2_done:
+                node.info_callback(deserialize_message(raw, cls))
+                infra2_done = True
+            elif topic == BRIDGE_COLOR_CAMINFO and not color_caminfo_done:
+                node.rgb_camera_info_callback(deserialize_message(raw, cls))
+                color_caminfo_done = True
+            elif topic == TF_STATIC:
+                node.tf_callback(deserialize_message(raw, cls))
+            elif topic == BRIDGE_COLOR_TOPIC:
+                msg = deserialize_message(raw, cls)
+                s = stamp_ns(msg.header.stamp)
+                color_ring.append((s, msg))
+                decode_q.put((s, msg))
+        elif topic in (DEPTH_TOPIC, INFRA_TOPIC, VIO_IMAGE_TOPIC):
             msg = deserialize_message(raw, cls)
             triplets.setdefault(stamp_ns(msg.header.stamp), {})[topic] = msg
             for s in [s for s, p in triplets.items() if len(p) == 3]:
-                handle_keyframe(s, triplets.pop(s))
+                parts = triplets.pop(s)
+                pose_msg = parts[VIO_IMAGE_TOPIC]
+                handle_keyframe(s, pose_msg.pose, parts[DEPTH_TOPIC],
+                                parts[INFRA_TOPIC], pose_msg.header.stamp)
             if len(triplets) > 8:  # prune stale partials, keep the newest
                 for s in sorted(triplets)[:-4]:
                     del triplets[s]
