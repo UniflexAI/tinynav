@@ -1,6 +1,8 @@
 """The compact FlexGlue map description: its round trip, the basis it ships with, which
 description a match uses, and a map copied with it (tool/convert_flexglue.py).
 No TensorRT: the engines are never built, describe() is stubbed."""
+import contextlib
+import io
 import os
 import shelve
 import tempfile
@@ -12,7 +14,7 @@ import numpy as np
 from tinynav.core import flexglue
 from tinynav.core.flexglue import (COMPACT_KEY, FEATURE_KEY, FlexGlueTRT, compress_description,
                                    expand_description, load_basis)
-from tool.convert_flexglue import convert
+from tool.convert_flexglue import convert, main
 from tool.video_db import VideoDB
 
 
@@ -114,13 +116,11 @@ class ShippedBasis(unittest.TestCase):
 class BasisPath(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()
-        self.env = os.environ.pop('TINYNAV_FLEXGLUE_BASIS', None)
-
-    def tearDown(self):
-        self.dir.cleanup()
-        os.environ.pop('TINYNAV_FLEXGLUE_BASIS', None)
-        if self.env is not None:
-            os.environ['TINYNAV_FLEXGLUE_BASIS'] = self.env
+        self.addCleanup(self.dir.cleanup)
+        env = {k: v for k, v in os.environ.items() if k not in ('TINYNAV_FLEXGLUE_BASIS', 'TINYNAV_FLEXGLUE_MODEL_DIR')}
+        patch = mock.patch.dict(os.environ, env, clear=True)
+        patch.start()
+        self.addCleanup(patch.stop)
 
     def test_the_basis_beside_the_engines_wins_over_the_packaged_one(self):
         beside = os.path.join(self.dir.name, flexglue.BASIS_FILE.name)
@@ -224,10 +224,11 @@ class WhichDescription(unittest.TestCase):
         fg = _Stub(self.value, os.path.join(self.dir.name, 'missing.npz'))
         raised = []
         for _ in range(2):
-            with self.assertRaisesRegex(RuntimeError, 'missing.npz'):
+            with self.assertRaisesRegex(RuntimeError, 'missing.npz') as caught:
                 fg.basis
-            raised.append(fg._basis)
-        self.assertIsInstance(raised[0], str)  # what is kept is why, not an exception and its frames
+            raised.append(caught.exception)
+        self.assertIsNot(*raised)
+        self.assertIsInstance(fg._basis, str)  # what is kept is why, not an exception and its frames
 
     def test_a_basis_of_the_wrong_shape_does_not_load(self):
         bad = os.path.join(self.dir.name, 'bad.npz')
@@ -290,6 +291,9 @@ class ConvertedCopy(unittest.TestCase):
                 db[str(ts)] = {'kpts': np.full((1, 4, 2), ts), **more}
         video.close()
         np.save(os.path.join(self.src, 'poses.npy'), {ts: np.eye(4) for ts in extra})
+        os.makedirs(os.path.join(self.src, 'plugin'))
+        with open(os.path.join(self.src, 'plugin', 'features.json'), 'w') as f:
+            f.write('{}')
         _Glue.built = 0
         self.before = self._files(self.src)
 
@@ -328,14 +332,47 @@ class ConvertedCopy(unittest.TestCase):
         self.assertEqual(os.listdir(os.path.dirname(self.src)), ['map'])
         self.assertEqual(self._files(self.src), self.before)
 
-    def test_it_refuses_an_existing_target_a_folder_that_is_no_map_and_a_full_disk(self):
+    def test_the_command_says_why_it_stopped(self):
+        with mock.patch('tool.convert_flexglue.convert', side_effect=OSError('no engines')), \
+                contextlib.redirect_stderr(io.StringIO()) as said:
+            self.assertEqual(main([self.src, self.dst]), 1)
+        self.assertIn('no engines', said.getvalue())
+
+    def test_a_keyframe_with_neither_a_description_nor_an_image_is_named(self):
+        with shelve.open(os.path.join(self.src, 'features')) as db:
+            db['50'] = {'kpts': np.zeros((1, 4, 2))}
+        with self.assertRaisesRegex(RuntimeError, 'keyframe 50 '):
+            convert(self.src, self.dst, make_glue=_Glue)
+
+    def test_the_copy_does_not_load_as_a_map_before_it_is_whole(self):
+        seen = []
+
+        class Glue(_Glue):
+            def add_features(glue, *a, **k):  # noqa: N805 -- `self` is the test
+                seen.append(os.path.exists(os.path.join(self.dst + '.partial', 'poses.npy')))
+                return super().add_features(*a, **k)
+        convert(self.src, self.dst, make_glue=Glue)
+        self.assertEqual(seen, [False, False])
+        self.assertTrue(os.path.exists(os.path.join(self.dst, 'poses.npy')))
+
+    def test_a_full_map_needs_no_room_for_the_descriptions_it_drops(self):
+        with shelve.open(os.path.join(self.src, 'features')) as db:
+            for k in db:
+                db[k] = {'kpts': np.zeros((1, 4, 2)), FEATURE_KEY: self.full}
+        room = 4 * 600_000 + 1.1e9
+        with mock.patch('tool.convert_flexglue.shutil.disk_usage', return_value=mock.Mock(free=room)):
+            self.assertEqual(convert(self.src, self.dst), (4, 0))
+            with self.assertRaisesRegex(RuntimeError, 'not enough free disk'):
+                with mock.patch('tool.convert_flexglue.shutil.disk_usage', return_value=mock.Mock(free=1.001e9)):
+                    convert(self.src, self.dst + '2')
+
+    def test_it_refuses_an_existing_target_a_folder_that_is_no_map_and_a_copy_inside_it(self):
         with self.assertRaisesRegex(RuntimeError, 'exists'):
             convert(self.src, self.src, make_glue=_Glue)
         with self.assertRaisesRegex(RuntimeError, 'not a built map'):
             convert(os.path.dirname(self.src), self.dst, make_glue=_Glue)
-        with mock.patch('tool.convert_flexglue.shutil.disk_usage', return_value=mock.Mock(free=10**6)):
-            with self.assertRaisesRegex(RuntimeError, 'not enough free disk'):
-                convert(self.src, self.dst, make_glue=_Glue)
+        with self.assertRaisesRegex(RuntimeError, 'inside the map'):
+            convert(self.src, os.path.join(self.src, 'copy'), make_glue=_Glue)
         self.assertEqual(os.listdir(os.path.dirname(self.src)), ['map'])
 
 
