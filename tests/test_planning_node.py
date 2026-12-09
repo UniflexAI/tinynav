@@ -389,6 +389,7 @@ def test_a_grid_with_no_obstacle_reads_far_everywhere():
     esdf = obstacle_esdf(np.zeros((110, 100), bool), 0.05)
     assert esdf.dtype == np.float32
     assert (esdf == np.float32(np.hypot(110, 100) * 0.05)).all()
+    assert (obstacle_esdf(np.zeros((4, 5, 6), bool), 0.05) == np.float32(np.sqrt(4**2 + 5**2 + 6**2) * 0.05)).all()
     for i, j in ((0, 0), (40, 70), (109, 99)):
         mask = np.zeros((110, 100), bool)
         mask[i, j] = True

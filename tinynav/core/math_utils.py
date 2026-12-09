@@ -338,5 +338,5 @@ def obstacle_esdf(obstacle_mask, resolution):
     clearance passes -- where scipy would measure every cell from just off cell (0, 0), an
     obstacle at the grid's corner that is not there."""
     if not obstacle_mask.any():
-        return np.full(obstacle_mask.shape, np.float32(np.hypot(*obstacle_mask.shape) * resolution))
+        return np.full(obstacle_mask.shape, np.float32(np.linalg.norm(obstacle_mask.shape) * resolution))
     return distance_transform_edt(~obstacle_mask).astype(np.float32) * resolution
