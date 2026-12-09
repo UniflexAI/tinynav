@@ -7,7 +7,7 @@ with the robot's heading -- while the subtraction was large enough to flatten re
 measured on go2w, on near-straight stretches the plan asked a median +0.107 rad/s and
 what reached /cmd_vel was a median of exactly 0.000.
 
-Upstream instead takes the bearing to a pose `lookahead_steps` ahead, expressed in the
+Upstream instead takes the bearing to a pose about a second ahead, expressed in the
 robot frame, and uses it only to REPLACE the command when it is large. These tests pin
 the two properties that distinguish that from what was here: the reference moves the
 output (leverage), and nothing accumulates between cycles (no integrator). The one
@@ -341,12 +341,12 @@ class DeadbandTest(_NodeCase):
 class ReverseSpeedTest(_NodeCase):
     def _reverse(self, metres_per_pose):
         n = self.node
-        poses = [(0, 0, -metres_per_pose * k) for k in range(n.lookahead_steps + 2)]
+        poses = [(0, 0, -metres_per_pose * k) for k in range(3)]
         return self._drive(_path(*poses), ticks=60)[-1].linear.x
 
     def test_a_reverse_is_driven_at_its_planned_speed_capped_at_the_fixed_one(self):
         n = self.node
-        per_pose = n.planner_dt * n.path_pose_stride
+        per_pose = 1.0  # unstamped poses read as a second apart
         slow = self._reverse(0.5 * n.max_reverse_speed * per_pose)
         fast = self._reverse(3.0 * n.max_reverse_speed * per_pose)
         self.assertAlmostEqual(fast, -n.max_reverse_speed, places=3)
@@ -355,7 +355,7 @@ class ReverseSpeedTest(_NodeCase):
 
     def test_a_reverse_below_the_chassis_floor_is_raised_to_it(self):
         n = self.node
-        per_pose = n.planner_dt * n.path_pose_stride
+        per_pose = 1.0  # unstamped poses read as a second apart
         n.robot = replace(n.robot, min_reverse_vel=0.2)
         self.assertAlmostEqual(self._reverse(0.15 * per_pose), -0.2, places=3)
         self.assertAlmostEqual(self._reverse(0.3 * per_pose), -0.3, places=3)

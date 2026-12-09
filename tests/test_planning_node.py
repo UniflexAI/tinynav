@@ -397,45 +397,52 @@ def test_the_climb_region_is_the_cells_near_a_climb_point():
     assert node._climb_region(np.zeros(3), 0.05, (20, 20)) is None
 
 
-# --- published Path: the stride cmd_vel_control's dt assumption rests on -----
+# --- published Path and Trajectory: the stamps cmd_vel_control's lookahead reads -----
 
 def _publish_path_recorder():
     """A PlanningNode with only what publish_selected_path touches, via __new__ so none of
-    __init__'s model/map loading runs."""
+    __init__'s model/map loading runs. Returns the node, the Paths and the Trajectories."""
     from planning_node import PlanningNode
     node = PlanningNode.__new__(PlanningNode)
-    sent = []
+    sent, timed = [], []
     node.path_pub = type('P', (), {'publish': lambda _s, m: sent.append(m)})()
-    return node, sent
+    node.trajectory_pub = type('P', (), {'publish': lambda _s, m: timed.append(m)})()
+    node._traj_dt = 0.1
+    return node, sent, timed
 
 
 def _straight_traj(n, dx=0.1):
+    """Straight along the camera's +z (the stack's forward), dx metres a step."""
     traj = np.zeros((n, 7))
     traj[:, 0] = np.arange(n) * dx
-    traj[:, 6] = 1.0
-    return np.array([traj])
+    traj[:, 4] = np.sin(np.pi / 4)   # +z turned onto world +x
+    traj[:, 6] = np.cos(np.pi / 4)
+    return traj
 
 
-def test_published_path_keeps_every_tenth_pose():
-    # cmd_vel_control derives speed and turn rate from this Path as
-    # planner_dt * path_pose_stride * step_idx; publishing at another stride scales
-    # both by that ratio, so the number is part of the interface, not a display choice.
-    from planning_node import PlanningNode
-    node, sent = _publish_path_recorder()
-    trajs = _straight_traj(31)
-    node.publish_selected_path(trajs, [0], Header())
-    assert len(sent) == 1
-    assert PlanningNode.PATH_POSE_STRIDE == 10
-    assert len(sent[0].poses) == 4  # 0, 10, 20, 30
-    xs = [p.pose.position.x for p in sent[0].poses]
-    assert np.allclose(xs, [0.0, 1.0, 2.0, 3.0])
+def test_published_waypoints_are_stamped_a_step_apart():
+    # cmd_vel_control's lookahead finds the pose a second ahead by these stamps.
+    node, sent, timed = _publish_path_recorder()
+    header = Header()
+    header.stamp.sec, header.stamp.nanosec = 100, 0
+    node.publish_selected_path(_straight_traj(31), header)
+    stamps = [p.header.stamp.sec + p.header.stamp.nanosec * 1e-9 for p in sent[0].poses]
+    assert len(stamps) == 31
+    assert np.allclose(np.diff(stamps), 0.1)
+    assert stamps[0] == 100.0
+    w = timed[0].waypoints
+    assert [x.stamp for x in w] == [p.header.stamp for p in sent[0].poses]
+    assert timed[0].activation_stamp == header.stamp
+    # 0.1 m a 0.1 s step is 1 m/s along world +x, and the last waypoint is a stop.
+    assert np.isclose(w[0].velocity.linear.x, 1.0) and np.isclose(w[0].velocity.linear.y, 0.0)
+    assert w[-1].velocity.linear.x == 0.0
 
 
 def test_published_path_preserves_direction_of_travel():
     # What the all-trajectories-collide fallback relies on: cmd_vel_control reads
     # reverse off the path pointing backwards, so the sign has to survive publishing.
-    node, sent = _publish_path_recorder()
-    node.publish_selected_path(_straight_traj(21, dx=-0.1), [0], Header())
+    node, sent, _ = _publish_path_recorder()
+    node.publish_selected_path(_straight_traj(21, dx=-0.1), Header())
     xs = [p.pose.position.x for p in sent[0].poses]
     assert xs[1] < xs[0]
 
