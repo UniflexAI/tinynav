@@ -1,5 +1,6 @@
 import numpy as np
 from numba import njit
+from scipy.ndimage import distance_transform_edt
 from scipy.spatial.transform import Rotation as R
 from geometry_msgs.msg import PoseStamped, TransformStamped
 from nav_msgs.msg import Odometry
@@ -310,3 +311,14 @@ def uf_all_sets_list(uf, min_component_size=1):
         if part.size >= int(min_component_size):
             out.append(np.sort(part).tolist())
     return out
+
+
+def obstacle_esdf(obstacle_mask, resolution):
+    """Distance (m, float32) from each cell to the nearest obstacle of `obstacle_mask`: what the
+    planner scores trajectories on and the height map and occupancy grid draw. With no obstacle
+    every cell reads the grid's diagonal -- farther than any cell is from an obstacle on it, so
+    nothing slopes and every clearance passes -- where scipy would measure every cell from just
+    off cell (0, 0), an obstacle at the grid's corner that is not there."""
+    if not obstacle_mask.any():
+        return np.full(obstacle_mask.shape, np.float32(np.linalg.norm(obstacle_mask.shape) * resolution))
+    return distance_transform_edt(~obstacle_mask).astype(np.float32) * resolution
