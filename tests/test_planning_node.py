@@ -983,6 +983,25 @@ def test_but_inside_the_arrival_radius_standing_is_waiting():
     assert pick == 0
 
 
+def test_an_arriving_row_by_a_wall_beats_a_clear_row_past_the_poi():
+    """The row into the POI grazes the wall (score 4); the straight row passes it
+    clear and never arrives."""
+    vx, yaw = np.array([0.2, 0.4]), np.array([0.0, 0.2])
+    pick = select_by_time(vx, yaw, np.array([0.0, 4.0]), np.array([np.inf, 2.5]),
+                          np.ones(2), np.zeros(2), np.zeros(2), np.array([0.5, 0.0]),
+                          np.array([1.5, 0.0]), False, False, False, 0.6, 0.5, 0.0, np.full(2, 3.0))
+    assert pick == 1
+
+
+def test_a_row_that_does_not_arrive_still_pays_for_grazing():
+    """Neither row arrives; the faster one grazes the wall and loses."""
+    z = np.zeros(2)
+    pick = select_by_time(np.array([0.2, 0.2]), np.array([0.3, -0.3]), np.array([0.0, 4.0]),
+                          np.full(2, np.inf), z, z, z, z, z, False, False, False, 0.5, 0.75,
+                          0.5, np.array([1.0, 0.9]))
+    assert pick == 0
+
+
 # --- carrying a choice forward -------------------------------------------------------
 
 def _pick(vx, yaw, t_end, **kw):

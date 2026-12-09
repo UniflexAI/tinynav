@@ -615,7 +615,11 @@ def select_by_time(vx, yaw, scores, arrive_t, end_rem, end_dev, end_rerr, end_ge
     """Index of the row with the least time to go: when map_node's arrival fires, or the
     row's own duration `t_end` plus the distance left to the carrot at `v` and the
     heading left at `w` (a row past the carrot along the route gains what it went beyond
-    it). The reverse gate
+    it), plus, for a row that does not arrive, its clearance score as CLEARANCE_M of
+    route each. An arriving row is not charged it: a POI stands by a wall more often
+    than not, the turn into it swings the body a few cm nearer, and 1/d makes those cm
+    outweigh the whole approach, so a straight row past the POI won. Collision still
+    excludes a row. The reverse gate
     filters, and so does standing still while another row is open, unless the robot is
     already inside the arrival radius. Arrays are per row; `scores` inf is a collision.
 
@@ -643,8 +647,9 @@ def select_by_time(vx, yaw, scores, arrive_t, end_rem, end_dev, end_rerr, end_ge
         h = np.where(past, end_rerr, end_gerr)
     else:
         d, h = end_gdxy, end_gerr
-    t = np.where(np.isfinite(arrive_t), arrive_t, t_end + d / v + h / w)
-    t = np.where(ok, t + CLEARANCE_M * np.where(free, scores, 0.0) / v, np.inf)
+    arrives = np.isfinite(arrive_t)
+    t = np.where(arrives, arrive_t, t_end + d / v + h / w)
+    t = np.where(ok, t + np.where(free & ~arrives, CLEARANCE_M * scores / v, 0.0), np.inf)
     tied = np.flatnonzero(t <= t.min() + TIE_S)
     if carry in tied and np.isfinite(t[carry]):
         return carry
