@@ -186,6 +186,20 @@ def build_obstacle_map(occupancy_grid, origin, resolution, robot_z, config=None,
     return obstacle
 
 
+def mask_self(depth, config):
+    """`depth` with the robot's own body (ObstacleConfig's self mask) set to 0, no
+    return; `depth` itself when the mask is off."""
+    corner = config.self_mask_left_frac < 1.0 and config.self_mask_top_frac < 1.0
+    if not corner and config.min_depth_m <= 0.0:
+        return depth
+    depth = depth.copy()
+    depth[depth < config.min_depth_m] = 0.0
+    if corner:
+        h, w = depth.shape[:2]
+        depth[int(h * config.self_mask_top_frac):, int(w * config.self_mask_left_frac):] = 0.0
+    return depth
+
+
 @njit(cache=True)
 def generate_trajectory_library_3d(
     num_samples=15, duration=3.0, dt=0.1,
@@ -1634,7 +1648,8 @@ class PlanningNode(Node):
             self._step_ms['idle'] = idle
         self._step_t0 = start
         with self._timed('preprocess'):
-            depth = self.bridge.imgmsg_to_cv2(depth_msg, desired_encoding='32FC1')
+            depth = mask_self(self.bridge.imgmsg_to_cv2(depth_msg, desired_encoding='32FC1'),
+                              self.obstacle_config)
             T,_ = msg2np(odom_msg)
             fx, fy = self.K[0, 0], self.K[1, 1]
             cx, cy = self.K[0, 2], self.K[1, 2]

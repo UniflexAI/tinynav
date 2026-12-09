@@ -38,6 +38,12 @@ class ObstacleConfig:
     #: above the band are floating obstacles and keep a single-voxel noise floor.
     ground_band_m: float = 0.3
     dilation_cells: int = 0
+    #: Where the robot sees its own body in the depth image: returns nearer than
+    #: min_depth_m, and the bottom-right corner from these fractions of the width and
+    #: height, are dropped before raycasting (planning_node.mask_self). 1.0 / 0 is off.
+    self_mask_left_frac: float = 1.0
+    self_mask_top_frac: float = 1.0
+    min_depth_m: float = 0.0
     #: What tops out lower than this above the floor is floor (m): a step or a bump the
     #: robot walks over, not an obstacle. A cell's highest occupied voxel is measured
     #: from the floor (FLOOR_CLEARANCE_M under robot_z_bottom). 0 is off: the band and
@@ -243,7 +249,10 @@ AS2_CONFIG = RobotConfig(
     safety_radius=0.2,
     # Origin ~0.32 m up ([CAD] envelope bottom 0.321; [SPEC] 0.457 less [ROS]'s shell
     # top 0.135) + [CAD] 0.178 = 0.50 m camera height -> -0.43. No documented height.
-    obstacle=ObstacleConfig(robot_z_bottom=-0.43),
+    # Its crash bar is in the depth image's bottom-right corner and read as an
+    # obstacle at the nose (the corner and 0.15 m measured on an as2, 2026-10-20).
+    obstacle=ObstacleConfig(robot_z_bottom=-0.43, self_mask_left_frac=0.6,
+                            self_mask_top_frac=0.915, min_depth_m=0.15),
 )
 
 AS2W_CONFIG = replace(
