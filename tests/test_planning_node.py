@@ -383,6 +383,29 @@ def test_the_step_height_leaves_what_hangs_high_and_the_climb_region_alone():
                               climb_region=_region((1, 1)), step_m=0.1)[1, 1]
 
 
+def test_a_grid_with_no_obstacle_reads_far_everywhere():
+    """No obstacle: the grid's diagonal everywhere, flat. One obstacle anywhere: as scipy."""
+    from math_utils import obstacle_esdf
+    esdf = obstacle_esdf(np.zeros((110, 100), bool), 0.05)
+    assert esdf.dtype == np.float32
+    assert (esdf == np.float32(np.hypot(110, 100) * 0.05)).all()
+    for i, j in ((0, 0), (40, 70), (109, 99)):
+        mask = np.zeros((110, 100), bool)
+        mask[i, j] = True
+        np.testing.assert_array_equal(obstacle_esdf(mask, 0.05),
+                                      distance_transform_edt(~mask).astype(np.float32) * 0.05)
+
+
+def test_build_obstacle_and_esdf_is_flat_over_an_empty_grid():
+    node = PlanningNode.__new__(PlanningNode)
+    node.occupancy_grid = np.zeros((100, 100, 20))
+    node.origin, node.resolution = np.array([-2.5, -2.5, -0.5]), 0.05
+    node.obstacle_config, node._climb_step_m = ROBOT_CONFIG.obstacle, 0.3
+    node._climb_region = lambda origin, resolution, shape: None
+    _, mask, esdf = node.build_obstacle_and_esdf(np.eye(4))
+    assert not mask.any() and (esdf == np.float32(np.hypot(100, 100) * 0.05)).all()
+
+
 def test_the_climb_region_is_the_cells_near_a_climb_point():
     from planning_node import PlanningNode
     node = PlanningNode.__new__(PlanningNode)
@@ -729,9 +752,10 @@ def _cell(xy):
 
 def _esdf_of_cell(cell):
     """A distance field around one occupied cell, built the way the node builds it."""
+    from math_utils import obstacle_esdf
     mask = np.zeros(_SHAPE, dtype=bool)
     mask[cell] = True
-    return distance_transform_edt(~mask).astype(np.float32) * _RES
+    return obstacle_esdf(mask, _RES)
 
 
 def _score_rows(obst_xy, back_step):
