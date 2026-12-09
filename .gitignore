@@ -6,8 +6,9 @@ __pycache__/
 # C extensions
 *.so
 
-# tensorrt engine
+# tensorrt engine, and what tinynav/models/Makefile builds aside ($@.tmp)
 *.plan
+/tinynav/models/*.tmp
 
 # Distribution / packaging
 .Python
