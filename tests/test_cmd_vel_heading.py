@@ -11,7 +11,8 @@ Upstream instead takes the bearing to a pose `lookahead_steps` ahead, expressed 
 robot frame, and uses it only to REPLACE the command when it is large. These tests pin
 the two properties that distinguish that from what was here: the reference moves the
 output (leverage), and nothing accumulates between cycles (no integrator). The one
-thing learned is the chassis's own yaw against odometry, never the path (YawBiasTest).
+thing learned is the chassis's own yaw against odometry, never the path (YawBiasTest);
+the one integrator is a forward turn's rate against odometry, never the path (TurnRateTest).
 
 Frame: with identity pose orientations, cmd_vel_control's T_robot_to_camera makes world
 +z the robot's forward axis and world -x its left, so heading_err = atan2(-dx, dz).
@@ -25,6 +26,7 @@ import os
 import tempfile
 import time
 import unittest
+from dataclasses import replace
 
 import numpy as np
 import rclpy
@@ -131,11 +133,13 @@ class HeadingControlTest(_NodeCase):
         self.assertGreater(abs(out.angular.z), 0.0)
 
     def test_nothing_accumulates_between_cycles(self):
-        """The anti-integrator property. A PI here would drift the output while the input
-        is held fixed; that is exactly how the removed one parked a standing offset and
-        how it banked relocalization steps into the yaw command."""
+        """The anti-integrator property against the path. A PI here would drift the output
+        while the input is held fixed; that is exactly how the removed one parked a
+        standing offset and how it banked relocalization steps into the yaw command. The
+        chassis turns as told, so the turn-rate loop (TurnRateTest) has nothing to add."""
         path = _path((0, 0, 0), (-0.3, 0, 1.0))
-        out = [t.angular.z for t in self._drive(path, ticks=200)]
+        self.node.path_callback(path)
+        out = [t.angular.z for t in self._tick(200, before=_Chassis(self, right=1.0))]
         self.assertEqual(len(set(round(v, 9) for v in out)), 1)
 
     def test_no_integral_state_survives_on_the_node(self):
@@ -143,6 +147,49 @@ class HeadingControlTest(_NodeCase):
         # one back trips here rather than on a rig.
         for attr in ('_yaw_bias_per_m', '_drift_lp', 'yaw_kp', 'yaw_bias_ki'):
             self.assertFalse(hasattr(self.node, attr), f'{attr} is back')
+
+
+def _face(case, heading):
+    """Odometry z-up: the robot at `heading`, its camera's +z forward."""
+    cam = R.from_euler('z', heading).as_matrix() @ case.node.T_robot_to_camera[:3, :3].T
+    o = case.node.pose.pose.pose.orientation
+    o.x, o.y, o.z, o.w = R.from_matrix(cam).as_quat()
+
+
+class _Chassis:
+    """A tick's `before`: turns by the last command sent, right turns at `right` of it."""
+
+    def __init__(self, case, right):
+        self.case, self.right, self.h = case, right, 0.0
+
+    def __call__(self, n):
+        wz = n.prev_cmd.angular.z
+        self.h += (wz * self.right if wz < 0 else wz) * _DT
+        _face(self.case, self.h)
+
+
+class TurnRateTest(_NodeCase):
+    """A forward turn the chassis executes short is raised until odometry turns at it.
+    The path asks 1 m ahead turning `wz` rad/s (left positive)."""
+
+    def _turn(self, wz, right, ticks=60):
+        self.node.path_callback(_path((0, 0, 0), (0, 0, 1.0, wz)))
+        return self._tick(ticks, before=_Chassis(self, right))[-1]
+
+    # 0.3: above every model's turn floor, so `_snap` leaves it as asked.
+    def test_a_short_right_turn_is_raised_until_it_turns_as_asked(self):
+        out = self._turn(-0.3, right=0.75)
+        self.assertGreater(out.linear.x, 0.0)
+        self.assertAlmostEqual(out.angular.z * 0.75, -0.3, delta=0.005)
+
+    def test_a_chassis_that_turns_as_told_gets_the_planner_s_turn(self):
+        self.assertAlmostEqual(self._turn(-0.3, right=1.0).angular.z, -0.3, places=3)
+
+    def test_the_correction_is_capped_and_ends_with_the_turn(self):
+        cap = self.node.turn_rate_max_correction
+        self.assertAlmostEqual(self._turn(-0.3, right=0.0).angular.z, -0.3 - cap, places=3)
+        # The other side starts from no correction.
+        self.assertAlmostEqual(self._turn(+0.3, right=0.0, ticks=1).angular.z, 0.3, places=3)
 
 
 class YawBiasTest(_NodeCase):
@@ -305,6 +352,13 @@ class ReverseSpeedTest(_NodeCase):
         self.assertAlmostEqual(fast, -n.max_reverse_speed, places=3)
         self.assertLess(slow, 0.0)
         self.assertGreater(slow, fast + 0.05)
+
+    def test_a_reverse_below_the_chassis_floor_is_raised_to_it(self):
+        n = self.node
+        per_pose = n.planner_dt * n.path_pose_stride
+        n.robot = replace(n.robot, min_reverse_vel=0.2)
+        self.assertAlmostEqual(self._reverse(0.15 * per_pose), -0.2, places=3)
+        self.assertAlmostEqual(self._reverse(0.3 * per_pose), -0.3, places=3)
 
 
 if __name__ == '__main__':

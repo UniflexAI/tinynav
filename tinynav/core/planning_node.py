@@ -10,6 +10,7 @@ and a reverse gate. With no route available it falls back to distance-to-goal.
 
 import heapq
 import json
+import time
 import array
 from functools import partial
 import rclpy
@@ -37,7 +38,8 @@ from tinynav.core.robot_specs import (ROBOT_CONFIG, ObstacleConfig, FLOOR_CLEARA
                                       footprint_scale_label, footprint_scale_valid,
                                       rig_footprint, FOOTPRINT_SCALE_DIRECTIONS,
                                       FOOTPRINT_SCALE_TOPIC, FOOTPRINT_SCALE_IN_USE_TOPIC,
-                                      FOOTPRINT_TOPIC)
+                                      FOOTPRINT_TOPIC, SAFETY_RADIUS_TOPIC,
+                                      SAFETY_RADIUS_IN_USE_TOPIC, safety_radius_in_use)
 
 # === Helper functions ===
 @njit(cache=True)
@@ -1024,11 +1026,12 @@ class PlanningNode(Node):
         #: corridor opens past REVERSE_EXIT_M. It was lost in merge `3a69dbc`, whose
         #: subject says it brings in #247's reverse gate.
         self.reverse_engaged = False
-        # Two, not one: the Looper sends depth in pairs ~10ms apart, and a queue of one
-        # drops the first of each pair while a frame (~70ms) is being planned.
+        # One: planning takes the newest depth frame. It measured no shorter wait than two
+        # (pilot's docs/obstacle-latency.md); kept by the operator's choice.
         latest_depth_only = QoSProfile(
-            history=HistoryPolicy.KEEP_LAST, depth=2, reliability=ReliabilityPolicy.RELIABLE
+            history=HistoryPolicy.KEEP_LAST, depth=1, reliability=ReliabilityPolicy.RELIABLE
         )
+        self._frame_end = None
         poses_covering_one_depth_frame = QoSProfile(
             history=HistoryPolicy.KEEP_LAST, depth=10, reliability=ReliabilityPolicy.RELIABLE
         )
@@ -1205,6 +1208,21 @@ class PlanningNode(Node):
             String, FOOTPRINT_TOPIC, QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL))
         self._footprint_pub.publish(String(data=json.dumps(rig_footprint(ROBOT_CONFIG))))
 
+        # The operator's safety margin (`planner.safety_radius`), sent each second by the
+        # plugin `footprint`, the way a map's scale is: NaN, out of range or stale is
+        # the type's. It feeds the sample lattice, the scorer's margin and the
+        # strict-follow band, so a change lands on the next planning cycle.
+        self.declare_parameter('safety_radius_ttl_s', MAP_FOOTPRINT_SCALE_TTL_S)
+        self._safety_radius_ttl_ns = int(
+            float(self.get_parameter('safety_radius_ttl_s').value) * 1e9)
+        self._safety_radius_sent = float('nan')
+        self._safety_radius_stamp_ns = None
+        self._safety_radius = float(ROBOT_CONFIG.safety_radius)
+        self._safety_radius_in_use_pub = self.create_publisher(
+            Float32, SAFETY_RADIUS_IN_USE_TOPIC, 10)
+        self.create_subscription(Float32, SAFETY_RADIUS_TOPIC, self.safety_radius_callback, 10)
+        self.create_timer(1.0, self._safety_radius_tick)
+
     # --- callbacks ---------------------------------------------------------
     def climb_region_callback(self, msg):
         # An empty cloud is a real answer ("no region here"), not a missed message:
@@ -1250,6 +1268,27 @@ class PlanningNode(Node):
         self._map_footprint_scale[direction] = float(msg.data)
         self._map_footprint_scale_stamp_ns[direction] = self.get_clock().now().nanoseconds
         self._refresh_footprint_scale()
+
+    def safety_radius_callback(self, msg):
+        self._safety_radius_sent = float(msg.data)
+        self._safety_radius_stamp_ns = self.get_clock().now().nanoseconds
+        self._refresh_safety_radius()
+
+    def _safety_radius_tick(self):
+        """Once a second: hand a stale margin back to the type's, and say the one in use."""
+        self._refresh_safety_radius()
+        self._safety_radius_in_use_pub.publish(Float32(data=self._safety_radius))
+
+    def _refresh_safety_radius(self):
+        value = safety_radius_in_use(
+            self._safety_radius_sent,
+            self._signal_fresh(self._safety_radius_stamp_ns, self._safety_radius_ttl_ns),
+            ROBOT_CONFIG.safety_radius)
+        if abs(value - self._safety_radius) <= 1e-6:
+            return
+        self._safety_radius = value
+        self.get_logger().info(f"safety radius {value:.3f} m (the type's: "
+                               f"{ROBOT_CONFIG.safety_radius:.3f} m)")
 
     def _footprint_scale_tick(self):
         """Once a second: hand a direction whose map factor has gone stale back to the
@@ -1496,7 +1535,9 @@ class PlanningNode(Node):
                                     fwd[:2] / n, *self._collision_fp)
             self.occupancy_grid[under] *= self._footprint_decay
         self.occupancy_grid += new_occ
-        self.occupancy_grid = np.clip(self.occupancy_grid, -0.2, 0.2)
+        # Free floors at -0.1, not -0.2: a voxel seen free is occupied on its second
+        # hit instead of its third, ~200 ms sooner for someone stepping into view.
+        self.occupancy_grid = np.clip(self.occupancy_grid, -0.1, 0.2)
 
     def build_obstacle_and_esdf(self, T):
         climb_region = self._climb_region(self.origin, self.resolution,
@@ -1547,7 +1588,7 @@ class PlanningNode(Node):
         def score(trajs):
             return score_trajectories_by_ESDF(
                 np.ascontiguousarray(trajs), ESDF_map, path_dist_map, remaining_map,
-                route_heading_map, self.origin, self.resolution, ROBOT_CONFIG.safety_radius,
+                route_heading_map, self.origin, self.resolution, self._safety_radius,
                 front_len, rear_len, half_w, float(target[0]), float(target[1]),
                 float(cam[0]), float(cam[1]), float(cam[2]), ARRIVE_M, ARRIVE_TICKS,
                 int(round(ARRIVE_TICK_S / self._traj_dt)), self.route_terminal_band,
@@ -1566,30 +1607,52 @@ class PlanningNode(Node):
                 col[back] = moved
         return cols
 
-    @Timer(name="Planning Loop", text="\n\n[{name}] Elapsed time: {milliseconds:.0f} ms")
+    def _timed(self, name):
+        """Timer that also keeps its milliseconds in this frame's `_step_ms`."""
+        def text(seconds):
+            self._step_ms[name] = round(seconds * 1e3, 1)
+            return f"[{name}] Elapsed time: {seconds * 1e3:.0f} ms"
+        return Timer(name=name, text=text)
+
     def sync_callback(self, depth_msg, odom_msg):
+        start = time.perf_counter()
+        # idle: since the previous frame's callback ended; ~0 means planning runs flat out.
+        idle = None if self._frame_end is None else round((start - self._frame_end) * 1e3, 1)
+        try:
+            self._plan_frame(depth_msg, odom_msg, start, idle)
+        finally:
+            self._frame_end = time.perf_counter()
+
+    @Timer(name="Planning Loop", text="\n\n[{name}] Elapsed time: {milliseconds:.0f} ms")
+    def _plan_frame(self, depth_msg, odom_msg, start, idle):
         if self.K is None:
             return
-        with Timer(name='preprocess', text="[{name}] Elapsed time: {milliseconds:.0f} ms"):
+        # wait: the frame's camera stamp to this callback, transport and queue included.
+        stamp = depth_msg.header.stamp.sec + depth_msg.header.stamp.nanosec * 1e-9
+        self._step_ms = {'wait': round((time.time() - stamp) * 1e3, 1)}
+        if idle is not None:
+            self._step_ms['idle'] = idle
+        self._step_t0 = start
+        with self._timed('preprocess'):
             depth = self.bridge.imgmsg_to_cv2(depth_msg, desired_encoding='32FC1')
             T,_ = msg2np(odom_msg)
             fx, fy = self.K[0, 0], self.K[1, 1]
             cx, cy = self.K[0, 2], self.K[1, 2]
 
-        with Timer(name='raycasting', text="[{name}] Elapsed time: {milliseconds:.0f} ms"):
+        with self._timed('raycasting'):
             self.update_occupancy_grid(depth, T, fx, fy, cx, cy)
 
-        with Timer(name='obstacle map', text="[{name}] Elapsed time: {milliseconds:.0f} ms"):
+        with self._timed('obstacle map'):
             climb_region, obstacle_mask, ESDF_map = self.build_obstacle_and_esdf(T)
 
-        with Timer(name='vis', text="[{name}] Elapsed time: {milliseconds:.0f} ms"):
+        with self._timed('vis'):
             self.publish_obstacle_mask(obstacle_mask, depth_msg.header.stamp)
             if self.occupancy_3d_pub.get_subscription_count() > 0:
                 # float32 halves the ~1 MB a frame; its readers only threshold it at 0.1.
                 self.occupancy_3d_pub.publish(self.bridge.cv2_to_imgmsg(
                     self.occupancy_grid.astype(np.float32), header=depth_msg.header))
 
-        with Timer(name='traj gen', text="[{name}] Elapsed time: {milliseconds:.0f} ms"):
+        with self._timed('traj gen'):
             init_p = self.camera_to_robot_center(T)
             init_q = np.array([odom_msg.pose.pose.orientation.x, odom_msg.pose.pose.orientation.y, odom_msg.pose.pose.orientation.z, odom_msg.pose.pose.orientation.w])
             # Forward clearance drives both the peak-speed schedule and the reverse gate.
@@ -1614,7 +1677,7 @@ class PlanningNode(Node):
                 row = self.last_param if self._turn_heading is None else (self._vx_min, 0.0)
                 carry = carried_row(params, is_turn, row[0], row[1])
 
-        with Timer(name='route fields', text="[{name}] Elapsed time: {milliseconds:.0f} ms"):
+        with self._timed('route fields'):
             route_xy = self._route_in_world()
             path_dist_map, remaining_map, route_heading_map, has_route = build_route_fields(
                 route_xy if route_xy is not None else [], ESDF_map.shape, self.origin, self.resolution,
@@ -1649,13 +1712,13 @@ class PlanningNode(Node):
             # 2 standing.
             follow = 2 if route_blocked else int(aim_stop)
 
-        with Timer(name='traj score', text="[{name}] Elapsed time: {milliseconds:.0f} ms"):
+        with self._timed('traj score'):
             (scores, occ_points, path_costs, end_remainings, end_heading_errs, arrive_ts,
              end_devs, end_goal_errs, end_goal_dxys) = self.score_trajectories(
                 trajectories, params, ESDF_map, path_dist_map, remaining_map, route_heading_map,
                 target, has_route)
 
-        with Timer(name='pub', text="[{name}] Elapsed time: {milliseconds:.0f} ms"):
+        with self._timed('pub'):
             n_fwd_ok = sum(1 for i in range(len(trajectories))
                            if params[i][0] > 1e-3 and scores[i] != float('inf'))
             should_reverse = reverse_armed(front_clearance, self.resolution,
@@ -1709,7 +1772,7 @@ class PlanningNode(Node):
             v_nom = max(float(v_allow), self._vx_min, 0.1)
             # A row's way to the target, and the heading it is judged by, go around what
             # is in it: a target past a corner otherwise draws the rows into its inside.
-            band = half_w + ROBOT_CONFIG.safety_radius
+            band = half_w + self._safety_radius
             end_goal_dxys, end_goal_errs = around_obstacles(
                 trajectories[:, -1, :2], [heading_of_pose7(t[-1]) for t in trajectories],
                 end_goal_dxys, end_goal_errs, scores, target, ESDF_map >= band, self.origin,
@@ -1765,6 +1828,8 @@ class PlanningNode(Node):
                 'sel_vx': round(sel_vx, 3),
                 'sel_omega': round(sel_omega, 3),
                 'follow': follow,
+                'ms': {**self._step_ms,
+                       'step': round((time.perf_counter() - self._step_t0) * 1e3, 1)},
             })))
 
             self.publish_selected_path(trajectories, [sel], depth_msg.header)

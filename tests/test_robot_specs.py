@@ -12,6 +12,22 @@ def test_no_file_is_the_type_default(tmp_path):
     assert with_measured_camera(GO2_CONFIG, tmp_path / 'absent.json') is GO2_CONFIG
 
 
+def test_the_rig_file_sets_the_safety_margin(tmp_path):
+    path = tmp_path / 'camera_offset.json'
+    path.write_text(json.dumps({'safety_radius': 0.25}))
+    assert with_measured_camera(GO2_CONFIG, path).safety_radius == 0.25
+    path.write_text(json.dumps({'safety_radius': 9.0}))
+    assert with_measured_camera(GO2_CONFIG, path).safety_radius == GO2_CONFIG.safety_radius
+
+
+def test_a_stale_or_out_of_range_margin_is_the_types():
+    use = robot_specs.safety_radius_in_use
+    assert use(0.3, True, 0.2) == 0.3
+    assert use(0.3, False, 0.2) == 0.2
+    assert use(9.0, True, 0.2) == 0.2
+    assert use(float('nan'), True, 0.2) == 0.2
+
+
 def test_a_measurement_moves_the_camera_and_nothing_else(tmp_path):
     path = tmp_path / 'camera_offset.json'
     path.write_text(json.dumps({'forward_m': 0.31, 'left_m': -0.04, 'residual_m': 0.01}))

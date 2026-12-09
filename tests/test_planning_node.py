@@ -684,11 +684,11 @@ def test_the_report_names_where_the_hits_are():
     assert PlanningNode._hits_report([], n) == 'body_hits=0/%d' % n
 
 
-def _sync_callback_src():
+def _plan_frame_src():
     src = open(os.path.join(os.path.dirname(__file__), '..', 'tinynav', 'core',
                             'planning_node.py')).read()
     return next(n for n in ast.walk(ast.parse(src)) if isinstance(n, ast.FunctionDef)
-                and n.name == 'sync_callback')
+                and n.name == '_plan_frame')
 
 
 def test_the_all_collision_branch_publishes_nothing():
@@ -696,7 +696,7 @@ def test_the_all_collision_branch_publishes_nothing():
     is already on an obstacle cell and every trajectory is inf whichever way it
     points. There is no direction in the scores, so an escape there would be
     blind -- and a reverse row published from it was dead code."""
-    fn = _sync_callback_src()
+    fn = _plan_frame_src()
     allcoll = next(n for n in ast.walk(fn) if isinstance(n, ast.If)
                    and isinstance(n.test, ast.Call)
                    and getattr(n.test.func, 'id', None) == 'all')
@@ -717,6 +717,7 @@ class _Grid:
         self.origin, self.resolution = origin, resolution
         self._traj_dt, self.route_terminal_band = 0.1, 0.5
         self._collision_fp = planning_node.ROBOT_CONFIG.collision_footprint()
+        self._safety_radius = planning_node.ROBOT_CONFIG.safety_radius
 
 
 _SHAPE, _RES, _ORIGIN = (160, 160), 0.05, np.array([-3.0, -3.0])
@@ -1372,3 +1373,18 @@ def test_the_provider_declares_what_the_planner_reads():
         assert FOOTPRINT_SCALE_IN_USE_TOPIC.format(d) not in topics
     # The plugin's range is this one (plugins/footprint/scales.py).
     assert FOOTPRINT_SCALE_RANGE == (0.5, 1.0)
+
+
+def test_a_g1_turns_to_a_heading_led_by_its_own_carry_and_no_bursts():
+    """pilot's lookat_turn reads these where pilot-nav.json declares them: every model
+    as it ran (13 deg, bursts, aimed 5 deg past), a g1 7 deg, none, aimed at the
+    heading itself (8038, 2026-11-25 and 2026-11-27)."""
+    from tinynav.core import robot_specs
+    from tinynav.core.robot_specs import G1_CONFIG, RobotConfig
+
+    def turn(c):
+        return c.face_turn_lead_deg, c.face_turn_pulses, c.face_turn_overshoot_deg
+    assert turn(RobotConfig) == (13.0, True, 5.0)
+    for name in ('go2', 'go2w', 'as2', 'as2w', 'b2', 'b2w'):
+        assert turn(getattr(robot_specs, f'{name.upper()}_CONFIG')) == (13.0, True, 5.0), name
+    assert turn(G1_CONFIG) == (7.0, False, 0.0)
