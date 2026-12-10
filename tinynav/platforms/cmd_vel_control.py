@@ -9,6 +9,7 @@ from scipy.spatial.transform import Rotation as R
 import numpy as np
 import logging
 import time
+from tinynav.core.log_time import log_config
 from tinynav.core.robot_specs import ROBOT_CONFIG
 
 # Module-level logger for cases where self.get_logger() is not available
@@ -241,11 +242,7 @@ class CmdVelControlNode(Node):
 def main(args=None):
     rclpy.init(args=args)
     
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s - %(filename)s:%(lineno)s - %(message)s",
-        datefmt="%Y-%m-%d %H:%M:%S"
-    )
+    log_config()
     
     node = CmdVelControlNode()
     try:
