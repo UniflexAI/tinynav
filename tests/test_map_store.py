@@ -1,16 +1,13 @@
 import os
 import shelve
-import subprocess
-import sys
 import tempfile
 from pathlib import Path
 
 import numpy as np
+import pytest
 
-from tinynav.core.build_map_node import DEPTH_SCALE, TinyNavDB
-from tool.slim_map import half_descriptors
+from tinynav.core.build_map_node import TinyNavDB
 
-TOOL = os.path.join(os.path.dirname(__file__), '..', 'tool', 'slim_map.py')
 
 
 def _looper_depth(rng, shape=(48, 64)):
@@ -19,12 +16,6 @@ def _looper_depth(rng, shape=(48, 64)):
     mm = rng.integers(0, 20000, size=shape).astype(np.uint16)
     mm[0, :3] = np.iinfo(np.uint16).max
     return mm.astype(np.float32) / 1000.0
-
-
-def _superpoint(rng, n=32):
-    descps = rng.standard_normal((1, n, 256)).astype(np.float16).astype(np.float32)
-    return {'kpts': rng.random((1, n, 2), dtype=np.float32) * 100, 'descps': descps,
-            'scores': rng.random((1, n), dtype=np.float32), 'mask': np.ones((1, n, 1), dtype=bool)}
 
 
 def _round_trip(depth):
@@ -61,111 +52,39 @@ def test_unusable_depth_is_stored_as_none():
     np.testing.assert_allclose(decoded, expected, atol=1e-6)
 
 
-def test_db_stores_the_descriptor_dtype_returned_by_the_model():
+def test_descriptors_are_stored_as_fp16():
+    values = np.array([0.5, -0.25], dtype=np.float32)
     with tempfile.TemporaryDirectory() as directory:
         db = TinyNavDB(directory, save_rgb=False)
-        values = np.array([0.5, -0.25], dtype=np.float32)
         for key, dtype in enumerate((np.float32, np.float16)):
-            db.set_entry(key, features={'descps': values.astype(dtype)})
+            db.set_entry(key, features={'descps': values.astype(dtype), 'scores': values})
         db.close()
         with shelve.open(os.path.join(directory, 'features'), flag='r') as raw:
-            for key, dtype in enumerate((np.float32, np.float16)):
-                descps = raw[str(key)]['descps']
-                assert descps.dtype == dtype
-                np.testing.assert_array_equal(descps, values)
+            for key in range(2):
+                assert raw[str(key)]['descps'].dtype == np.float16
+                np.testing.assert_array_equal(raw[str(key)]['descps'], values)
+                assert raw[str(key)]['scores'].dtype == np.float32
 
 
-def test_descriptors_exact_in_fp16_are_halved():
-    features = _superpoint(np.random.default_rng(3))
-    half = half_descriptors(features)
-    assert half['descps'].dtype == np.float16
-    assert np.array_equal(half['descps'].astype(np.float32), features['descps'])
-    assert all(half[k] is features[k] for k in ('kpts', 'scores', 'mask'))
-
-
-def test_descriptors_not_exact_in_fp16_stay_float32():
-    features = _superpoint(np.random.default_rng(4))
-    features['descps'] = features['descps'] + np.float32(1e-6)
-    assert half_descriptors(features) is features
-
-
-def test_halved_descriptors_are_left_alone():
-    half = half_descriptors(_superpoint(np.random.default_rng(5)))
-    assert half_descriptors(half) is half
-
-
-def _write_old_map(map_dir, rng, n=5):
-    np.save(os.path.join(map_dir, 'poses.npy'), {}, allow_pickle=True)
-    depths, features = {}, {}
-    with shelve.open(os.path.join(map_dir, 'depths')) as d, shelve.open(os.path.join(map_dir, 'features')) as f, \
-            shelve.open(os.path.join(map_dir, 'embeddings')) as e:
-        for i in range(n):
-            key = str(1000 + i)
-            depths[key] = d[key] = _looper_depth(rng)
-            features[key] = f[key] = {**_superpoint(rng), 'flexglue_v0_1': {
-                'features': rng.standard_normal((1, 8, 4, 4)).astype(np.float16), 'image_size': (64, 48)}}
-            e[key] = rng.standard_normal(8).astype(np.float32)
-    return depths, features
-
-
-def _slim(map_dir, *args):
-    return subprocess.run([sys.executable, TOOL, map_dir, *args], check=True, capture_output=True, text=True).stdout
-
-
-def test_slim_map_rewrites_a_map_and_keeps_what_it_holds():
-    with tempfile.TemporaryDirectory() as map_dir:
-        depths, features = _write_old_map(map_dir, np.random.default_rng(6))
-        before = {f: os.path.getmtime(os.path.join(map_dir, f)) for f in os.listdir(map_dir)}
-
-        _slim(map_dir, '--dry-run')
-        assert {f: os.path.getmtime(os.path.join(map_dir, f)) for f in os.listdir(map_dir)} == before
-
-        _slim(map_dir)
-        assert sorted(os.listdir(map_dir)) == sorted(before), 'files were added or left behind'
-        with shelve.open(os.path.join(map_dir, 'depths'), flag='r') as d:
-            assert sorted(d.keys()) == sorted(depths)
-            for key, depth in depths.items():
-                assert d[key].dtype == np.uint16
-                assert np.array_equal(d[key].astype(np.float32) / DEPTH_SCALE, depth)
-        with shelve.open(os.path.join(map_dir, 'features'), flag='r') as f:
-            for key, original in features.items():
-                stored = f[key]
-                assert stored['descps'].dtype == np.float16
-                assert np.array_equal(stored['descps'].astype(np.float32), original['descps'])
-                for k in ('kpts', 'scores', 'mask'):
-                    assert np.array_equal(stored[k], original[k])
-                assert np.array_equal(stored['flexglue_v0_1']['features'], original['flexglue_v0_1']['features'])
-        written = {f: os.path.getmtime(os.path.join(map_dir, f)) for f in os.listdir(map_dir)}
-
-        assert '0/5 entries to re-encode' in _slim(map_dir)
-        assert {f: os.path.getmtime(os.path.join(map_dir, f)) for f in os.listdir(map_dir)} == written
-
-
-def test_discard_patch_tokens_survives_reopening():
+def test_float32_depth_of_an_older_map_is_refused():
     with tempfile.TemporaryDirectory() as directory:
-        path = Path(directory)
-        tokens = np.ones((2, 4), dtype=np.float32)
-        writer = TinyNavDB(directory)
-        writer.set_entry(1, patch_tokens=tokens)
-        writer.close()
+        with shelve.open(os.path.join(directory, 'depths')) as raw:
+            raw['1'] = np.ones((4, 4), dtype=np.float32)
+        db = TinyNavDB(directory, is_scratch=False)
+        try:
+            db.set_entry(1, embedding=np.ones(1), features={})
+            with pytest.raises(ValueError, match='rebuild the map'):
+                db.get_depth_embedding_features_images(1)
+        finally:
+            db.close()
+
+
+def test_a_reader_has_no_patch_tokens():
+    with tempfile.TemporaryDirectory() as directory:
         reader = TinyNavDB(directory, is_scratch=False)
-        np.testing.assert_array_equal(reader.patch_tokens[1], tokens)
-        unrelated = path / 'patch_tokens.notes'
-        unrelated.touch()
-        assert reader.discard_patch_tokens() > 0
-        assert reader.discard_patch_tokens() == 0
+        assert reader.patch_tokens is None
         reader.close()
-        reopened = TinyNavDB(directory, is_scratch=False)
-        assert 1 not in reopened.patch_tokens
-        assert reopened.patch_tokens.keys() == []
-        reopened.close()
-        assert list(path.glob('patch_tokens*')) == [unrelated]
-        backfill = TinyNavDB(directory, is_scratch=False)
-        backfill.set_entry(2, patch_tokens=tokens)
-        backfill.close()
-        reader = TinyNavDB(directory, is_scratch=False)
-        np.testing.assert_array_equal(reader.patch_tokens[2], tokens)
-        reader.close()
+        assert not list(Path(directory).glob('patch_tokens*'))
 
 
 def test_a_map_built_without_rgb_has_no_rgb_video():

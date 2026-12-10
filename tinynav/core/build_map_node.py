@@ -294,17 +294,13 @@ def generate_occupancy_map(poses, db, K, baseline, resolution = 0.1, step = 100,
     return grid_type, global_origin, x_y_plane_image, sdf_map
 
 class IntKeyShelf:
-    def __init__(self, filename, *, defer_create=False):
-        self._pending_path = filename if defer_create else None
-        self.db = shelve.Shelf({}) if defer_create else shelve.open(filename)  # noqa: SIM115 - owned until close()
+    def __init__(self, filename):
+        self.db = shelve.open(filename)  # noqa: SIM115 - owned until close()
 
     def __getitem__(self, key: int):
         return self.db[str(key)]
 
     def __setitem__(self, key: int, value):
-        if self._pending_path is not None:
-            self.db = shelve.open(self._pending_path)
-            self._pending_path = None
         self.db[str(key)] = value
 
     def __delitem__(self, key: int):
@@ -373,7 +369,9 @@ class OdomPoseRecorder:
 
 
 class TinyNavDB:
-    """Keyframe storage. Depth is exposed in metres and descriptors retain their dtype."""
+    """Keyframe storage: depth as uint16 mm (read back as float32 metres), SuperPoint
+    descriptors as FP16. Maps built before either are not read; rebuild them.
+    A reader (is_scratch=False) does not open patch_tokens: only the build uses them."""
 
     def __init__(self, map_save_path:str, is_scratch:bool = True, save_rgb:bool = True):
         self.map_save_path = map_save_path
@@ -401,8 +399,7 @@ class TinyNavDB:
         self.embeddings = IntKeyShelf(f"{map_save_path}/embeddings")
         self.semantic_embeddings = IntKeyShelf(f"{map_save_path}/semantic_embeddings")
         self.vlad_descriptors = IntKeyShelf(f"{map_save_path}/vlad_descriptors")
-        self.patch_tokens = IntKeyShelf(f"{map_save_path}/patch_tokens",
-                                        defer_create=not is_scratch and not self._patch_token_files())
+        self.patch_tokens = IntKeyShelf(f"{map_save_path}/patch_tokens") if is_scratch else None
         self.depths = IntKeyShelf(f"{map_save_path}/depths")
         self.metadata = shelve.open(f"{map_save_path}/metadata")  # noqa: SIM115 - owned until close()
 
@@ -412,14 +409,16 @@ class TinyNavDB:
         if rgb_image is not None and self.rgb_video_db is not None:
             self.rgb_video_db.write(key, rgb_image)
         if depth is not None:
-            # Non-finite, <= 0 and beyond 65.535 m would wrap in the uint16 cast.
+            # <= 0 and beyond 65.535 m would wrap in the uint16 cast (NaN and inf fail the range too).
             mm = np.rint(np.asarray(depth, dtype=np.float64) * float(DEPTH_SCALE))
-            self.depths[key] = np.where(np.isfinite(mm) & (mm > 0) & (mm <= _DEPTH_MAX_MM), mm, 0).astype(np.uint16)
+            self.depths[key] = np.where((mm > 0) & (mm <= _DEPTH_MAX_MM), mm, 0).astype(np.uint16)
         if embedding is not None:
             self.embeddings[key] = embedding
         if semantic_embedding is not None:
             self.semantic_embeddings[key] = semantic_embedding
         if features is not None:
+            if "descps" in features:
+                features = {**features, "descps": np.asarray(features["descps"], dtype=np.float16)}
             self.features[key] = features
         if vlad_descriptor is not None:
             self.vlad_descriptors[key] = vlad_descriptor
@@ -438,7 +437,10 @@ class TinyNavDB:
                 return None
             return self.infra1_video_db.read(key_int)
 
-        return self.depths[key].astype(np.float32) / DEPTH_SCALE, self.embeddings[key], self.features[key], rgb_loader, infra1_loader
+        depth = self.depths[key]
+        if depth.dtype != np.uint16:
+            raise ValueError(f"{self.map_save_path}: depth is {depth.dtype}, not uint16 mm; rebuild the map")
+        return depth.astype(np.float32) / DEPTH_SCALE, self.embeddings[key], self.features[key], rgb_loader, infra1_loader
 
     def get_embedding(self, key:int):
         return self.embeddings[key]
@@ -455,28 +457,13 @@ class TinyNavDB:
     def set_vlad_centres(self, centres: np.ndarray):
         self.metadata["vlad_centres"] = centres
 
-    def _patch_token_files(self):
-        # dbm backends use either one file or a set of sidecars for a shelf.
-        base = os.path.join(self.map_save_path, "patch_tokens")
-        return [base + suffix for suffix in ("", ".db", ".dat", ".dir", ".bak", ".pag")
-                if os.path.isfile(base + suffix)]
-
-    def discard_patch_tokens(self) -> int:
-        """Close the token shelf and remove its files. Return the bytes freed."""
-        self.patch_tokens.close()
-        freed = 0
-        for path in self._patch_token_files():
-            freed += os.path.getsize(path)
-            os.remove(path)
-        self.patch_tokens = IntKeyShelf(f"{self.map_save_path}/patch_tokens", defer_create=True)
-        return freed
-
     def close(self):
         self.features.close()
         self.embeddings.close()
         self.semantic_embeddings.close()
         self.vlad_descriptors.close()
-        self.patch_tokens.close()
+        if self.patch_tokens is not None:
+            self.patch_tokens.close()
         self.depths.close()
         self.metadata.close()
         self.infra1_video_db.close()
@@ -1007,8 +994,12 @@ class BuildMapNode(Node):
             occupancy_step,
             stage_timer=self.stage_timer,
         )
-        freed = occupancy_db.discard_patch_tokens()
         occupancy_db.close()
+        # VLAD is built; nothing reads the tokens again. Deleting keys would not shrink the file.
+        freed = 0
+        for path in glob.glob(f"{self.map_save_path}/patch_tokens*"):
+            freed += os.path.getsize(path)
+            os.remove(path)
         self.get_logger().info(f"patch_tokens dropped: {freed / 2**20:.0f} MB")
         with self.stage_timer.timed("occupancy_save_files"):
             occupancy_meta = np.array([occupancy_origin[0], occupancy_origin[1], occupancy_origin[2], occupancy_resolution], dtype=np.float32)
