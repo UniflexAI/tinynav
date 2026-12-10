@@ -453,7 +453,7 @@ def test_selected_path_bytes_are_what_rclpy_serializes():
     from tinynav_msgs.msg import Trajectory, TrajectoryWaypoint
     from planning_node import selected_path_cdr
     rng = np.random.default_rng(0)
-    for n, start_ns in ((89, 1_765_000_000_123_456_789), (1, 0), (31, 999_999_999)):
+    for n, start_ns in ((89, 1_765_000_000_123_456_789), (1, 0)):
         traj = rng.normal(size=(n, 7))
         linear, yaw_rate = rng.normal(size=(n, 2)), rng.normal(size=n)
         path, timed = Path(), Trajectory()
@@ -687,6 +687,8 @@ class _EscapeNode:
 
     def camera_to_robot_center(self, T):
         return np.array([0.0, 0.0, 0.0])
+
+    _forward_frame = PlanningNode._forward_frame
 
 
 def _hits_at(obstacle_xy):

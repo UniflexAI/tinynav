@@ -291,7 +291,13 @@ def admit_reverse(scores, params, should_reverse):
     return scores
 
 
+#: The occupancy grid's per-frame rule: decay, then the hits, clipped. Free floors at
+#: -0.1, not -0.2: a voxel seen free is occupied on its second hit instead of its third.
+GRID_DECAY, GRID_FREE_FLOOR, GRID_CEIL = 0.99, -0.1, 0.2
+
 _WORLD_CDR = struct.pack('<I', 6) + b'world\0'
+_POSE = struct.Struct('<7d')
+_TWIST = struct.Struct('<6d')
 
 
 class _Cdr(bytearray):
@@ -313,9 +319,9 @@ class _Cdr(bytearray):
         self._align(4)
         self.extend(_WORLD_CDR)
 
-    def f64(self, *v):
+    def doubles(self, packer, v):
         self._align(8)
-        self.extend(struct.pack(f'<{len(v)}d', *v))
+        self.extend(packer.pack(*v))
 
 
 def selected_path_cdr(trajectory, start_ns, linear, yaw_rate):
@@ -328,14 +334,15 @@ def selected_path_cdr(trajectory, start_ns, linear, yaw_rate):
     timed.stamp(start_ns)
     path.u32(len(trajectory))
     timed.u32(len(trajectory))
-    for j, pose in enumerate(trajectory.tolist()):
+    for j, (pose, (vx, vy), wz) in enumerate(zip(trajectory.tolist(), linear.tolist(),
+                                                 yaw_rate.tolist())):
         ns = start_ns + j * SAMPLE_PERIOD_NS
         path.stamp(ns)
         path.world()
-        path.f64(*pose)
+        path.doubles(_POSE, pose)
         timed.stamp(ns)
-        timed.f64(*pose)
-        timed.f64(float(linear[j, 0]), float(linear[j, 1]), 0.0, 0.0, 0.0, float(yaw_rate[j]))
+        timed.doubles(_POSE, pose)
+        timed.doubles(_TWIST, (vx, vy, 0.0, 0.0, 0.0, wz))
     return bytes(path), bytes(timed)
 
 
@@ -1009,6 +1016,7 @@ class PlanningNode(Node):
         #: corridor opens past REVERSE_EXIT_M. It was lost in merge `3a69dbc`, whose
         #: subject says it brings in #247's reverse gate.
         self.reverse_engaged = False
+        self._last_hits = None   # this frame's raycast, for the predicted clearance
         # One: planning takes the newest depth frame. It measured no shorter wait than two
         # (pilot's docs/obstacle-latency.md); kept by the operator's choice.
         latest_depth_only = QoSProfile(
@@ -1413,6 +1421,14 @@ class PlanningNode(Node):
         """World control-center position derived from camera pose T_cam->world."""
         return T[:3, 3] - T[:3, :3] @ ROBOT_CONFIG.cam_offset_3d
 
+    def _forward_frame(self, T):
+        """(control centre xy, unit forward, unit left) on the floor: body +z projected."""
+        center = self.camera_to_robot_center(T)
+        fwd = T[:3, :3] @ np.array([0.0, 0.0, 1.0])
+        n = np.hypot(fwd[0], fwd[1])
+        f = fwd[:2] / n if n > 1e-6 else np.array([1.0, 0.0])
+        return center[:2], f, np.array([-f[1], f[0]])
+
     def _footprint_hits(self, T, obstacle_mask):
         """Which footprint samples are standing on obstacle cells, as body-frame
         (forward, left) offsets. Sampled on the same lattice
@@ -1460,11 +1476,10 @@ class PlanningNode(Node):
         The face and the corridor are the collision footprint's: the speed schedule and
         the reverse gate read this, and both have to agree with what the rows are
         checked against."""
-        center = self.camera_to_robot_center(T)
-        fwd = T[:3, :3] @ np.array([0.0, 0.0, 1.0])
-        n = (fwd[0] ** 2 + fwd[1] ** 2) ** 0.5
-        fx, fy = (fwd[0] / n, fwd[1] / n) if n > 1e-6 else (1.0, 0.0)
-        lx, ly = -fy, fx
+        center, f, left = self._forward_frame(T)
+        # Plain floats: numpy scalars are several times slower in this loop.
+        (cx, cy), (fx, fy), (lx, ly) = center.tolist(), f.tolist(), left.tolist()
+        ox, oy = float(self.origin[0]), float(self.origin[1])
         fl, _, hw = self._collision_fp
         rows, cols = obstacle_mask.shape
         steps = int(max_dist / self.resolution) + 1
@@ -1472,8 +1487,8 @@ class PlanningNode(Node):
             d_from_face = step * self.resolution
             d_from_center = fl + d_from_face
             for w in (-hw, 0.0, hw):
-                xi = int((center[0] + fx * d_from_center + lx * w - self.origin[0]) / self.resolution) - offset[0]
-                yi = int((center[1] + fy * d_from_center + ly * w - self.origin[1]) / self.resolution) - offset[1]
+                xi = int((cx + fx * d_from_center + lx * w - ox) / self.resolution) - offset[0]
+                yi = int((cy + fy * d_from_center + ly * w - oy) / self.resolution) - offset[1]
                 if 0 <= xi < rows and 0 <= yi < cols and obstacle_mask[xi, yi]:
                     return d_from_face
         return max_dist + 1.0
@@ -1483,16 +1498,12 @@ class PlanningNode(Node):
         a voxel seen free reads occupied on its second hit, and this lets the speed
         schedule slow on the first. Only the scanned corridor is rebuilt; with no voxel
         there crossing the threshold it is `front_clearance` itself."""
-        hits = getattr(self, '_last_hits', None)
+        hits = self._last_hits
         if hits is None:
             return front_clearance
-        center = self.camera_to_robot_center(T)
-        fwd = T[:3, :3] @ np.array([0.0, 0.0, 1.0])
-        n = np.hypot(fwd[0], fwd[1])
-        f = fwd[:2] / n if n > 1e-6 else np.array([1.0, 0.0])
-        left = np.array([-f[1], f[0]])
+        center, f, left = self._forward_frame(T)
         fl, _, hw = self._collision_fp
-        ends = [center[:2] + f * (fl + d) + left * w
+        ends = [center + f * (fl + d) + left * w
                 for d in (0.0, self._clear_scan_m) for w in (-hw, hw)]
         pad = self.obstacle_config.dilation_cells + 1
         lo = np.floor((np.min(ends, axis=0) - self.origin[:2]) / self.resolution).astype(int) - pad
@@ -1503,7 +1514,7 @@ class PlanningNode(Node):
             return front_clearance
         window = (slice(lo[0], hi[0]), slice(lo[1], hi[1]))
         now = self.occupancy_grid[window]
-        then = np.minimum(now * 0.99 + hits[window], 0.2)
+        then = np.clip(now * GRID_DECAY + hits[window], GRID_FREE_FLOOR, GRID_CEIL)
         thr = self.obstacle_config.occ_threshold
         if not np.any((now <= thr) & (then > thr)):
             return front_clearance
@@ -1512,7 +1523,8 @@ class PlanningNode(Node):
             then, origin, self.resolution, robot_z=T[2, 3], config=self.obstacle_config,
             climb_region=None if climb_region is None else climb_region[window],
             step_m=self._climb_step_m)
-        return self._front_obstacle_dist(T, mask, max_dist=self._clear_scan_m, offset=lo)
+        return self._front_obstacle_dist(T, mask, max_dist=self._clear_scan_m,
+                                         offset=(int(lo[0]), int(lo[1])))
 
     def publish_obstacle_mask(self, mask, stamp):
         msg = OccupancyGrid()
@@ -1540,7 +1552,7 @@ class PlanningNode(Node):
             new_origin = new_center - np.array(self.grid_shape) * self.resolution / 2
             self.occupancy_grid, self.origin = roll_occupancy_grid(self.occupancy_grid, self.origin, new_origin, self.resolution)
         new_occ = run_raycasting_loopy(depth, T, self.grid_shape, fx, fy, cx, cy, self.origin, self.step, self.resolution)
-        self.occupancy_grid *= 0.99
+        self.occupancy_grid *= GRID_DECAY
         # The camera cannot see under the body, so no ray ever clears those cells;
         # decay them faster, but not to zero at once, so a real obstacle there still reads.
         # "Under the body" is the collision footprint: with footprint_scale < 1 the robot
@@ -1555,9 +1567,7 @@ class PlanningNode(Node):
             self.occupancy_grid[under] *= self._footprint_decay
         self.occupancy_grid += new_occ
         self._last_hits = new_occ
-        # Free floors at -0.1, not -0.2: a voxel seen free is occupied on its second
-        # hit instead of its third, ~200 ms sooner for someone stepping into view.
-        self.occupancy_grid = np.clip(self.occupancy_grid, -0.1, 0.2)
+        self.occupancy_grid = np.clip(self.occupancy_grid, GRID_FREE_FLOOR, GRID_CEIL)
 
     def build_obstacle_and_esdf(self, T):
         climb_region = self._climb_region(self.origin, self.resolution,
