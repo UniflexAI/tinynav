@@ -113,6 +113,49 @@ def mask_self(depth, config):
     return depth
 
 
+#: The floor is fitted to the depth's lower FLOOR_FIT_ROWS of the image, 0.3-3 m away,
+#: every FLOOR_FIT_STRIDE-th pixel: points within FLOOR_FIT_TOL_M of a plane are on it,
+#: and it is the floor when FLOOR_FIT_MIN_SHARE of the points are and its normal is
+#: within acos(FLOOR_FIT_MIN_UP) of the camera's down axis. FLOOR_FIT_ITERS planes are
+#: tried, each scored on the same FLOOR_FIT_SCORED points.
+FLOOR_FIT_ROWS, FLOOR_FIT_STRIDE, FLOOR_FIT_TOL_M = 0.4, 4, 0.03
+FLOOR_FIT_MIN_SHARE, FLOOR_FIT_MIN_UP, FLOOR_FIT_ITERS, FLOOR_FIT_SCORED = 0.3, 0.8, 100, 1000
+
+
+def fit_floor(depth, fx, fy, cx, cy, rng):
+    """(n, d) of the floor the camera sees in this frame, in camera axes, n toward the
+    camera (n.p + d is a point's height over it); None when no plane under the camera
+    holds enough of the lower image (a wall close ahead, stairs, too few depth points)."""
+    h, w = depth.shape
+    v, u = np.mgrid[int(h * (1 - FLOOR_FIT_ROWS)):h:FLOOR_FIT_STRIDE, 0:w:FLOOR_FIT_STRIDE]
+    z = depth[v, u]
+    m = np.isfinite(z) & (z > 0.3) & (z < 3.0)
+    if m.sum() < 300:
+        return None
+    p = np.stack([(u[m] - cx) / fx * z[m], (v[m] - cy) / fy * z[m], z[m]], 1)
+    # All hypotheses at once, each scored on the same subsample.
+    a, b, c = (p[rng.integers(0, len(p), FLOOR_FIT_ITERS)] for _ in range(3))
+    n = np.cross(b - a, c - a)
+    norm = np.linalg.norm(n, axis=1)
+    ok = norm > 1e-9
+    n = n[ok] / norm[ok, None]
+    d = -(n * a[ok]).sum(1)
+    sub = p[rng.integers(0, len(p), min(len(p), FLOOR_FIT_SCORED))]
+    share = (np.abs(sub @ n.T + d) < FLOOR_FIT_TOL_M).mean(0)
+    if not len(share) or share.max() < FLOOR_FIT_MIN_SHARE:
+        return None
+    i = int(share.argmax())
+    on = p[np.abs(p @ n[i] + d[i]) < FLOOR_FIT_TOL_M]
+    c0 = on.mean(0)
+    n = np.linalg.svd(on - c0, full_matrices=False)[2][2]
+    d = -n @ c0
+    if d < 0:
+        n, d = -n, -d
+    if -n[1] < FLOOR_FIT_MIN_UP:                       # camera y is down: the floor's normal points up, -y
+        return None
+    return n, d
+
+
 @njit(cache=True)
 def generate_trajectory_library_3d(
     num_samples=15, duration=3.0, dt=0.1,
@@ -1058,6 +1101,7 @@ class PlanningNode(Node):
 
         self.origin = np.array(self.grid_shape) * self.resolution / -2.
         self.step = 4
+        self._floor_rng = np.random.default_rng(0)
         # The library's dt, and the spacing of the stamped waypoints published.
         self._traj_dt = SAMPLE_PERIOD_NS / NANOSECONDS_PER_SECOND
 
@@ -1552,7 +1596,12 @@ class PlanningNode(Node):
             new_center = target_center
             new_origin = new_center - np.array(self.grid_shape) * self.resolution / 2
             self.occupancy_grid, self.origin = roll_occupancy_grid(self.occupancy_grid, self.origin, new_origin, self.resolution)
-        new_occ = run_raycasting_loopy(depth, T, self.grid_shape, fx, fy, cx, cy, self.origin, self.step, self.resolution)
+        # Floor hits are judged on the floor this frame's depth shows, not the one the
+        # camera's height assumes: a depth that reads the floor tilted lifts it into the band.
+        floor = fit_floor(depth, fx, fy, cx, cy, self._floor_rng)
+        plane = None if floor is None else np.array([*floor[0], floor[1], FLOOR_CLEARANCE_M])
+        new_occ = run_raycasting_loopy(depth, T, self.grid_shape, fx, fy, cx, cy, self.origin, self.step, self.resolution,
+                                       False, plane)
         self.occupancy_grid *= GRID_DECAY
         # The camera cannot see under the body, so no ray ever clears those cells;
         # decay them faster, but not to zero at once, so a real obstacle there still reads.

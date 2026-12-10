@@ -139,11 +139,17 @@ def lru_cache_numpy(maxsize=128, **lru_kwargs):
 
 
 @njit(cache=True)
-def run_raycasting_loopy(depth_image, T_cam_to_world, grid_shape, fx, fy, cx, cy, origin, step, resolution, filter_ground = False):
+def run_raycasting_loopy(depth_image, T_cam_to_world, grid_shape, fx, fy, cx, cy, origin, step, resolution, filter_ground = False,
+                         ground_plane = None):
     """
     A "C-style" version of run_raycasting that uses explicit loops instead of
     NumPy vector operations, designed for optimal Numba performance.
     Reference: https://numba.readthedocs.io/en/stable/user/performance-tips.html#loops
+
+    `ground_plane`: (nx, ny, nz, d, clearance), the frame's floor in camera axes with n
+    toward the camera, so n.p + d is a point's height over it. A hit within `clearance`
+    of it, above or below, still clears its ray but is not marked occupied: below it is
+    kept, for a low platform taken as the floor still has the foot of its face.
     """
     occupancy_grid = np.zeros(grid_shape)
     depth_height, depth_width = depth_image.shape
@@ -212,6 +218,9 @@ def run_raycasting_loopy(depth_image, T_cam_to_world, grid_shape, fx, fy, cx, cy
                 0 <= end_voxel_y < grid_shape_y and
                 0 <= end_voxel_z < grid_shape_z):
                 if filter_ground and is_ground:
+                    pass
+                elif ground_plane is not None and abs(ground_plane[0] * px + ground_plane[1] * py + ground_plane[2] * pz
+                                                      + ground_plane[3]) < ground_plane[4]:
                     pass
                 else:
                     occupancy_grid[end_voxel_x, end_voxel_y, end_voxel_z] += 0.2

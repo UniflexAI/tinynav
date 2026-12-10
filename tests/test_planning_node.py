@@ -23,7 +23,8 @@ from planning_node import (run_raycasting_loopy, build_route_fields, score_traje
                            reverse_armed, REVERSE_ENTER_M, REVERSE_EXIT_M,
                            generate_trajectory_library_3d, heading_of_pose7, angle_between,
                            route_left_at, around_obstacles, route_blocked_ahead,
-                           build_obstacle_map)
+                           build_obstacle_map, fit_floor)
+from robot_specs import FLOOR_CLEARANCE_M
 from tinynav.tinynav_cpp_bind import run_raycasting_cpp
 
 @njit
@@ -159,6 +160,33 @@ def test_run_raycasting_comparison():
         if not vectorized_vs_cpp:
             print_diffs(py_occupancy_grid, cpp_occupancy_grid, "Vectorized", "C++")
         assert False, "Implementations do not match."
+
+def _floor_and_box(h=0.7):
+    """Depth of a level camera `h` over the floor, a 0.2 m box face 1 m ahead; camera axes."""
+    fx = fy = 300.0; cx, cy = 272.0, 320.0
+    v, u = np.mgrid[0:640, 0:544].astype(np.float64)
+    xn, yn = (u - cx) / fx, (v - cy) / fy
+    depth = np.where(yn > 1e-6, h / np.maximum(yn, 1e-6), 0.0)
+    depth[(np.abs(xn) < 0.2) & (yn > h - 0.2) & (yn < h)] = 1.0     # the face at z = 1 m, y from h - 0.2 to h
+    depth[depth > 6] = 0
+    return depth.astype(np.float32), fx, fy, cx, cy
+
+
+def test_hits_on_the_frame_s_own_floor_are_not_occupied_and_a_box_on_it_is():
+    depth, fx, fy, cx, cy = _floor_and_box()
+    n, d = fit_floor(depth, fx, fy, cx, cy, np.random.default_rng(0))
+    assert abs(d - 0.7) < 0.01 and n[1] < -0.99
+    res, origin, shape = 0.05, np.array([-2.0, -0.5, 0.0]), (80, 30, 80)
+    plane = np.array([*n, d, FLOOR_CLEARANCE_M])
+    y = origin[1] + (np.arange(shape[1]) + 0.5) * res               # camera y of each voxel layer (down)
+    floor_layers = y > 0.7 - FLOOR_CLEARANCE_M + res / 2
+    box_layers = (y > 0.55) & (y < 0.7 - FLOOR_CLEARANCE_M)
+    args = (depth, np.eye(4), shape, fx, fy, cx, cy, origin, 4, res)
+    plain, kept = run_raycasting_loopy(*args), run_raycasting_loopy(*args, False, plane)
+    assert (plain[:, floor_layers] > 0).sum() > 100                  # the floor is hit without the plane
+    assert (kept[:, floor_layers] > 0).sum() == 0
+    assert (kept[:, box_layers] > 0).sum() == (plain[:, box_layers] > 0).sum() > 0
+
 
 def test_build_route_fields_no_route():
     path_dist_map, remaining_map, _, has_route = build_route_fields(
