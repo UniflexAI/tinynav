@@ -10,7 +10,7 @@ import lz4.frame
 import numpy as np
 import pytest
 
-from tinynav.core.build_map_node import DEPTH_LZ4, TinyNavDB, decode_depth
+from tinynav.core.build_map_node import TinyNavDB
 
 
 
@@ -20,19 +20,6 @@ def _looper_depth(rng, shape=(48, 64)):
     mm = rng.integers(0, 20000, size=shape).astype(np.uint16)
     mm[0, :3] = np.iinfo(np.uint16).max
     return mm.astype(np.float32) / 1000.0
-
-
-def _round_trip(depth):
-    """(what TinyNavDB stores for `depth`, what it reads back)."""
-    with tempfile.TemporaryDirectory() as directory:
-        db = TinyNavDB(directory, save_rgb=False)
-        try:
-            db.set_entry(1, depth=depth, embedding=np.ones(1), features={})
-            stored = db.depths[1]
-            restored, *_ = db.get_depth_embedding_features_images(1)
-        finally:
-            db.close()
-    return stored, restored
 
 
 def _colmap_depth(map_dir, key):
@@ -54,34 +41,36 @@ def _colmap_depth(map_dir, key):
     return seen[0]
 
 
-def test_depth_is_stored_lz4_packed_and_every_reader_gets_it_back_bit_identical():
-    depth = _looper_depth(np.random.default_rng(0))
+def _round_trip(depth):
+    """What TinyNavDB stores for `depth` reads back as: (through the getter, in the COLMAP export)."""
     with tempfile.TemporaryDirectory() as directory:
         db = TinyNavDB(directory, save_rgb=False)
         try:
             db.set_entry(1, depth=depth, embedding=np.ones(1), features={})
-            stored = db.depths[1]
-            readers = [db.get_depth_embedding_features_images(1)[0], decode_depth(stored, directory)]
+            restored, *_ = db.get_depth_embedding_features_images(1)
         finally:
             db.close()
-        readers.append(_colmap_depth(directory, 1))
-    assert stored['codec'] == DEPTH_LZ4 and stored['shape'] == depth.shape
-    for decoded in readers:
+        return restored, _colmap_depth(directory, 1)
+
+
+def test_depth_on_a_mm_grid_comes_back_bit_identical():
+    depth = _looper_depth(np.random.default_rng(0))
+    for decoded in _round_trip(depth):
         assert decoded.dtype == np.float32
         assert np.array_equal(decoded, depth)
 
 
 def test_other_depth_within_half_a_millimetre():
     depth = np.random.default_rng(1).uniform(0.2, 30.0, size=(48, 64)).astype(np.float32)
-    _, decoded = _round_trip(depth)
-    assert np.abs(decoded - depth).max() <= 0.0005 + 1e-6
+    for decoded in _round_trip(depth):
+        assert np.abs(decoded - depth).max() <= 0.0005 + 1e-6
 
 
 def test_unusable_depth_is_stored_as_none():
     depth = np.array([[np.nan, np.inf, -np.inf], [0.0, -1.0, 70.0], [65.535, 65.536, 1.0]], dtype=np.float32)
-    _, decoded = _round_trip(depth)
     expected = np.array([[0, 0, 0], [0, 0, 0], [65.535, 0, 1.0]], dtype=np.float32)
-    np.testing.assert_allclose(decoded, expected, atol=1e-6)
+    for decoded in _round_trip(depth):
+        np.testing.assert_allclose(decoded, expected, atol=1e-6)
 
 
 def test_descriptors_are_stored_as_fp16():
@@ -99,8 +88,8 @@ def test_descriptors_are_stored_as_fp16():
 
 
 def _pack_as_273(depth):
-    """What #273's encoder (TinyNavDB.pack_depth on hitomi/nav-tuning) stores, the robots'
-    maps' format."""
+    """What #273's encoder (TinyNavDB.pack_depth on hitomi/nav-tuning) stores: the depth of
+    the maps on our robots."""
     mm = np.rint(np.asarray(depth, dtype=np.float64) * 1000.0)
     mm = np.where(np.isfinite(mm) & (mm > 0) & (mm <= np.iinfo(np.uint16).max), mm, 0)
     mm = mm.astype(np.uint16)
@@ -127,22 +116,8 @@ def test_stored_bytes_are_those_of_the_robots_maps():
                 assert ours[str(key)] == theirs[str(key)], key
 
 
-def test_plain_uint16_depth_reads_as_metres():
-    depth = _looper_depth(np.random.default_rng(3))
-    with tempfile.TemporaryDirectory() as directory:
-        with shelve.open(os.path.join(directory, 'depths')) as raw:
-            raw['1'] = np.rint(depth.astype(np.float64) * 1000).astype(np.uint16)
-        db = TinyNavDB(directory, is_scratch=False)
-        try:
-            db.set_entry(1, embedding=np.ones(1), features={})
-            decoded, *_ = db.get_depth_embedding_features_images(1)
-        finally:
-            db.close()
-        assert np.array_equal(decoded, depth)
-        assert np.array_equal(_colmap_depth(directory, 1), depth)
-
-
-def test_without_lz4_a_writer_refuses_and_only_plain_uint16_reads(monkeypatch):
+def test_without_lz4_plain_uint16_reads_and_writers_and_packed_reads_name_lz4(monkeypatch):
+    """Plain uint16 mm, as main + #272 stored it, reads with or without lz4."""
     depth = _looper_depth(np.random.default_rng(4))
     with tempfile.TemporaryDirectory() as directory:
         db = TinyNavDB(directory, save_rgb=False)
@@ -161,6 +136,7 @@ def test_without_lz4_a_writer_refuses_and_only_plain_uint16_reads(monkeypatch):
                 db.get_depth_embedding_features_images(1)
         finally:
             db.close()
+        assert np.array_equal(_colmap_depth(directory, 2), depth)
 
 
 def test_float32_depth_of_an_older_map_is_refused():
