@@ -22,7 +22,8 @@ from planning_node import (run_raycasting_loopy, build_route_fields, score_traje
                            footprint_lattice, footprint_cells, PlanningNode, ROBOT_CONFIG,
                            reverse_armed, REVERSE_ENTER_M, REVERSE_EXIT_M,
                            generate_trajectory_library_3d, heading_of_pose7, angle_between,
-                           route_left_at, around_obstacles, route_blocked_ahead)
+                           route_left_at, around_obstacles, route_blocked_ahead,
+                           build_obstacle_map)
 from tinynav.tinynav_cpp_bind import run_raycasting_cpp
 
 @njit
@@ -1263,6 +1264,40 @@ def test_at_0_8_the_front_clearance_is_from_the_scaled_face(monkeypatch):
     _planning_sees(monkeypatch, 0.8)
     assert abs(_front_clearance(ahead) - (full + 0.2 * 0.42)) <= 0.05
     assert _front_clearance(beside) > 1.0, 'the corridor is still the body width'
+
+
+def _predicted_clearance(hit):
+    """The shipped `_predicted_front_clearance` beside `_front_obstacle_dist`, for a robot
+    at the origin facing +x, a column 0.72 m ahead seen free (-0.1) and `hit` added to it
+    this frame. Returns (seen, predicted)."""
+    from robot_specs import ObstacleConfig
+
+    class Node(_EscapeNode):
+        _front_obstacle_dist = PlanningNode._front_obstacle_dist
+        _predicted_front_clearance = PlanningNode._predicted_front_clearance
+
+    node = Node()
+    node.obstacle_config, node._clear_scan_m, node._climb_step_m = ObstacleConfig(), 1.0, 0.3
+    cfg = node.obstacle_config
+    nz = int(np.ceil((cfg.robot_z_top - cfg.robot_z_bottom) / node.resolution))
+    node.origin = np.array([-2.0, -2.0, cfg.robot_z_bottom])
+    node.occupancy_grid = np.zeros((120, 120, nz))
+    node._last_hits = np.zeros_like(node.occupancy_grid)
+    xi, yi = int((0.72 + 2.0) / node.resolution), int(2.0 / node.resolution)
+    node.occupancy_grid[xi, yi] = -0.1 + hit
+    node._last_hits[xi, yi] = hit
+    T = np.eye(4)
+    T[:3, :3] = np.array([[0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
+    mask = build_obstacle_map(node.occupancy_grid, node.origin, node.resolution, 0.0, cfg)
+    seen = node._front_obstacle_dist(T, mask, max_dist=1.0)
+    return seen, node._predicted_front_clearance(T, None, seen)
+
+
+def test_a_first_hit_on_a_seen_free_column_slows_before_it_is_an_obstacle():
+    seen, predicted = _predicted_clearance(0.1)
+    assert seen > 1.0 and abs(predicted - 0.30) <= 0.05
+    seen, predicted = _predicted_clearance(0.0)
+    assert seen > 1.0 and predicted == seen
 
 
 def test_at_0_8_an_obstacle_on_the_body_edge_no_longer_vetoes_standing(monkeypatch):

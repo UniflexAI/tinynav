@@ -1454,7 +1454,7 @@ class PlanningNode(Node):
         return (f'body_hits={len(hits)}/{n_samples} at {where}'
                 + (' ...' if len(hits) > 8 else ''))
 
-    def _front_obstacle_dist(self, T, obstacle_mask, max_dist=0.5):
+    def _front_obstacle_dist(self, T, obstacle_mask, max_dist=0.5, offset=(0, 0)):
         """Distance from the robot's front face to the nearest obstacle in the forward corridor.
         Scans start at the front face so the returned value matches physical clearance.
         The face and the corridor are the collision footprint's: the speed schedule and
@@ -1472,11 +1472,47 @@ class PlanningNode(Node):
             d_from_face = step * self.resolution
             d_from_center = fl + d_from_face
             for w in (-hw, 0.0, hw):
-                xi = int((center[0] + fx * d_from_center + lx * w - self.origin[0]) / self.resolution)
-                yi = int((center[1] + fy * d_from_center + ly * w - self.origin[1]) / self.resolution)
+                xi = int((center[0] + fx * d_from_center + lx * w - self.origin[0]) / self.resolution) - offset[0]
+                yi = int((center[1] + fy * d_from_center + ly * w - self.origin[1]) / self.resolution) - offset[1]
                 if 0 <= xi < rows and 0 <= yi < cols and obstacle_mask[xi, yi]:
                     return d_from_face
         return max_dist + 1.0
+
+    def _predicted_front_clearance(self, T, climb_region, front_clearance):
+        """Forward clearance on the grid as it will be if this frame's hits repeat once:
+        a voxel seen free reads occupied on its second hit, and this lets the speed
+        schedule slow on the first. Only the scanned corridor is rebuilt; with no voxel
+        there crossing the threshold it is `front_clearance` itself."""
+        hits = getattr(self, '_last_hits', None)
+        if hits is None:
+            return front_clearance
+        center = self.camera_to_robot_center(T)
+        fwd = T[:3, :3] @ np.array([0.0, 0.0, 1.0])
+        n = np.hypot(fwd[0], fwd[1])
+        f = fwd[:2] / n if n > 1e-6 else np.array([1.0, 0.0])
+        left = np.array([-f[1], f[0]])
+        fl, _, hw = self._collision_fp
+        ends = [center[:2] + f * (fl + d) + left * w
+                for d in (0.0, self._clear_scan_m) for w in (-hw, hw)]
+        pad = self.obstacle_config.dilation_cells + 1
+        lo = np.floor((np.min(ends, axis=0) - self.origin[:2]) / self.resolution).astype(int) - pad
+        hi = np.ceil((np.max(ends, axis=0) - self.origin[:2]) / self.resolution).astype(int) + pad + 1
+        lo = np.maximum(lo, 0)
+        hi = np.minimum(hi, self.occupancy_grid.shape[:2])
+        if np.any(hi <= lo):
+            return front_clearance
+        window = (slice(lo[0], hi[0]), slice(lo[1], hi[1]))
+        now = self.occupancy_grid[window]
+        then = np.minimum(now * 0.99 + hits[window], 0.2)
+        thr = self.obstacle_config.occ_threshold
+        if not np.any((now <= thr) & (then > thr)):
+            return front_clearance
+        origin = self.origin + np.array([lo[0], lo[1], 0]) * self.resolution
+        mask = build_obstacle_map(
+            then, origin, self.resolution, robot_z=T[2, 3], config=self.obstacle_config,
+            climb_region=None if climb_region is None else climb_region[window],
+            step_m=self._climb_step_m)
+        return self._front_obstacle_dist(T, mask, max_dist=self._clear_scan_m, offset=lo)
 
     def publish_obstacle_mask(self, mask, stamp):
         msg = OccupancyGrid()
@@ -1518,6 +1554,7 @@ class PlanningNode(Node):
                                     fwd[:2] / n, *self._collision_fp)
             self.occupancy_grid[under] *= self._footprint_decay
         self.occupancy_grid += new_occ
+        self._last_hits = new_occ
         # Free floors at -0.1, not -0.2: a voxel seen free is occupied on its second
         # hit instead of its third, ~200 ms sooner for someone stepping into view.
         self.occupancy_grid = np.clip(self.occupancy_grid, -0.1, 0.2)
@@ -1641,8 +1678,12 @@ class PlanningNode(Node):
             init_q = np.array([odom_msg.pose.pose.orientation.x, odom_msg.pose.pose.orientation.y, odom_msg.pose.pose.orientation.z, odom_msg.pose.pose.orientation.w])
             # Forward clearance drives both the peak-speed schedule and the reverse gate.
             front_clearance = self._front_obstacle_dist(T, obstacle_mask, max_dist=self._clear_scan_m)
+            # Only the speed reads the prediction: wrong, it costs a slower frame; the
+            # rows and the reverse gate keep the grid as seen.
+            front_pred = self._predicted_front_clearance(T, climb_region, front_clearance)
             v_open = self._open_target_speed()
-            v_allow = self._speed_from_clearance(front_clearance, abs(float(self.last_param[0])), v_open)
+            v_allow = self._speed_from_clearance(min(front_clearance, front_pred),
+                                                 abs(float(self.last_param[0])), v_open)
             # The library exists only to pick a trajectory toward a goal, so without
             # one there is nothing to generate or score. The occupancy grid, the ESDF
             # and the speed cap above are maintained either way.
@@ -1808,6 +1849,7 @@ class PlanningNode(Node):
             self.gate_pub.publish(String(data=json.dumps({
                 'should_reverse': bool(should_reverse),
                 'front_clr': round(float(front_clearance), 3),
+                'front_pred': round(float(front_pred), 3),
                 'fwd_ok': int(n_fwd_ok),
                 'turn_ok': int(sum(1 for i in _finite if abs(params[i][0]) <= 1e-3)),
                 'rev_ok': int(sum(1 for i in _finite if params[i][0] < 0.0)),
