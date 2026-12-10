@@ -1692,9 +1692,10 @@ class PlanningNode(Node):
             # Only the speed reads the prediction: wrong, it costs a slower frame; the
             # rows and the reverse gate keep the grid as seen.
             front_pred = self._predicted_front_clearance(T, climb_region, front_clearance)
-            v_open = self._open_target_speed()
-            v_allow = self._speed_from_clearance(min(front_clearance, front_pred),
-                                                 abs(float(self.last_param[0])), v_open)
+            v_open, v_prev = self._open_target_speed(), abs(float(self.last_param[0]))
+            v_allow = self._speed_from_clearance(min(front_clearance, front_pred), v_prev, v_open)
+            v_seen = (v_allow if front_pred >= front_clearance
+                      else self._speed_from_clearance(front_clearance, v_prev, v_open))
             # The library exists only to pick a trajectory toward a goal, so without
             # one there is nothing to generate or score. The occupancy grid, the ESDF
             # and the speed cap above are maintained either way.
@@ -1861,6 +1862,8 @@ class PlanningNode(Node):
                 'should_reverse': bool(should_reverse),
                 'front_clr': round(float(front_clearance), 3),
                 'front_pred': round(float(front_pred), 3),
+                'v_allow': round(v_allow, 3),
+                'v_seen': round(v_seen, 3),
                 'fwd_ok': int(n_fwd_ok),
                 'turn_ok': int(sum(1 for i in _finite if abs(params[i][0]) <= 1e-3)),
                 'rev_ok': int(sum(1 for i in _finite if params[i][0] < 0.0)),
