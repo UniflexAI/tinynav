@@ -10,6 +10,7 @@ and a reverse gate. With no route available it falls back to distance-to-goal.
 
 import heapq
 import json
+import struct
 import time
 import array
 from functools import partial
@@ -29,11 +30,10 @@ from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, HistoryPolicy, ReliabilityPolicy
 from sensor_msgs.msg import Image, CameraInfo, PointCloud
 from nav_msgs.msg import Path, Odometry, OccupancyGrid
-from geometry_msgs.msg import PoseStamped
 from std_msgs.msg import Bool, Header, Float32, String
 from cv_bridge import CvBridge
 from codetiming import Timer
-from tinynav_msgs.msg import Trajectory, TrajectoryWaypoint
+from tinynav_msgs.msg import Trajectory
 from tinynav.core.math_utils import rotvec_to_matrix, quat_to_matrix, matrix_to_quat, msg2np, wrap_angle
 from tinynav.core.func import run_raycasting_loopy
 from tinynav.core.trajectory_timing import NANOSECONDS_PER_SECOND, SAMPLE_PERIOD_NS, stamp_ns
@@ -289,6 +289,54 @@ def admit_reverse(scores, params, should_reverse):
     else:
         scores[careful] = 0.0
     return scores
+
+
+_WORLD_CDR = struct.pack('<I', 6) + b'world\0'
+
+
+class _Cdr(bytearray):
+    """Little-endian CDR, as rclpy serializes; alignment counts from after the
+    4-byte encapsulation header the buffer starts with."""
+
+    def _align(self, n):
+        self.extend(bytes(-(len(self) - 4) % n))
+
+    def u32(self, v):
+        self._align(4)
+        self.extend(struct.pack('<I', v))
+
+    def stamp(self, ns):
+        self._align(4)
+        self.extend(struct.pack('<iI', *divmod(ns, NANOSECONDS_PER_SECOND)))
+
+    def world(self):
+        self._align(4)
+        self.extend(_WORLD_CDR)
+
+    def f64(self, *v):
+        self._align(8)
+        self.extend(struct.pack(f'<{len(v)}d', *v))
+
+
+def selected_path_cdr(trajectory, start_ns, linear, yaw_rate):
+    """(Path, Trajectory) as serialized bytes: ~90 PoseStamped and waypoints built as
+    message objects took about a third of a planning frame."""
+    path, timed = _Cdr(b'\x00\x01\x00\x00'), _Cdr(b'\x00\x01\x00\x00')
+    for c in (path, timed):
+        c.stamp(start_ns)
+        c.world()
+    timed.stamp(start_ns)
+    path.u32(len(trajectory))
+    timed.u32(len(trajectory))
+    for j, pose in enumerate(trajectory.tolist()):
+        ns = start_ns + j * SAMPLE_PERIOD_NS
+        path.stamp(ns)
+        path.world()
+        path.f64(*pose)
+        timed.stamp(ns)
+        timed.f64(*pose)
+        timed.f64(float(linear[j, 0]), float(linear[j, 1]), 0.0, 0.0, 0.0, float(yaw_rate[j]))
+    return bytes(path), bytes(timed)
 
 
 @njit(cache=True)
@@ -1322,39 +1370,14 @@ class PlanningNode(Node):
         velocity the trajectory itself moves at from it to the next (zero at the end).
         cmd_vel_control reads the stamps for its lookahead, its trajectory tracker the
         velocities."""
-        start_ns = stamp_ns(header.stamp)
-        path = Path()
-        path.header.stamp = header.stamp
-        path.header.frame_id = "world"
-        timed = Trajectory()
-        timed.header = path.header
-        timed.activation_stamp = header.stamp
         dt = self._traj_dt
         headings = np.array([heading_of_pose7(t) for t in trajectory])
         linear = np.zeros((len(trajectory), 2))
         yaw_rate = np.zeros(len(trajectory))
         linear[:-1] = np.diff(trajectory[:, :2], axis=0) / dt
         yaw_rate[:-1] = np.arctan2(np.sin(np.diff(headings)), np.cos(np.diff(headings))) / dt
-        for j, (x, y, z, qx, qy, qz, qw) in enumerate(trajectory):
-            pose = PoseStamped()
-            pose.header.frame_id = "world"
-            pose.header.stamp.sec, pose.header.stamp.nanosec = divmod(
-                start_ns + j * SAMPLE_PERIOD_NS, NANOSECONDS_PER_SECOND)
-            pose.pose.position.x = float(x)
-            pose.pose.position.y = float(y)
-            pose.pose.position.z = float(z)
-            pose.pose.orientation.x = float(qx)
-            pose.pose.orientation.y = float(qy)
-            pose.pose.orientation.z = float(qz)
-            pose.pose.orientation.w = float(qw)
-            path.poses.append(pose)
-            waypoint = TrajectoryWaypoint()
-            waypoint.stamp = pose.header.stamp
-            waypoint.pose = pose.pose
-            waypoint.velocity.linear.x = float(linear[j, 0])
-            waypoint.velocity.linear.y = float(linear[j, 1])
-            waypoint.velocity.angular.z = float(yaw_rate[j])
-            timed.waypoints.append(waypoint)
+        path, timed = selected_path_cdr(np.asarray(trajectory, dtype=np.float64),
+                                        stamp_ns(header.stamp), linear, yaw_rate)
         self.path_pub.publish(path)
         self.trajectory_pub.publish(timed)
 

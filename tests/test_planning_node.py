@@ -403,10 +403,15 @@ def _publish_path_recorder():
     """A PlanningNode with only what publish_selected_path touches, via __new__ so none of
     __init__'s model/map loading runs. Returns the node, the Paths and the Trajectories."""
     from planning_node import PlanningNode
+    from nav_msgs.msg import Path
+    from rclpy.serialization import deserialize_message
+    from tinynav_msgs.msg import Trajectory
     node = PlanningNode.__new__(PlanningNode)
     sent, timed = [], []
-    node.path_pub = type('P', (), {'publish': lambda _s, m: sent.append(m)})()
-    node.trajectory_pub = type('P', (), {'publish': lambda _s, m: timed.append(m)})()
+    node.path_pub = type('P', (), {'publish': lambda _s, m: sent.append(
+        deserialize_message(m, Path))})()
+    node.trajectory_pub = type('P', (), {'publish': lambda _s, m: timed.append(
+        deserialize_message(m, Trajectory))})()
     node._traj_dt = 0.1
     return node, sent, timed
 
@@ -436,6 +441,43 @@ def test_published_waypoints_are_stamped_a_step_apart():
     # 0.1 m a 0.1 s step is 1 m/s along world +x, and the last waypoint is a stop.
     assert np.isclose(w[0].velocity.linear.x, 1.0) and np.isclose(w[0].velocity.linear.y, 0.0)
     assert w[-1].velocity.linear.x == 0.0
+
+
+def test_selected_path_bytes_are_what_rclpy_serializes():
+    # The bytes are hand-written CDR: they must decode to the messages the old
+    # object-by-object build made, for any stamp and an arbitrary trajectory.
+    from geometry_msgs.msg import PoseStamped
+    from nav_msgs.msg import Path
+    from rclpy.serialization import deserialize_message, serialize_message
+    from tinynav_msgs.msg import Trajectory, TrajectoryWaypoint
+    from planning_node import selected_path_cdr
+    rng = np.random.default_rng(0)
+    for n, start_ns in ((89, 1_765_000_000_123_456_789), (1, 0), (31, 999_999_999)):
+        traj = rng.normal(size=(n, 7))
+        linear, yaw_rate = rng.normal(size=(n, 2)), rng.normal(size=n)
+        path, timed = Path(), Trajectory()
+        path.header.stamp.sec, path.header.stamp.nanosec = divmod(start_ns, 10 ** 9)
+        path.header.frame_id = 'world'
+        timed.header = path.header
+        timed.activation_stamp = path.header.stamp
+        for j, (x, y, z, qx, qy, qz, qw) in enumerate(traj):
+            pose = PoseStamped()
+            pose.header.frame_id = 'world'
+            pose.header.stamp.sec, pose.header.stamp.nanosec = divmod(
+                start_ns + j * 100_000_000, 10 ** 9)
+            p, o = pose.pose.position, pose.pose.orientation
+            p.x, p.y, p.z = float(x), float(y), float(z)
+            o.x, o.y, o.z, o.w = float(qx), float(qy), float(qz), float(qw)
+            path.poses.append(pose)
+            w = TrajectoryWaypoint(stamp=pose.header.stamp, pose=pose.pose)
+            w.velocity.linear.x, w.velocity.linear.y = float(linear[j, 0]), float(linear[j, 1])
+            w.velocity.angular.z = float(yaw_rate[j])
+            timed.waypoints.append(w)
+        got = selected_path_cdr(traj, start_ns, linear, yaw_rate)
+        # Padding bytes are left uninitialized by rclpy, so equal length and fields.
+        assert [len(b) for b in got] == [len(serialize_message(m)) for m in (path, timed)]
+        assert deserialize_message(got[0], Path) == path
+        assert deserialize_message(got[1], Trajectory) == timed
 
 
 def test_published_path_preserves_direction_of_travel():
