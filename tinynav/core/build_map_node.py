@@ -74,11 +74,12 @@ def _lz4_frame():
 
 def decode_depth(stored, map_path) -> np.ndarray:
     """A stored depth, lz4-packed or plain uint16 mm, as float32 metres."""
-    if isinstance(stored, dict) and stored.get('codec') == DEPTH_LZ4:
+    if isinstance(stored, dict):
+        if stored.get('codec') != DEPTH_LZ4:
+            raise ValueError(f"{map_path}: depth codec {stored.get('codec')!r} is not {DEPTH_LZ4!r}")
         stored = np.frombuffer(_lz4_frame().decompress(stored['data']), np.uint16).reshape(stored['shape'])
-    dtype = getattr(stored, 'dtype', type(stored).__name__)
-    if dtype != np.uint16:
-        raise ValueError(f"{map_path}: depth is {dtype}, not uint16 mm; rebuild the map")
+    elif stored.dtype != np.uint16:
+        raise ValueError(f"{map_path}: depth is {stored.dtype}, not uint16 mm; rebuild the map")
     return stored.astype(np.float32) / DEPTH_SCALE
 
 

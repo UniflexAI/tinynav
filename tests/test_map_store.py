@@ -10,7 +10,7 @@ import lz4.frame
 import numpy as np
 import pytest
 
-from tinynav.core.build_map_node import TinyNavDB
+from tinynav.core.build_map_node import TinyNavDB, decode_depth
 
 
 
@@ -96,12 +96,18 @@ def _pack_as_273(depth):
     return {'codec': 'u16mm-lz4', 'shape': mm.shape, 'data': lz4.frame.compress(np.ascontiguousarray(mm))}
 
 
+#: A depth and what #273's encoder stored for it (hitomi/nav-tuning at bd39029c).
+_TINY = np.array([[np.nan, np.inf, -1.0, 0.0, 0.0004], [0.0015, 1.0, 9.9995, 65.535, 70.0]], dtype=np.float32)
+_TINY_BY_273 = {'codec': 'u16mm-lz4', 'shape': (2, 5), 'data': bytes.fromhex(
+    '04224d1868401400000000000000a30f00000015000100a00200e8031027ffff000000000000')}
+
+
 def test_stored_bytes_are_those_of_the_robots_maps():
     rng = np.random.default_rng(2)
     realsense = rng.uniform(0.2, 30.0, size=(544, 640)).astype(np.float32)
     realsense[::7, ::5] = 0.0
     realsense[1, :4] = [np.nan, np.inf, -1.0, 70.0]
-    depths = [_looper_depth(rng, (544, 640)), realsense, np.asfortranarray(realsense)]
+    depths = [_looper_depth(rng, (544, 640)), realsense, np.asfortranarray(realsense), _TINY]
     with tempfile.TemporaryDirectory() as directory:
         db = TinyNavDB(directory, save_rgb=False)
         for key, depth in enumerate(depths):
@@ -114,6 +120,10 @@ def test_stored_bytes_are_those_of_the_robots_maps():
                 dbm.open(os.path.join(directory, 'reference'), 'r') as theirs:
             for key in range(len(depths)):
                 assert ours[str(key)] == theirs[str(key)], key
+        with shelve.open(os.path.join(directory, 'depths'), 'r') as raw:
+            assert raw[str(len(depths) - 1)] == _TINY_BY_273
+    expected = np.float32([[0, 0, 0, 0, 0], [2, 1000, 10000, 65535, 0]]) / np.float32(1000)
+    assert np.array_equal(decode_depth(_TINY_BY_273, 'tiny'), expected)
 
 
 def test_without_lz4_plain_uint16_reads_and_writers_and_packed_reads_name_lz4(monkeypatch):
@@ -152,6 +162,8 @@ def test_float32_depth_of_an_older_map_is_refused():
             db.close()
         with pytest.raises(ValueError, match='rebuild the map'):
             _colmap_depth(directory, 1)
+    with pytest.raises(ValueError, match="codec 'other'"):
+        decode_depth({'codec': 'other'}, directory)
 
 
 def test_a_reader_has_no_patch_tokens():
