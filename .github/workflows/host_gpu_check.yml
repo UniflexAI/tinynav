@@ -1,0 +1,71 @@
+name: Host GPU Check
+
+# docker/host-gpu holds the scripts for the HOST_GPU=1 build of the root Dockerfile.
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - docker/host-gpu/**
+      - .github/workflows/host_gpu_check.yml
+  pull_request:
+    branches: [ main ]
+    paths:
+      - docker/host-gpu/**
+      - .github/workflows/host_gpu_check.yml
+  workflow_dispatch:
+    inputs:
+      build_arm64:
+        description: Also build the HOST_GPU=1 image for arm64 through emulation (slow, about 2-4 hours)
+        type: boolean
+        default: false
+
+jobs:
+  check:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+
+      - name: Script tests
+        run: python3 -m unittest discover -s docker/host-gpu -p 'test_*.py'
+
+      - name: Shell scripts
+        run: |
+          for f in docker/host-gpu/*.sh; do bash -n "$f"; done
+          shellcheck -S warning docker/host-gpu/*.sh
+
+  build-arm64:
+    if: github.event_name == 'workflow_dispatch' && inputs.build_arm64
+    needs: check
+    runs-on: ubuntu-22.04
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          lfs: true
+
+      - uses: docker/setup-qemu-action@v3
+
+      - uses: docker/setup-buildx-action@v4
+
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: Dockerfile
+          platforms: linux/arm64
+          build-args: |
+            HOST_GPU=1
+            BASE=ros:humble
+            WITH_APP=0
+            HOST_ARCH=aarch64
+            HOST_GPU_CUDA=12.6
+          load: true
+          tags: tinynav:host-gpu-check
+
+      - name: Imports without a GPU (TensorRT itself needs a Jetson)
+        run: |
+          docker run --rm --platform linux/arm64 -e TINYNAV_SKIP_GPU_CHECK=1 tinynav:host-gpu-check \
+            bash -lc 'source /opt/ros/humble/setup.bash && python -c "import gtsam, cv2, numpy, rclpy; print(\"ok\")"'
