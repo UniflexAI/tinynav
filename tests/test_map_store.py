@@ -1,12 +1,16 @@
+import dbm
 import os
 import shelve
+import sys
 import tempfile
 from pathlib import Path
+from unittest import mock
 
+import lz4.frame
 import numpy as np
 import pytest
 
-from tinynav.core.build_map_node import TinyNavDB
+from tinynav.core.build_map_node import DEPTH_LZ4, TinyNavDB, decode_depth
 
 
 
@@ -31,12 +35,40 @@ def _round_trip(depth):
     return stored, restored
 
 
-def test_depth_on_a_mm_grid_comes_back_bit_identical():
+def _colmap_depth(map_dir, key):
+    """The depth tool/convert_to_colmap_format.py builds its point cloud from."""
+    with mock.patch.object(sys, 'path', [str(Path(__file__).parents[1] / 'tool'), *sys.path]):
+        from convert_to_colmap_format import TinynavToColmapConverter
+    np.save(f'{map_dir}/poses.npy', {key: np.eye(4)}, allow_pickle=True)
+    for name, value in (('intrinsics', np.eye(3)), ('rgb_camera_intrinsics', np.eye(3)),
+                        ('baseline', 0.05), ('T_rgb_to_infra1', np.eye(4))):
+        np.save(f'{map_dir}/{name}.npy', value)
+    converter = TinynavToColmapConverter(map_dir, f'{map_dir}/colmap')
+    seen = []
+    converter._depth_to_points3d = lambda depth, *_: seen.append(depth) or []
+    try:
+        converter._generate_points3d_from_depth([(0, key, 'image', np.eye(4), np.eye(4))], None, None)
+    finally:
+        converter.depths.close()
+        converter.rgb_images.close()
+    return seen[0]
+
+
+def test_depth_is_stored_lz4_packed_and_every_reader_gets_it_back_bit_identical():
     depth = _looper_depth(np.random.default_rng(0))
-    stored, decoded = _round_trip(depth)
-    assert stored.dtype == np.uint16 and stored.nbytes * 2 == depth.nbytes
-    assert decoded.dtype == np.float32
-    assert np.array_equal(decoded, depth)
+    with tempfile.TemporaryDirectory() as directory:
+        db = TinyNavDB(directory, save_rgb=False)
+        try:
+            db.set_entry(1, depth=depth, embedding=np.ones(1), features={})
+            stored = db.depths[1]
+            readers = [db.get_depth_embedding_features_images(1)[0], decode_depth(stored, directory)]
+        finally:
+            db.close()
+        readers.append(_colmap_depth(directory, 1))
+    assert stored['codec'] == DEPTH_LZ4 and stored['shape'] == depth.shape
+    for decoded in readers:
+        assert decoded.dtype == np.float32
+        assert np.array_equal(decoded, depth)
 
 
 def test_other_depth_within_half_a_millimetre():
@@ -66,6 +98,71 @@ def test_descriptors_are_stored_as_fp16():
                 assert raw[str(key)]['scores'].dtype == np.float32
 
 
+def _pack_as_273(depth):
+    """What #273's encoder (TinyNavDB.pack_depth on hitomi/nav-tuning) stores, the robots'
+    maps' format."""
+    mm = np.rint(np.asarray(depth, dtype=np.float64) * 1000.0)
+    mm = np.where(np.isfinite(mm) & (mm > 0) & (mm <= np.iinfo(np.uint16).max), mm, 0)
+    mm = mm.astype(np.uint16)
+    return {'codec': 'u16mm-lz4', 'shape': mm.shape, 'data': lz4.frame.compress(np.ascontiguousarray(mm))}
+
+
+def test_stored_bytes_are_those_of_the_robots_maps():
+    rng = np.random.default_rng(2)
+    realsense = rng.uniform(0.2, 30.0, size=(544, 640)).astype(np.float32)
+    realsense[::7, ::5] = 0.0
+    realsense[1, :4] = [np.nan, np.inf, -1.0, 70.0]
+    depths = [_looper_depth(rng, (544, 640)), realsense, np.asfortranarray(realsense)]
+    with tempfile.TemporaryDirectory() as directory:
+        db = TinyNavDB(directory, save_rgb=False)
+        for key, depth in enumerate(depths):
+            db.set_entry(key, depth=depth)
+        db.close()
+        with shelve.open(os.path.join(directory, 'reference')) as reference:
+            for key, depth in enumerate(depths):
+                reference[str(key)] = _pack_as_273(depth)
+        with dbm.open(os.path.join(directory, 'depths'), 'r') as ours, \
+                dbm.open(os.path.join(directory, 'reference'), 'r') as theirs:
+            for key in range(len(depths)):
+                assert ours[str(key)] == theirs[str(key)], key
+
+
+def test_plain_uint16_depth_reads_as_metres():
+    depth = _looper_depth(np.random.default_rng(3))
+    with tempfile.TemporaryDirectory() as directory:
+        with shelve.open(os.path.join(directory, 'depths')) as raw:
+            raw['1'] = np.rint(depth.astype(np.float64) * 1000).astype(np.uint16)
+        db = TinyNavDB(directory, is_scratch=False)
+        try:
+            db.set_entry(1, embedding=np.ones(1), features={})
+            decoded, *_ = db.get_depth_embedding_features_images(1)
+        finally:
+            db.close()
+        assert np.array_equal(decoded, depth)
+        assert np.array_equal(_colmap_depth(directory, 1), depth)
+
+
+def test_without_lz4_a_writer_refuses_and_only_plain_uint16_reads(monkeypatch):
+    depth = _looper_depth(np.random.default_rng(4))
+    with tempfile.TemporaryDirectory() as directory:
+        db = TinyNavDB(directory, save_rgb=False)
+        db.set_entry(1, depth=depth, embedding=np.ones(1), features={})
+        db.depths[2] = np.rint(depth.astype(np.float64) * 1000).astype(np.uint16)
+        db.set_entry(2, embedding=np.ones(1), features={})
+        db.close()
+        monkeypatch.setitem(sys.modules, 'lz4', None)
+        monkeypatch.setitem(sys.modules, 'lz4.frame', None)
+        with tempfile.TemporaryDirectory() as empty, pytest.raises(ImportError, match='lz4'):
+            TinyNavDB(empty, save_rgb=False)
+        db = TinyNavDB(directory, is_scratch=False)
+        try:
+            assert np.array_equal(db.get_depth_embedding_features_images(2)[0], depth)
+            with pytest.raises(ImportError, match='lz4'):
+                db.get_depth_embedding_features_images(1)
+        finally:
+            db.close()
+
+
 def test_float32_depth_of_an_older_map_is_refused():
     with tempfile.TemporaryDirectory() as directory:
         with shelve.open(os.path.join(directory, 'depths')) as raw:
@@ -77,6 +174,8 @@ def test_float32_depth_of_an_older_map_is_refused():
                 db.get_depth_embedding_features_images(1)
         finally:
             db.close()
+        with pytest.raises(ValueError, match='rebuild the map'):
+            _colmap_depth(directory, 1)
 
 
 def test_a_reader_has_no_patch_tokens():
@@ -122,7 +221,4 @@ def test_a_map_without_rgb_opens_for_reading():
 
 
 if __name__ == '__main__':
-    for name, fn in list(globals().items()):
-        if name.startswith('test_'):
-            fn()
-            print(f'{name}: ok')
+    raise SystemExit(pytest.main([__file__, '-q']))

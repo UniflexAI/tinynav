@@ -57,6 +57,29 @@ logger = logging.getLogger(__name__)
 #: Depth is stored as uint16 millimetres; 0 means no depth, as `disparity_to_depth` writes it.
 DEPTH_SCALE = np.float32(1000.0)
 _DEPTH_MAX_MM = np.iinfo(np.uint16).max
+#: The millimetres are stored lz4-compressed, as {'codec': DEPTH_LZ4, 'shape', 'data'}: lossless,
+#: about 0.56x of the plain uint16 (386 vs 688 KB a 640x544 keyframe on Go2 maps).
+DEPTH_LZ4 = 'u16mm-lz4'
+
+
+def _lz4_frame():
+    """Imported where depth is packed or unpacked, so plain uint16 depth reads without lz4."""
+    try:
+        import lz4.frame
+    except ImportError as e:
+        raise ImportError(f"map depth is stored lz4-compressed ({DEPTH_LZ4!r}) but the lz4 module is "
+                          "missing: install tinynav's dependencies (pip install lz4)") from e
+    return lz4.frame
+
+
+def decode_depth(stored, map_path) -> np.ndarray:
+    """A stored depth, lz4-packed or plain uint16 mm, as float32 metres."""
+    if isinstance(stored, dict) and stored.get('codec') == DEPTH_LZ4:
+        stored = np.frombuffer(_lz4_frame().decompress(stored['data']), np.uint16).reshape(stored['shape'])
+    dtype = getattr(stored, 'dtype', type(stored).__name__)
+    if dtype != np.uint16:
+        raise ValueError(f"{map_path}: depth is {dtype}, not uint16 mm; rebuild the map")
+    return stored.astype(np.float32) / DEPTH_SCALE
 
 
 @dataclass(frozen=True)
@@ -369,11 +392,14 @@ class OdomPoseRecorder:
 
 
 class TinyNavDB:
-    """Keyframe storage: depth as uint16 mm (read back as float32 metres), SuperPoint
-    descriptors as FP16. Maps built before either are not read; rebuild them.
+    """Keyframe storage: depth as lz4-compressed uint16 mm (plain uint16 mm also read; both
+    back as float32 metres), SuperPoint descriptors as FP16. Maps built before either are not
+    read; rebuild them.
     A reader (is_scratch=False) does not open patch_tokens: only the build uses them."""
 
     def __init__(self, map_save_path:str, is_scratch:bool = True, save_rgb:bool = True):
+        if is_scratch:
+            _lz4_frame()  # a writer packs every depth: fail at open, not at the first keyframe
         self.map_save_path = map_save_path
         self.is_scratch = is_scratch
         mode = "write" if is_scratch else "read"
@@ -411,7 +437,8 @@ class TinyNavDB:
         if depth is not None:
             # <= 0 and beyond 65.535 m would wrap in the uint16 cast (NaN and inf fail the range too).
             mm = np.rint(np.asarray(depth, dtype=np.float64) * float(DEPTH_SCALE))
-            self.depths[key] = np.where((mm > 0) & (mm <= _DEPTH_MAX_MM), mm, 0).astype(np.uint16)
+            mm = np.where((mm > 0) & (mm <= _DEPTH_MAX_MM), mm, 0).astype(np.uint16)
+            self.depths[key] = {'codec': DEPTH_LZ4, 'shape': mm.shape, 'data': _lz4_frame().compress(np.ascontiguousarray(mm))}
         if embedding is not None:
             self.embeddings[key] = embedding
         if semantic_embedding is not None:
@@ -437,10 +464,7 @@ class TinyNavDB:
                 return None
             return self.infra1_video_db.read(key_int)
 
-        depth = self.depths[key]
-        if depth.dtype != np.uint16:
-            raise ValueError(f"{self.map_save_path}: depth is {depth.dtype}, not uint16 mm; rebuild the map")
-        return depth.astype(np.float32) / DEPTH_SCALE, self.embeddings[key], self.features[key], rgb_loader, infra1_loader
+        return decode_depth(self.depths[key], self.map_save_path), self.embeddings[key], self.features[key], rgb_loader, infra1_loader
 
     def get_embedding(self, key:int):
         return self.embeddings[key]

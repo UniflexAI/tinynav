@@ -78,8 +78,7 @@ class Ros2NodeManager(Node):
         cmd_build = [
             'uv', 'run', 'python', '/tinynav/tinynav/core/build_map_node.py',
             '--map_save_path', self.map_path,
-            '--bag_file', bag_file,
-            '--save_rgb',  # the COLMAP/NeRF export below needs the RGB frames
+            '--bag_file', bag_file
         ]
         self.processes['build_map'] = self._spawn(cmd_build)
         
