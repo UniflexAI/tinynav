@@ -1268,10 +1268,10 @@ def test_at_0_8_the_front_clearance_is_from_the_scaled_face(monkeypatch):
     assert _front_clearance(beside) > 1.0, 'the corridor is still the body width'
 
 
-def _predicted_clearance(hit):
+def _predicted_clearance(level, hit):
     """The shipped `_predicted_front_clearance` beside `_front_obstacle_dist`, for a robot
-    at the origin facing +x, a column 0.72 m ahead seen free (-0.1) and `hit` added to it
-    this frame. Returns (seen, predicted)."""
+    at the origin facing +x, a column 0.72 m ahead at `level` after `hit` this frame.
+    Returns (seen, predicted)."""
     from robot_specs import ObstacleConfig
 
     class Node(_EscapeNode):
@@ -1286,7 +1286,7 @@ def _predicted_clearance(hit):
     node.occupancy_grid = np.zeros((120, 120, nz))
     node._last_hits = np.zeros_like(node.occupancy_grid)
     xi, yi = int((0.72 + 2.0) / node.resolution), int(2.0 / node.resolution)
-    node.occupancy_grid[xi, yi] = -0.1 + hit
+    node.occupancy_grid[xi, yi] = level
     node._last_hits[xi, yi] = hit
     T = np.eye(4)
     T[:3, :3] = np.array([[0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
@@ -1295,10 +1295,10 @@ def _predicted_clearance(hit):
     return seen, node._predicted_front_clearance(T, None, seen)
 
 
-def test_a_first_hit_on_a_seen_free_column_slows_before_it_is_an_obstacle():
-    seen, predicted = _predicted_clearance(0.1)
+def test_a_second_hit_on_a_seen_free_column_slows_before_it_is_an_obstacle():
+    seen, predicted = _predicted_clearance(0.0, 0.1)    # -0.2, then two hits
     assert seen > 1.0 and abs(predicted - 0.30) <= 0.05
-    seen, predicted = _predicted_clearance(0.0)
+    seen, predicted = _predicted_clearance(-0.1, 0.1)   # the first hit: two to go
     assert seen > 1.0 and predicted == seen
 
 

@@ -292,8 +292,9 @@ def admit_reverse(scores, params, should_reverse):
 
 
 #: The occupancy grid's per-frame rule: decay, then the hits, clipped. Free floors at
-#: -0.1, not -0.2: a voxel seen free is occupied on its second hit instead of its third.
-GRID_DECAY, GRID_FREE_FLOOR, GRID_CEIL = 0.99, -0.1, 0.2
+#: -0.2, not -0.1: a voxel seen free is occupied on its third hit, and a moving person's
+#: trail peaks at half the value, so it fades twice as fast where no ray clears it.
+GRID_DECAY, GRID_FREE_FLOOR, GRID_CEIL = 0.99, -0.2, 0.2
 
 _WORLD_CDR = struct.pack('<I', 6) + b'world\0'
 _POSE = struct.Struct('<7d')
@@ -1495,8 +1496,8 @@ class PlanningNode(Node):
 
     def _predicted_front_clearance(self, T, climb_region, front_clearance):
         """Forward clearance on the grid as it will be if this frame's hits repeat once:
-        a voxel seen free reads occupied on its second hit, and this lets the speed
-        schedule slow on the first. Only the scanned corridor is rebuilt; with no voxel
+        a voxel seen free reads occupied on its third hit, and this lets the speed
+        schedule slow on the second. Only the scanned corridor is rebuilt; with no voxel
         there crossing the threshold it is `front_clearance` itself."""
         hits = self._last_hits
         if hits is None:
