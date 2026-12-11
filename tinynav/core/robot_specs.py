@@ -4,9 +4,6 @@ import os
 import sys
 import numpy as np
 from dataclasses import dataclass, field, replace
-from typing import Optional
-
-from tinynav.core.trajectory_timing import ReverseDeadband
 
 
 @dataclass
@@ -134,24 +131,7 @@ class RobotConfig:
     #: the way forward is this short (m), and stays armed until it opens past the exit.
     reverse_enter_m: float = 0.10
     reverse_exit_m: float = 0.15
-    #: The full reverse row's speed (planning_node.REVERSE_SPEED), m/s, and the cap
-    #: cmd_vel_control puts on any reverse.
-    max_reverse_vel: float = 0.30
-    #: How far one reverse may go (m), from odometry; None is no limit. Set, it also
-    #: turns on the reverse distance guard in cmd_vel_control.
-    max_reverse_distance: Optional[float] = None
-    #: The chassis's reverse dead band, when calibrated (r1_reverse_deadband).
-    reverse_deadband: Optional[ReverseDeadband] = None
     obstacle: ObstacleConfig = field(default_factory=ObstacleConfig)
-    #: A forward-speed cap for planning below max_linear_vel, leaving the tracker room to
-    #: catch up (m/s); None is max_linear_vel.
-    planning_max_linear_vel: Optional[float] = None
-
-    @property
-    def max_planned_forward_speed(self) -> float:
-        if self.planning_max_linear_vel is None:
-            return self.max_linear_vel
-        return min(self.planning_max_linear_vel, self.max_linear_vel)
 
     @property
     def cam_offset_3d(self):
@@ -379,48 +359,6 @@ G1_CONFIG = RobotConfig(
     obstacle=ObstacleConfig(robot_z_bottom=-1.18, robot_z_top=0.14, step_height_m=0.20),
 )
 
-# Unitree R1 with an Insight7. The Insight7's centre window is 1.144 m above the soles
-# in the R1-Insight7 assembly URDF at zero joint angles. Its mount differs per robot:
-# the rig's camera_offset.json sets camera_fwd / camera_left (with_measured_camera).
-R1_INSIGHT7_HEIGHT_M = 1.144
-R1_MAX_REVERSE_VEL = 0.50
-R1_MAX_REVERSE_DISTANCE = 0.50
-R1_DEFAULT_FIXED_REVERSE_PULSE_S = 1.0
-
-
-def r1_reverse_deadband():
-    """The R1's reverse dead band from TINYNAV_R1_REVERSE_* in the environment, or None
-    when none is set. A start speed equal to the sustain speed is a fixed pulse."""
-    start = os.environ.get("TINYNAV_R1_REVERSE_START_MPS")
-    sustain = os.environ.get("TINYNAV_R1_REVERSE_SUSTAIN_MPS")
-    stop_distance = os.environ.get("TINYNAV_R1_REVERSE_STOP_DISTANCE_M")
-    max_pulse = os.environ.get("TINYNAV_R1_REVERSE_MAX_PULSE_S")
-    if all(value is None for value in (start, sustain, stop_distance, max_pulse)):
-        return None
-    if sustain is None or stop_distance is None:
-        raise ValueError("R1 reverse calibration needs both sustain speed and stop distance")
-    start_speed = R1_MAX_REVERSE_VEL if start is None else float(start)
-    sustain_speed = float(sustain)
-    pulse_s = None if max_pulse is None else float(max_pulse)
-    if pulse_s is None and start_speed == sustain_speed:
-        pulse_s = R1_DEFAULT_FIXED_REVERSE_PULSE_S
-    calibration = ReverseDeadband(start_speed, sustain_speed, float(stop_distance), pulse_s)
-    calibration.validate(R1_MAX_REVERSE_VEL, R1_MAX_REVERSE_DISTANCE)
-    return calibration
-
-
-R1_CONFIG = RobotConfig(
-    name='r1',
-    # Standing body from Unitree: 0.190 long, 0.400 wide, centred on the root frame.
-    front_len=0.095, rear_len=0.095, half_width=0.20,
-    camera_fwd=0.0, camera_left=0.0,
-    safety_radius=0.15,
-    planning_max_linear_vel=0.80,
-    max_reverse_vel=R1_MAX_REVERSE_VEL, max_reverse_distance=R1_MAX_REVERSE_DISTANCE,
-    # The band's bottom 0.065 m above the floor (FLOOR_CLEARANCE_M) at the Insight7's height.
-    obstacle=ObstacleConfig(robot_z_bottom=-(R1_INSIGHT7_HEIGHT_M - 0.065), robot_z_top=0.25),
-)
-
 #: This rig's measured camera offset, over the robot type's. `forward_m` / `left_m`
 #: in metres, in the body frame above; `up_m` the camera's height above the floor when
 #: `floor_at` says it was measured from the floor; the footprint (FOOTPRINT_FIELDS);
@@ -567,8 +505,6 @@ def with_measured_camera(config, path=CAMERA_OFFSET_PATH):
 
 
 ROBOT_TYPE = os.environ.get("ROBOT_TYPE", "go2").strip().lower()
-if ROBOT_TYPE == "r1":
-    R1_CONFIG = replace(R1_CONFIG, reverse_deadband=r1_reverse_deadband())
 try:
     _TYPE_CONFIG = globals()[f"{ROBOT_TYPE.upper()}_CONFIG"]
 except KeyError:

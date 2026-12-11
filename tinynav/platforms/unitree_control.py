@@ -1,65 +1,27 @@
-from __future__ import annotations
-
 import argparse
-import json
-import math
 import os
 import rclpy
-from geometry_msgs.msg import Twist
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile
 from unitree_sdk2py.core.channel import ChannelFactoryInitialize, ChannelSubscriber
 from unitree_sdk2py.idl.geometry_msgs.msg.dds_ import Twist_
 from unitree_sdk2py.idl.std_msgs.msg.dds_ import String_
-from unitree_sdk2py.rpc.client import Client
 from std_msgs.msg import Float32, String
 from enum import Enum
 import time
 
 # go2/b2 are quadrupeds sharing the same SportClient gait API (Move/StandUp/
 # StandDown/BalanceStand/ClassicWalk). go2w/b2w are the wheeled variants of the
-# same chassis and share the go2/b2 SportClient. G1 and R1 use humanoid
-# lowstate messages and model-specific locomotion commands.
+# same chassis — the vendored SDK has no separate go2w/b2w package, so they reuse
+# the go2/b2 SportClient (same gait/lowstate API) as-is. g1 is a humanoid
+# controlled through the FSM-based LocoClient instead, so it needs its own
+# client, lowstate IDL, and stand/sit mapping.
 _QUADRUPED_ROBOT_MODELS = ('go2', 'go2w', 'b2', 'b2w')
-_SUPPORTED_ROBOT_MODELS = _QUADRUPED_ROBOT_MODELS + ('g1', 'r1')
-_R1_WALKING_FSM = 811
+_SUPPORTED_ROBOT_MODELS = _QUADRUPED_ROBOT_MODELS + ('g1',)
 ROBOT_TYPE = os.environ["ROBOT_TYPE"].strip().lower()
 if ROBOT_TYPE not in _SUPPORTED_ROBOT_MODELS:
     raise ValueError(f"Unsupported ROBOT_TYPE: {ROBOT_TYPE!r}, expected one of {_SUPPORTED_ROBOT_MODELS}")
 
-
-class _R1LocoClient(Client):
-    # The pinned SDK wheel omits its R1 namespace. Use the packaged RPC client
-    # with the protocol defined in the SDK's r1/loco/r1_loco_api.py.
-    _GET_FSM = 7001
-    _SET_VELOCITY = 7105
-
-    def __init__(self):
-        super().__init__("sport", False)
-
-    def Init(self):
-        self._SetApiVerson("1.0.0.0")
-        self._RegistApi(self._GET_FSM, 0)
-        self._RegistApi(self._SET_VELOCITY, 0)
-
-    def Move(self, vx, vy, vyaw):
-        payload = json.dumps({"velocity": [vx, vy, vyaw], "duration": 1.0})
-        code, _ = self._Call(self._SET_VELOCITY, payload)
-        return code
-
-    def StopMove(self):
-        return self.Move(0.0, 0.0, 0.0)
-
-    def GetFsmId(self):
-        code, payload = self._Call(self._GET_FSM, "{}")
-        if code != 0:
-            return None
-        try:
-            state = json.loads(payload)
-        except (TypeError, ValueError):
-            return None
-        value = state.get("data") if isinstance(state, dict) else None
-        return value if type(value) is int else None
 
 def _build_sport_client(robot_model: str):
     if robot_model in ('go2', 'go2w'):
@@ -71,8 +33,6 @@ def _build_sport_client(robot_model: str):
     if robot_model == 'g1':
         from unitree_sdk2py.g1.loco.g1_loco_client import LocoClient
         return LocoClient()
-    if robot_model == 'r1':
-        return _R1LocoClient()
     raise ValueError(f"Unsupported robot model: {robot_model}")
 
 
@@ -90,18 +50,16 @@ class RobotStatus(Enum):
 
 
 class Ros2UnitreeManagerNode(Node):
-    def __init__(self, networkInterface: str | None = None, robot_model: str = ROBOT_TYPE):
+    def __init__(self, networkInterface: str = "enP8p1s0", robot_model: str = ROBOT_TYPE):
         super().__init__('ros2_unitree_manager')
         if robot_model not in _SUPPORTED_ROBOT_MODELS:
             raise ValueError(f"Unsupported robot model: {robot_model!r}, expected one of {_SUPPORTED_ROBOT_MODELS}")
         self.robot_model = robot_model
         self.is_quadruped = robot_model in _QUADRUPED_ROBOT_MODELS
 
-        if networkInterface is None:
-            networkInterface = "eth10" if robot_model == "r1" else "enP8p1s0"
         self.channel = ChannelFactoryInitialize(0, networkInterface)
         self.sport_client = _build_sport_client(robot_model)
-        self.sport_client.SetTimeout(2.0 if robot_model == "r1" else 10.0)
+        self.sport_client.SetTimeout(10.0)
         self.sport_client.Init()
         if self.is_quadruped:
             self.sport_client.ClassicWalk(True)
@@ -110,17 +68,11 @@ class Ros2UnitreeManagerNode(Node):
         self.last_twist_time = None
         self.logger = self.get_logger()
 
-        if robot_model == "r1":
-            self._r1_fsm_id = None
-            self._r1_fsm_at = 0.0
-            self._r1_status_pub = self.create_publisher(String, '/robot_control_state', 1)
-            # App commands use its ROS domain. Device RPCs use Unitree's DDS domain.
-            self.twist_subscriber = self.create_subscription(Twist, '/cmd_vel', self.TwistMessageHandler, 1)
-        else:
-            self.twist_subscriber = ChannelSubscriber("rt/cmd_vel", Twist_)
-            self.twist_subscriber.Init(self.TwistMessageHandler, 10)
-            self.action_subscriber = ChannelSubscriber("rt/service/command", String_)
-            self.action_subscriber.Init(self.ActionMessageHandler, 10)
+        self.twist_subscriber = ChannelSubscriber("rt/cmd_vel", Twist_)
+        self.twist_subscriber.Init(self.TwistMessageHandler, 10)
+
+        self.action_subscriber = ChannelSubscriber("rt/service/command", String_)
+        self.action_subscriber.Init(self.ActionMessageHandler, 10)
 
         lowstate_type, lowstate_topic = _lowstate_type_and_topic(robot_model)
         lowstate_subscriber = ChannelSubscriber(lowstate_topic, lowstate_type)
@@ -137,17 +89,6 @@ class Ros2UnitreeManagerNode(Node):
 
     # twist message handler
     def TwistMessageHandler(self, msg: Twist_):
-        if self.robot_model == "r1":
-            velocity = (msg.linear.x, msg.linear.y, msg.angular.z)
-            if not all(math.isfinite(value) for value in velocity):
-                return
-            if self._r1_fsm_id != _R1_WALKING_FSM:
-                return
-            if not any(velocity):
-                self.sport_client.StopMove()
-            elif time.monotonic() - self._r1_fsm_at < 2.0:
-                self.sport_client.Move(*velocity)
-            return
         current_time = time.time()
         if self.last_twist_time is not None:
             time_interval = current_time - self.last_twist_time
@@ -186,17 +127,13 @@ class Ros2UnitreeManagerNode(Node):
                 self._robot_status = RobotStatus.STANDUP
 
     def _publish_robot_status(self):
-        if self.robot_model == "r1":
-            self._r1_fsm_id = self.sport_client.GetFsmId()
-            self._r1_fsm_at = time.monotonic()
-            self._r1_status_pub.publish(String(data=json.dumps({"fsmId": self._r1_fsm_id})))
         msg = String()
         msg.data = self._robot_status.value
         self.publisher_robot_status.publish(msg)
 
     def LowStateMessageHandler(self, msg):
         if not self.is_quadruped:
-            # Humanoid lowstate has no battery field.
+            # g1's lowstate has no battery field; skip battery reporting.
             return
         try:
             soc = float(msg.bms_state.soc)
@@ -214,8 +151,8 @@ class Ros2UnitreeManagerNode(Node):
 
 def main(args=None):
     parser = argparse.ArgumentParser()
-    parser.add_argument("--network-interface",
-                        help="Robot network interface (default: eth10 for R1, enP8p1s0 otherwise)")
+    parser.add_argument("--network-interface", default="enP8p1s0",
+                        help="Network interface connected to the robot")
     parsed_args, ros_args = parser.parse_known_args(args=args)
 
     rclpy.init(args=ros_args)

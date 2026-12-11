@@ -1,5 +1,3 @@
-from bisect import bisect_right
-
 import rclpy
 from rclpy.node import Node
 from geometry_msgs.msg import Twist
@@ -9,7 +7,6 @@ from lerobot.robots.lekiwi.lekiwi import LeKiwi
 import math
 from scipy.spatial.transform import Rotation as R
 import numpy as np
-from tinynav.core.trajectory_timing import NANOSECONDS_PER_SECOND, stamp_ns, waypoint_times_ns
 
 class LeKiwiControlNode(Node):
     def __init__(self):
@@ -43,20 +40,13 @@ class LeKiwiControlNode(Node):
         ## calculate diff between current time, and last path time
         if self.last_path is None:
             return
-        now_ns = stamp_ns(self.get_clock().now().to_msg())
-        poses = self.last_path.poses
-        times = waypoint_times_ns(poses)
-        if times is None:
-            dt = 0.1  # Preserve timing for legacy messages without waypoint stamps.
-            elapsed = (now_ns - stamp_ns(self.last_path.header.stamp)) / NANOSECONDS_PER_SECOND
-            idx = round(elapsed / dt)
-        else:
-            idx = bisect_right(times, now_ns) - 1
-            # The first predicted pose is one sample ahead of the path's start.
-            if stamp_ns(self.last_path.header.stamp) <= now_ns < times[0]:
-                idx = 0
-            if 0 <= idx < len(times) - 1:
-                dt = (times[idx + 1] - times[idx]) / NANOSECONDS_PER_SECOND
+        dt = 0.1  # Time step from trajectory generation
+        # find the index of the path that is closest to the current time 
+        last_path_time = self.last_path.header.stamp.sec + self.last_path.header.stamp.nanosec * 1e-9
+        now = self.get_clock().now().to_msg()
+        current_time = now.sec + now.nanosec * 1e-9
+        time_diff = current_time - last_path_time
+        idx = round(time_diff / dt)
         if idx < 0 or idx >= len(self.last_path.poses)-1:
             self.cmd_pub.publish(Twist()) # Stop the robot
             self._send_lekiwi_cmd(Twist())

@@ -100,9 +100,6 @@ def reconstruct_path_sdf(parent:dict, current:tuple):
         current = parent[current]
     return path[::-1]
 
-PREFERRED_TRACK_DISTANCE_M = 0.5
-
-
 def search_close_to_sdf_map(start_index:tuple, sdf_map:np.ndarray, occupancy_map:np.ndarray, stop_distance:np.ndarray):
     start_index = tuple(start_index.flatten()) if isinstance(start_index, np.ndarray) else start_index
     open_heap = [(sdf_map[start_index], start_index)]
@@ -134,7 +131,7 @@ def search_close_to_sdf_map(start_index:tuple, sdf_map:np.ndarray, occupancy_map
 def search_within_sdf_map( start:tuple, goal:tuple, sdf_map:np.ndarray, occupancy_map:np.ndarray, resolution: float):
     start = tuple(start.flatten()) if isinstance(start, np.ndarray) else start
     goal = tuple(goal.flatten()) if isinstance(goal, np.ndarray) else goal
-    sdf_bins = [PREFERRED_TRACK_DISTANCE_M, 1.0, 2.0, 5.0, 10.0]
+    sdf_bins = [0.2, 0.5, 1.0, 2.0, 5.0, 10.0]
 
     def get_queue_index(sdf_value: float) -> int:
         for idx, threshold in enumerate(sdf_bins):
@@ -209,17 +206,16 @@ def select_fusion_constraints(constraints):
     return constraints[-100:]
 
 def poi_reached(poi, pos):
-    return np.linalg.norm(poi[:2] - pos[:2]) < 0.75 and abs(poi[2] - pos[2]) < 2.0
+    return np.linalg.norm(poi[:2] - pos[:2]) < 0.5 and abs(poi[2] - pos[2]) < 2.0
 
 def select_target_position(paths, closest_idx, pos):
-    lookahead_speed_mps = 1.0
-    lookahead_time_s = 5.0
+    max_speed = 0.5
     accumulated_distance = 0.0
     start_point = pos[:3]
     target_position = paths[-1]
     for i in range(closest_idx, len(paths) - 1):
         accumulated_distance += np.linalg.norm(paths[i][:2] - start_point[:2])
-        if accumulated_distance > lookahead_speed_mps * lookahead_time_s:
+        if accumulated_distance > max_speed * 5:
             target_position = paths[i]
             break
         start_point = paths[i]
@@ -848,8 +844,8 @@ class MapNode(Node):
             or poi_goal_idx[2] >= self.occupancy_map.shape[2]
         ):
             return None 
-        sdf_start_path = search_close_to_sdf_map(start_idx, self.sdf_map, self.occupancy_map, PREFERRED_TRACK_DISTANCE_M)
-        sdf_goal_path = search_close_to_sdf_map(poi_goal_idx, self.sdf_map, self.occupancy_map, PREFERRED_TRACK_DISTANCE_M)
+        sdf_start_path = search_close_to_sdf_map(start_idx, self.sdf_map, self.occupancy_map, 0.2)
+        sdf_goal_path = search_close_to_sdf_map(poi_goal_idx, self.sdf_map, self.occupancy_map, 0.2)
 
         sdf_start_sdf = sdf_start_path[-1]
         sdf_goal_sdf = sdf_goal_path[-1]

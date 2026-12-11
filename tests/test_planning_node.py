@@ -436,94 +436,45 @@ def test_the_climb_region_is_the_cells_near_a_climb_point():
     assert node._climb_region(np.zeros(3), 0.05, (20, 20)) is None
 
 
-# --- published Path and Trajectory: the stamps cmd_vel_control's lookahead reads -----
+# --- published Path: the stride cmd_vel_control's dt assumption rests on -----
 
 def _publish_path_recorder():
     """A PlanningNode with only what publish_selected_path touches, via __new__ so none of
-    __init__'s model/map loading runs. Returns the node, the Paths and the Trajectories."""
+    __init__'s model/map loading runs."""
     from planning_node import PlanningNode
-    from nav_msgs.msg import Path
-    from rclpy.serialization import deserialize_message
-    from tinynav_msgs.msg import Trajectory
     node = PlanningNode.__new__(PlanningNode)
-    sent, timed = [], []
-    node.path_pub = type('P', (), {'publish': lambda _s, m: sent.append(
-        deserialize_message(m, Path))})()
-    node.trajectory_pub = type('P', (), {'publish': lambda _s, m: timed.append(
-        deserialize_message(m, Trajectory))})()
-    node._traj_dt = 0.1
-    return node, sent, timed
+    sent = []
+    node.path_pub = type('P', (), {'publish': lambda _s, m: sent.append(m)})()
+    return node, sent
 
 
 def _straight_traj(n, dx=0.1):
-    """Straight along the camera's +z (the stack's forward), dx metres a step."""
     traj = np.zeros((n, 7))
     traj[:, 0] = np.arange(n) * dx
-    traj[:, 4] = np.sin(np.pi / 4)   # +z turned onto world +x
-    traj[:, 6] = np.cos(np.pi / 4)
-    return traj
+    traj[:, 6] = 1.0
+    return np.array([traj])
 
 
-def test_published_waypoints_are_stamped_a_step_apart():
-    # cmd_vel_control's lookahead finds the pose a second ahead by these stamps.
-    node, sent, timed = _publish_path_recorder()
-    header = Header()
-    header.stamp.sec, header.stamp.nanosec = 100, 0
-    node.publish_selected_path(_straight_traj(31), header)
-    stamps = [p.header.stamp.sec + p.header.stamp.nanosec * 1e-9 for p in sent[0].poses]
-    assert len(stamps) == 31
-    assert np.allclose(np.diff(stamps), 0.1)
-    assert stamps[0] == 100.0
-    w = timed[0].waypoints
-    assert [x.stamp for x in w] == [p.header.stamp for p in sent[0].poses]
-    assert timed[0].activation_stamp == header.stamp
-    # 0.1 m a 0.1 s step is 1 m/s along world +x, and the last waypoint is a stop.
-    assert np.isclose(w[0].velocity.linear.x, 1.0) and np.isclose(w[0].velocity.linear.y, 0.0)
-    assert w[-1].velocity.linear.x == 0.0
-
-
-def test_selected_path_bytes_are_what_rclpy_serializes():
-    # The bytes are hand-written CDR: they must decode to the messages the old
-    # object-by-object build made, for any stamp and an arbitrary trajectory.
-    from geometry_msgs.msg import PoseStamped
-    from nav_msgs.msg import Path
-    from rclpy.serialization import deserialize_message, serialize_message
-    from tinynav_msgs.msg import Trajectory, TrajectoryWaypoint
-    from planning_node import selected_path_cdr
-    rng = np.random.default_rng(0)
-    for n, start_ns in ((89, 1_765_000_000_123_456_789), (1, 0)):
-        traj = rng.normal(size=(n, 7))
-        linear, yaw_rate = rng.normal(size=(n, 2)), rng.normal(size=n)
-        path, timed = Path(), Trajectory()
-        path.header.stamp.sec, path.header.stamp.nanosec = divmod(start_ns, 10 ** 9)
-        path.header.frame_id = 'world'
-        timed.header = path.header
-        timed.activation_stamp = path.header.stamp
-        for j, (x, y, z, qx, qy, qz, qw) in enumerate(traj):
-            pose = PoseStamped()
-            pose.header.frame_id = 'world'
-            pose.header.stamp.sec, pose.header.stamp.nanosec = divmod(
-                start_ns + j * 100_000_000, 10 ** 9)
-            p, o = pose.pose.position, pose.pose.orientation
-            p.x, p.y, p.z = float(x), float(y), float(z)
-            o.x, o.y, o.z, o.w = float(qx), float(qy), float(qz), float(qw)
-            path.poses.append(pose)
-            w = TrajectoryWaypoint(stamp=pose.header.stamp, pose=pose.pose)
-            w.velocity.linear.x, w.velocity.linear.y = float(linear[j, 0]), float(linear[j, 1])
-            w.velocity.angular.z = float(yaw_rate[j])
-            timed.waypoints.append(w)
-        got = selected_path_cdr(traj, start_ns, linear, yaw_rate)
-        # Padding bytes are left uninitialized by rclpy, so equal length and fields.
-        assert [len(b) for b in got] == [len(serialize_message(m)) for m in (path, timed)]
-        assert deserialize_message(got[0], Path) == path
-        assert deserialize_message(got[1], Trajectory) == timed
+def test_published_path_keeps_every_tenth_pose():
+    # cmd_vel_control derives speed and turn rate from this Path as
+    # planner_dt * path_pose_stride * step_idx; publishing at another stride scales
+    # both by that ratio, so the number is part of the interface, not a display choice.
+    from planning_node import PlanningNode
+    node, sent = _publish_path_recorder()
+    trajs = _straight_traj(31)
+    node.publish_selected_path(trajs, [0], Header())
+    assert len(sent) == 1
+    assert PlanningNode.PATH_POSE_STRIDE == 10
+    assert len(sent[0].poses) == 4  # 0, 10, 20, 30
+    xs = [p.pose.position.x for p in sent[0].poses]
+    assert np.allclose(xs, [0.0, 1.0, 2.0, 3.0])
 
 
 def test_published_path_preserves_direction_of_travel():
     # What the all-trajectories-collide fallback relies on: cmd_vel_control reads
     # reverse off the path pointing backwards, so the sign has to survive publishing.
-    node, sent, _ = _publish_path_recorder()
-    node.publish_selected_path(_straight_traj(21, dx=-0.1), Header())
+    node, sent = _publish_path_recorder()
+    node.publish_selected_path(_straight_traj(21, dx=-0.1), [0], Header())
     xs = [p.pose.position.x for p in sent[0].poses]
     assert xs[1] < xs[0]
 

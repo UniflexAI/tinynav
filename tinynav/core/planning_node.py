@@ -10,7 +10,6 @@ and a reverse gate. With no route available it falls back to distance-to-goal.
 
 import heapq
 import json
-import struct
 import time
 import array
 from functools import partial
@@ -30,13 +29,11 @@ from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, HistoryPolicy, ReliabilityPolicy
 from sensor_msgs.msg import Image, CameraInfo, PointCloud
 from nav_msgs.msg import Path, Odometry, OccupancyGrid
+from geometry_msgs.msg import PoseStamped
 from std_msgs.msg import Bool, Header, Float32, String
 from cv_bridge import CvBridge
 from codetiming import Timer
-from tinynav_msgs.msg import Trajectory
 from tinynav.core.math_utils import rotvec_to_matrix, quat_to_matrix, matrix_to_quat, msg2np, wrap_angle
-from tinynav.core.func import run_raycasting_loopy
-from tinynav.core.trajectory_timing import NANOSECONDS_PER_SECOND, SAMPLE_PERIOD_NS, stamp_ns
 from tinynav.core.robot_specs import (ROBOT_CONFIG, ObstacleConfig, FLOOR_CLEARANCE_M,
                                       footprint_scale_label, footprint_scale_valid,
                                       rig_footprint, FOOTPRINT_SCALE_DIRECTIONS,
@@ -45,6 +42,105 @@ from tinynav.core.robot_specs import (ROBOT_CONFIG, ObstacleConfig, FLOOR_CLEARA
                                       SAFETY_RADIUS_IN_USE_TOPIC, safety_radius_in_use)
 
 # === Helper functions ===
+@njit(cache=True)
+def run_raycasting_loopy(depth_image, T_cam_to_world, grid_shape, fx, fy, cx, cy, origin, step, resolution, filter_ground = False,
+                         ground_plane = None):
+    """
+    A "C-style" version of run_raycasting that uses explicit loops instead of
+    NumPy vector operations, designed for optimal Numba performance.
+    Reference: https://numba.readthedocs.io/en/stable/user/performance-tips.html#loops
+
+    `ground_plane`: (nx, ny, nz, d, clearance), the frame's floor in camera axes with n
+    toward the camera, so n.p + d is a point's height over it. A hit within `clearance`
+    of it, above or below, still clears its ray but is not marked occupied: below it is
+    kept, for a low platform taken as the floor still has the foot of its face.
+    """
+    occupancy_grid = np.zeros(grid_shape)
+    depth_height, depth_width = depth_image.shape
+
+    grid_shape_x, grid_shape_y, grid_shape_z = grid_shape
+    origin_x, origin_y, origin_z = origin
+
+    cam_orig_x = T_cam_to_world[0, 3]
+    cam_orig_y = T_cam_to_world[1, 3]
+    cam_orig_z = T_cam_to_world[2, 3]
+
+    start_voxel_x = int(np.floor((cam_orig_x - origin_x) / resolution))
+    start_voxel_y = int(np.floor((cam_orig_y - origin_y) / resolution))
+    start_voxel_z = int(np.floor((cam_orig_z - origin_z) / resolution))
+
+    for v in range(0, depth_height, step):
+        for u in range(0, depth_width, step):
+            d = depth_image[v, u]
+            if (not np.isfinite(d)) or d <= 0:
+                continue
+
+            # Project to camera coordinates
+            px = (u - cx) * d / fx
+            py = (v - cy) * d / fy
+            pz = d
+            is_ground = py > 0
+
+            # Transform to world coordinates (manual matrix multiplication)
+            pw_x = T_cam_to_world[0, 0] * px + T_cam_to_world[0, 1] * py + T_cam_to_world[0, 2] * pz + T_cam_to_world[0, 3]
+            pw_y = T_cam_to_world[1, 0] * px + T_cam_to_world[1, 1] * py + T_cam_to_world[1, 2] * pz + T_cam_to_world[1, 3]
+            pw_z = T_cam_to_world[2, 0] * px + T_cam_to_world[2, 1] * py + T_cam_to_world[2, 2] * pz + T_cam_to_world[2, 3]
+
+            # Calculate end voxel
+            end_voxel_x = int(np.floor((pw_x - origin_x) / resolution))
+            end_voxel_y = int(np.floor((pw_y - origin_y) / resolution))
+            end_voxel_z = int(np.floor((pw_z - origin_z) / resolution))
+
+            # Bresenham's line algorithm (simplified)
+            diff_x = end_voxel_x - start_voxel_x
+            diff_y = end_voxel_y - start_voxel_y
+            diff_z = end_voxel_z - start_voxel_z
+
+            steps = max(abs(diff_x), abs(diff_y), abs(diff_z))
+            if steps == 0:
+                continue
+
+            # Each voxel coordinate is monotone along the ray and the grid is a box, so a
+            # ray that has left the grid never re-enters: stop there. A far point (open
+            # ground, outdoors) would otherwise walk hundreds of voxels outside it.
+            inside = False
+            for i in range(steps + 1):
+                t = i / steps
+                interp_x = int(round(start_voxel_x + t * diff_x))
+                interp_y = int(round(start_voxel_y + t * diff_y))
+                interp_z = int(round(start_voxel_z + t * diff_z))
+
+                if (0 <= interp_x < grid_shape_x and
+                    0 <= interp_y < grid_shape_y and
+                    0 <= interp_z < grid_shape_z):
+                    occupancy_grid[interp_x, interp_y, interp_z] -= 0.05
+                    inside = True
+                elif inside:
+                    break
+
+            if (0 <= end_voxel_x < grid_shape_x and
+                0 <= end_voxel_y < grid_shape_y and
+                0 <= end_voxel_z < grid_shape_z):
+                if filter_ground and is_ground:
+                    pass
+                elif ground_plane is not None and abs(ground_plane[0] * px + ground_plane[1] * py + ground_plane[2] * pz
+                                                      + ground_plane[3]) < ground_plane[4]:
+                    pass
+                else:
+                    occupancy_grid[end_voxel_x, end_voxel_y, end_voxel_z] += 0.2
+
+    # Explicit clipping loop
+    for i in range(grid_shape_x):
+        for j in range(grid_shape_y):
+            for k in range(grid_shape_z):
+                if occupancy_grid[i, j, k] < -0.1:
+                    occupancy_grid[i, j, k] = -0.1
+                elif occupancy_grid[i, j, k] > 0.1:
+                    occupancy_grid[i, j, k] = 0.1
+
+    return occupancy_grid
+
+
 def build_obstacle_map(occupancy_grid, origin, resolution, robot_z, config=None,
                        climb_region=None, step_m=0.3):
     """Obstacle = cells where occupied voxels span >= min_wall_span_m in z.
@@ -287,11 +383,9 @@ def _hold_to(trajectories, num_steps):
 #: is in collision, straight back at REVERSE_CAREFUL_SPEED for REVERSE_CAREFUL_M and
 #: then holding. cmd_vel_control drives a reverse at the planned speed, capped at its
 #: max_reverse_speed.
-REVERSE_SPEED = ROBOT_CONFIG.max_reverse_vel
+REVERSE_SPEED = 0.3
 REVERSE_CAREFUL_SPEED = 0.15
 REVERSE_CAREFUL_M = 0.3
-#: The longest reverse a row plans (m): the model's max_reverse_distance, if it has one.
-REVERSE_MAX_M = ROBOT_CONFIG.max_reverse_distance or np.inf
 
 
 def _straight_back(init_p, init_q, speed, length_m, dt, num_steps):
@@ -312,8 +406,8 @@ def generate_predefined_trajectory_vocabularies(
     """The reverse rows (REVERSE_SPEED, REVERSE_CAREFUL_SPEED): (trajectories, params)."""
     num_steps = int(duration / dt) + 1
     trajectories = np.stack([
-        _straight_back(init_p, init_q, REVERSE_SPEED, min(REVERSE_SPEED * duration, REVERSE_MAX_M), dt, num_steps),
-        _straight_back(init_p, init_q, REVERSE_CAREFUL_SPEED, min(REVERSE_CAREFUL_M, REVERSE_MAX_M), dt, num_steps),
+        _straight_back(init_p, init_q, REVERSE_SPEED, REVERSE_SPEED * duration, dt, num_steps),
+        _straight_back(init_p, init_q, REVERSE_CAREFUL_SPEED, REVERSE_CAREFUL_M, dt, num_steps),
     ])
     params = np.array([[-REVERSE_SPEED, 0.0], [-REVERSE_CAREFUL_SPEED, 0.0]])
     return trajectories, params
@@ -338,57 +432,6 @@ def admit_reverse(scores, params, should_reverse):
 #: -0.2, not -0.1: a voxel seen free is occupied on its third hit, and a moving person's
 #: trail peaks at half the value, so it fades twice as fast where no ray clears it.
 GRID_DECAY, GRID_FREE_FLOOR, GRID_CEIL = 0.99, -0.2, 0.2
-
-_WORLD_CDR = struct.pack('<I', 6) + b'world\0'
-_POSE = struct.Struct('<7d')
-_TWIST = struct.Struct('<6d')
-
-
-class _Cdr(bytearray):
-    """Little-endian CDR, as rclpy serializes; alignment counts from after the
-    4-byte encapsulation header the buffer starts with."""
-
-    def _align(self, n):
-        self.extend(bytes(-(len(self) - 4) % n))
-
-    def u32(self, v):
-        self._align(4)
-        self.extend(struct.pack('<I', v))
-
-    def stamp(self, ns):
-        self._align(4)
-        self.extend(struct.pack('<iI', *divmod(ns, NANOSECONDS_PER_SECOND)))
-
-    def world(self):
-        self._align(4)
-        self.extend(_WORLD_CDR)
-
-    def doubles(self, packer, v):
-        self._align(8)
-        self.extend(packer.pack(*v))
-
-
-def selected_path_cdr(trajectory, start_ns, linear, yaw_rate):
-    """(Path, Trajectory) as serialized bytes: ~90 PoseStamped and waypoints built as
-    message objects took about a third of a planning frame."""
-    path, timed = _Cdr(b'\x00\x01\x00\x00'), _Cdr(b'\x00\x01\x00\x00')
-    for c in (path, timed):
-        c.stamp(start_ns)
-        c.world()
-    timed.stamp(start_ns)
-    path.u32(len(trajectory))
-    timed.u32(len(trajectory))
-    for j, (pose, (vx, vy), wz) in enumerate(zip(trajectory.tolist(), linear.tolist(),
-                                                 yaw_rate.tolist())):
-        ns = start_ns + j * SAMPLE_PERIOD_NS
-        path.stamp(ns)
-        path.world()
-        path.doubles(_POSE, pose)
-        timed.stamp(ns)
-        timed.doubles(_POSE, pose)
-        timed.doubles(_TWIST, (vx, vy, 0.0, 0.0, 0.0, wz))
-    return bytes(path), bytes(timed)
-
 
 @njit(cache=True)
 def heading_of_pose7(pose7):
@@ -1059,7 +1102,6 @@ class PlanningNode(Node):
         self._use_footprint_scale(ROBOT_CONFIG.footprint_scale)
         self.bridge = CvBridge()
         self.path_pub = self.create_publisher(Path, '/planning/trajectory_path', 10)
-        self.trajectory_pub = self.create_publisher(Trajectory, '/planning/trajectory', 10)
         # Instantaneous (vx, omega) feedforward of the selected trajectory. cmd_vel_control
         # consumes this directly instead of reverse-engineering it from path poses.
         # angular.x is a backward-segment flag (the reverse vocabulary).
@@ -1118,8 +1160,7 @@ class PlanningNode(Node):
         self.step = 4
         self._floor_rng = np.random.default_rng(0)
         self._floor = None    # floor_pose of the last frame, for /planning/gate
-        # The library's dt, and the spacing of the stamped waypoints published.
-        self._traj_dt = SAMPLE_PERIOD_NS / NANOSECONDS_PER_SECOND
+        self._traj_dt = 0.1  # matches generate_trajectory_library_3d / vocab dt
 
         # --- Speed scaling by forward clearance (with reaction-latency compensation) ---
         # Peak forward speed is modulated per cycle by the free space ahead: the open-space
@@ -1392,16 +1433,14 @@ class PlanningNode(Node):
         """Open-space target forward speed: the gained capture-speed prior when a
         fresh, finite value is available, else vx_max
         (the no-capture fallback). Clamped to [vx_min, vx_hard_max] -- the prior may
-        raise the target above vx_max but never past the hardware ceiling -- and never
-        above the model's max_planned_forward_speed."""
+        raise the target above vx_max but never past the hardware ceiling."""
         # _signal_fresh short-circuits on a never-received (None) stamp, so a fresh
         # stamp implies _speed_cap was set -> the isfinite guard is safe.
         if (self._signal_fresh(self._speed_cap_stamp_ns, self._speed_cap_ttl_ns)
                 and np.isfinite(self._speed_cap)):
-            target = float(np.clip(self._speed_cap, self._vx_min, self._vx_hard_max))
-        else:
-            target = self._vx_max
-        return min(target, ROBOT_CONFIG.max_planned_forward_speed)
+            return float(np.clip(self._speed_cap,
+                                 self._vx_min, self._vx_hard_max))
+        return self._vx_max
 
     def poi_change_callback(self, msg):
         self.target_pose = None
@@ -1433,26 +1472,29 @@ class PlanningNode(Node):
             if len(msg.poses) >= 2 else None
         )
 
-    def publish_selected_path(self, trajectory, header):
-        """`trajectory` (control centre, every library step) as the Path and as the timed
-        Trajectory: waypoint j is stamped header.stamp + j * dt, and carries the world
-        velocity the trajectory itself moves at from it to the next (zero at the end).
-        cmd_vel_control reads the stamps for its lookahead, its trajectory tracker the
-        velocities."""
-        dt = self._traj_dt
-        headings = np.array([heading_of_pose7(t) for t in trajectory])
-        linear = np.zeros((len(trajectory), 2))
-        yaw_rate = np.zeros(len(trajectory))
-        linear[:-1] = np.diff(trajectory[:, :2], axis=0) / dt
-        yaw_rate[:-1] = np.arctan2(np.sin(np.diff(headings)), np.cos(np.diff(headings))) / dt
-        path, timed = selected_path_cdr(np.asarray(trajectory, dtype=np.float64),
-                                        stamp_ns(header.stamp), linear, yaw_rate)
-        self.path_pub.publish(path)
-        self.trajectory_pub.publish(timed)
+    # Decimation is load-bearing: cmd_vel_control reads speed and turn rate off this
+    # Path, and its dt is planner_dt * path_pose_stride * step_idx -- publishing at a
+    # different stride would scale both by that ratio.
+    PATH_POSE_STRIDE = 10
 
-    def publish_no_trajectory(self, header):
-        """An empty Trajectory: the tracker stops rather than run out the last one."""
-        self.trajectory_pub.publish(Trajectory(header=Header(stamp=header.stamp, frame_id="world")))
+    def publish_selected_path(self, trajectories, indices, header):
+        path = Path()
+        path.header = header
+        path.header.frame_id = "world"
+        for i in indices:
+            for j in range(0, len(trajectories[i]), self.PATH_POSE_STRIDE):
+                x, y, z, qx, qy, qz, qw = trajectories[i][j]
+                pose = PoseStamped()
+                pose.header = header
+                pose.pose.position.x = x
+                pose.pose.position.y = y
+                pose.pose.position.z = z
+                pose.pose.orientation.x = qx
+                pose.pose.orientation.y = qy
+                pose.pose.orientation.z = qz
+                pose.pose.orientation.w = qw
+                path.poses.append(pose)
+        self.path_pub.publish(path)
 
     def _route_in_world(self):
         """The cached global route (map frame) transformed into this node's world/odom
@@ -1766,7 +1808,6 @@ class PlanningNode(Node):
             # one there is nothing to generate or score. The occupancy grid, the ESDF
             # and the speed cap above are maintained either way.
             if self.target_pose is None:
-                self.publish_no_trajectory(depth_msg.header)
                 return
             # Last frame's choice is offered again, rebuilt from here: a turn in place by
             # what is left of it (the 15 deg grid has no row for a half-done turn), a
@@ -1852,8 +1893,7 @@ class PlanningNode(Node):
                     f'should_reverse={should_reverse} '
                     f'{self._hits_report(hits, n_samples)}'
                 )
-                # **No path is published, and that is the honest answer here.** The
-                # empty Trajectory below stops a tracker instead of letting it run on.
+                # **Nothing is published, and that is the honest answer here.**
                 # Only with the reverse gate closed: armed, the careful reverse is
                 # always open (admit_reverse). So the front is not close enough to back
                 # off and every forward and turning row is blocked. The report above
@@ -1863,7 +1903,6 @@ class PlanningNode(Node):
                 # metres of phantom path smears the occupancy grid into cells under
                 # the robot (measured on 122: 3.28 m of odom path for 0.05 m of
                 # relocalized motion). The fix for that is upstream of here.
-                self.publish_no_trajectory(depth_msg.header)
                 return
 
             def _yaw_rate(traj):
@@ -1943,7 +1982,7 @@ class PlanningNode(Node):
                        'step': round((time.perf_counter() - self._step_t0) * 1e3, 1)},
             })))
 
-            self.publish_selected_path(trajectories[sel], depth_msg.header)
+            self.publish_selected_path(trajectories, [sel], depth_msg.header)
 
 
 def main(args=None):
