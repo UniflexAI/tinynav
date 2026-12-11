@@ -54,5 +54,5 @@ This repo hosts **TinyNav**, a ROS 2 Humble–based stereo SLAM + mapping + plan
 - Style: favor compact code; avoid broad `try/except` wrappers (fail fast). Keep comments sparse—use them mainly to explain design intent or non-obvious decisions.
 
 ## How a time is written
-1. A time inside a log line or a record is local ISO 8601 with a colon offset (`2026-12-10T14:47:00.123+08:00`): a node's Python logging goes through `tinynav/core/log_time.py` (`log_config()`), never `basicConfig(format="%(asctime)s ...")` with the default `asctime`, never `%z` (`+0800`, which Python 3.10's `datetime.fromisoformat` cannot read) or a `strftime` without an offset. An epoch field (ROS stamps, build records) stays epoch.
+1. A time inside a log line or a record is local ISO 8601 with a colon offset (`2026-12-10T14:47:00.123+08:00`): a node whose Python log lines carry the time configures logging with `tinynav/core/log_time.py` (`log_config()`), never `basicConfig(format="%(asctime)s ...")` with the default `asctime`, never `%z` (`+0800`, which Python 3.10's `datetime.fromisoformat` cannot read) or a `strftime` without an offset. An epoch field (ROS stamps, build records) stays epoch.
 2. A file or directory name keeps local time without an offset (`map_2026_12_10_14_47_00`): tools parse those names. Rename nothing.

@@ -15,8 +15,8 @@ class LocalTimeFormatter(logging.Formatter):
         return when.isoformat(timespec="milliseconds")
 
 
-def log_config(level=logging.INFO, fmt=LOG_FORMAT):
-    """`logging.basicConfig` with `LocalTimeFormatter`: the root logger to stderr."""
+def log_config():
+    """`logging.basicConfig` with `LocalTimeFormatter`: the root logger to stderr, INFO."""
     handler = logging.StreamHandler()
-    handler.setFormatter(LocalTimeFormatter(fmt))
-    logging.basicConfig(level=level, handlers=[handler])
+    handler.setFormatter(LocalTimeFormatter(LOG_FORMAT))
+    logging.basicConfig(level=logging.INFO, handlers=[handler])
