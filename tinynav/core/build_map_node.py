@@ -38,6 +38,7 @@ from tqdm import tqdm
 from visualization_msgs.msg import Marker, MarkerArray
 
 from tinynav.core.flexglue import FlexGlueTRT
+from tinynav.core.log_time import log_config
 from tinynav.core.math_utils import (
     depth_to_cloud,
     estimate_pose,
@@ -1128,11 +1129,7 @@ class ImageTransportsNode(Node):
         self.image_pub.publish(image_msg)
 
 if __name__ == '__main__':
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s - %(filename)s:%(lineno)s - %(message)s",
-        datefmt="%Y-%m-%d %H:%M:%S"
-    )
+    log_config()
     rclpy.init()
 
     parsed_args = tyro.cli(BuildMapArgs, use_underscores=True)
