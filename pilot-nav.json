@@ -6,7 +6,7 @@
                    "robot.measured_camera", "robot.footprint", "robot.open_speed",
                    "robot.face_turn_speed", "robot.face_turn_lead",
                    "robot.face_turn_pulses", "robot.face_turn_overshoot",
-                   "map.flexglue_compact"],
+                   "map.flexglue_compact", "map.slim", "map.save_rgb"],
   "processes": {"planning": "tinynav/core/planning_node.py",
                 "planning_vis": "tinynav/core/planning_vis_node.py",
                 "cmd_vel_control": "tinynav/platforms/cmd_vel_control.py"},
