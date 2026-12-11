@@ -23,7 +23,7 @@ from planning_node import (run_raycasting_loopy, build_route_fields, score_traje
                            reverse_armed, REVERSE_ENTER_M, REVERSE_EXIT_M,
                            generate_trajectory_library_3d, heading_of_pose7, angle_between,
                            route_left_at, around_obstacles, route_blocked_ahead,
-                           build_obstacle_map, fit_floor)
+                           build_obstacle_map, fit_floor, floor_pose)
 from robot_specs import FLOOR_CLEARANCE_M
 from tinynav.tinynav_cpp_bind import run_raycasting_cpp
 
@@ -186,6 +186,16 @@ def test_hits_on_the_frame_s_own_floor_are_not_occupied_and_a_box_on_it_is():
     assert (plain[:, floor_layers] > 0).sum() > 100                  # the floor is hit without the plane
     assert (kept[:, floor_layers] > 0).sum() == 0
     assert (kept[:, box_layers] > 0).sum() == (plain[:, box_layers] > 0).sum() > 0
+
+
+def test_floor_pose_reads_a_floor_rising_ahead_as_positive_pitch():
+    # A level camera looking along world +x: camera z -> x, x -> -y, y (down) -> -z.
+    R = np.array([[0.0, 0.0, 1.0], [-1.0, 0.0, 0.0], [0.0, -1.0, 0.0]])
+    a = np.radians(5.0)
+    n_up = np.array([-np.sin(a), 0.0, np.cos(a)])                   # world: rises along +x
+    pitch, h = floor_pose((R.T @ n_up, 0.7), R)
+    assert abs(pitch - 5.0) < 1e-6 and h == 0.7
+    assert floor_pose(None, R) is None
 
 
 def test_build_route_fields_no_route():

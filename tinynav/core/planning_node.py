@@ -1017,6 +1017,21 @@ def build_route_fields(route_xy, shape, origin, resolution):
     return path_dist_map, remaining_map, route_heading_map, True
 
 
+def floor_pose(floor, R):
+    """(pitch_deg, height_m) of a fitted floor `(n, d)` seen from a camera with world
+    rotation `R`: its slope along the camera's heading, + rising ahead, and the camera's
+    height over it. None without a floor."""
+    if floor is None:
+        return None
+    n = R @ floor[0]
+    fwd = R @ np.array([0.0, 0.0, 1.0])
+    h = np.hypot(fwd[0], fwd[1])
+    if h < 1e-6 or n[2] <= 0:
+        return None
+    slope = -(n[0] * fwd[0] + n[1] * fwd[1]) / h / n[2]
+    return float(np.degrees(np.arctan(slope))), float(floor[1])
+
+
 # === PlanningNode class ===
 class PlanningNode(Node):
     """Occupancy-grid + ESDF + trajectory-library planner.
@@ -1102,6 +1117,7 @@ class PlanningNode(Node):
         self.origin = np.array(self.grid_shape) * self.resolution / -2.
         self.step = 4
         self._floor_rng = np.random.default_rng(0)
+        self._floor = None    # floor_pose of the last frame, for /planning/gate
         # The library's dt, and the spacing of the stamped waypoints published.
         self._traj_dt = SAMPLE_PERIOD_NS / NANOSECONDS_PER_SECOND
 
@@ -1599,6 +1615,7 @@ class PlanningNode(Node):
         # Floor hits are judged on the floor this frame's depth shows, not the one the
         # camera's height assumes: a depth that reads the floor tilted lifts it into the band.
         floor = fit_floor(depth, fx, fy, cx, cy, self._floor_rng)
+        self._floor = floor_pose(floor, T[:3, :3])
         plane = None if floor is None else np.array([*floor[0], floor[1], FLOOR_CLEARANCE_M])
         new_occ = run_raycasting_loopy(depth, T, self.grid_shape, fx, fy, cx, cy, self.origin, self.step, self.resolution,
                                        False, plane)
@@ -1920,6 +1937,8 @@ class PlanningNode(Node):
                 'sel_vx': round(sel_vx, 3),
                 'sel_omega': round(sel_omega, 3),
                 'follow': follow,
+                'floor_pitch': None if self._floor is None else round(self._floor[0], 1),
+                'floor_h': None if self._floor is None else round(self._floor[1], 3),
                 'ms': {**self._step_ms,
                        'step': round((time.perf_counter() - self._step_t0) * 1e3, 1)},
             })))
