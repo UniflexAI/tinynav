@@ -5,7 +5,7 @@ from sensor_msgs.msg import Image, CameraInfo, PointField
 from nav_msgs.msg import Path, Odometry, OccupancyGrid
 from cv_bridge import CvBridge
 import numpy as np
-from scipy.ndimage import distance_transform_edt, binary_dilation
+from scipy.ndimage import binary_dilation
 from scipy.spatial.transform import Rotation as R
 from numba import njit
 import message_filters
@@ -16,7 +16,7 @@ import sensor_msgs_py.point_cloud2 as pc2
 from std_msgs.msg import Header
 from codetiming import Timer
 import cv2
-from tinynav.core.math_utils import rotvec_to_matrix, quat_to_matrix, matrix_to_quat, msg2np
+from tinynav.core.math_utils import rotvec_to_matrix, quat_to_matrix, matrix_to_quat, msg2np, obstacle_esdf
 from tinynav.core.robot_specs import ROBOT_CONFIG, ObstacleConfig
 
 # === Helper functions ===
@@ -606,7 +606,7 @@ class PlanningNode(Node):
                 self.occupancy_grid, self.origin, self.resolution,
                 robot_z=T[2, 3], config=self.obstacle_config,
             )
-            ESDF_map = distance_transform_edt(~obstacle_mask).astype(np.float32) * self.resolution
+            ESDF_map = obstacle_esdf(obstacle_mask, self.resolution)
 
         with Timer(name='vis', text="[{name}] Elapsed time: {milliseconds:.0f} ms"):
             self.publish_3d_occupancy_cloud_with_esdf(self.occupancy_grid, ESDF_map, self.resolution, self.origin)

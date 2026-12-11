@@ -1,17 +1,21 @@
 
 import numpy as np
 import time
+import types
 import sys
 import os
 from numba import njit
+from scipy.ndimage import distance_transform_edt
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'tinynav', 'core'))
 from planning_node import (
     run_raycasting_loopy,
     generate_trajectory_library_3d,
     goal_heading_error,
+    score_trajectories_by_ESDF,
+    PlanningNode,
 )
-from tinynav.core.math_utils import matrix_to_quat
+from tinynav.core.math_utils import matrix_to_quat, obstacle_esdf
 from tinynav.tinynav_cpp_bind import run_raycasting_cpp
 
 @njit
@@ -245,6 +249,54 @@ def test_heading_fade_is_monotonic_in_distance():
     assert abs(terms[2] - terms[3]) < 1e-9, f"heading penalty not saturated past the fade distance: {terms}"
     assert abs(terms[2] - _HEADING_WEIGHT * np.pi / 2) < 1e-9, f"saturated penalty {terms[2]} != full weight"
 
+def test_a_grid_with_no_obstacle_reads_far_everywhere():
+    """No obstacle: the grid's diagonal everywhere, flat. One obstacle anywhere: as scipy."""
+    esdf = obstacle_esdf(np.zeros((110, 100), bool), 0.05)
+    assert esdf.dtype == np.float32
+    assert (esdf == np.float32(np.hypot(110, 100) * 0.05)).all()
+    assert (obstacle_esdf(np.zeros((4, 5, 6), bool), 0.05) == np.float32(np.sqrt(4**2 + 5**2 + 6**2) * 0.05)).all()
+    for i, j in ((0, 0), (40, 70), (109, 99)):
+        mask = np.zeros((110, 100), bool)
+        mask[i, j] = True
+        np.testing.assert_array_equal(obstacle_esdf(mask, 0.05),
+                                      distance_transform_edt(~mask).astype(np.float32) * 0.05)
+
+def test_an_empty_grid_scores_a_trajectory_at_its_corner_as_clear():
+    origin, res = np.array([-2.5, -2.5, -0.25]), 0.05
+    pose = np.concatenate([origin + res / 2, matrix_to_quat(_FACING_X)])  # in cell (0, 0)
+    esdf = obstacle_esdf(np.zeros((100, 100), bool), res)
+    scores, _ = score_trajectories_by_ESDF(pose[None, None, :], esdf, origin, res, safety_radius=0.1)
+    assert scores[0] == 0.0
+
+class _Capture:
+    def publish(self, msg):
+        self.msg = msg
+
+def _views_of(mask):
+    """(height map BGR, occupancy grid values) the planner publishes for `mask`."""
+    from cv_bridge import CvBridge
+    from std_msgs.msg import Header
+    node = types.SimpleNamespace(bridge=CvBridge(), height_map_pub=_Capture(), occupancy_grid_pub=_Capture())
+    esdf = obstacle_esdf(mask, 0.05)
+    PlanningNode.publish_height_map(node, None, esdf, Header())
+    PlanningNode.publish_2d_occupancy_grid(node, esdf, (0.0, 0.0, 0.0), 0.05, Header().stamp)
+    img = node.bridge.imgmsg_to_cv2(node.height_map_pub.msg)
+    grid = np.frombuffer(bytes(node.occupancy_grid_pub.msg.data), np.int8).reshape(mask.shape, order='F')
+    return img, grid
+
+def test_an_empty_grid_shows_no_obstacle_at_the_corner():
+    """No obstacle: the height map is the far colour all over, the occupancy grid zero all over."""
+    import cv2
+    img, grid = _views_of(np.zeros((100, 100), bool))
+    assert (img == cv2.applyColorMap(np.full((1, 1), 255, np.uint8), cv2.COLORMAP_JET)[0, 0]).all()
+    assert (grid == 0).all()
+
+def test_one_obstacle_shows_where_it_is():
+    mask = np.zeros((100, 100), bool)
+    mask[40, 70] = True
+    img, grid = _views_of(mask)
+    assert grid[40, 70] == 100 and (grid > 0).sum() > 1 and len(np.unique(img.reshape(-1, 3), axis=0)) > 1
+
 if __name__ == "__main__":
     test_goal_heading_error()
     test_goal_behind_curves_toward_target()
@@ -252,4 +304,8 @@ if __name__ == "__main__":
     test_goal_abeam_turns_while_driving()
     test_heading_fades_within_arrival_radius()
     test_heading_fade_is_monotonic_in_distance()
+    test_a_grid_with_no_obstacle_reads_far_everywhere()
+    test_an_empty_grid_scores_a_trajectory_at_its_corner_as_clear()
+    test_an_empty_grid_shows_no_obstacle_at_the_corner()
+    test_one_obstacle_shows_where_it_is()
     test_run_raycasting_comparison()
