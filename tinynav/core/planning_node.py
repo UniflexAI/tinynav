@@ -22,6 +22,7 @@ from nav_msgs.msg import Path, Odometry, OccupancyGrid
 from cv_bridge import CvBridge
 import numpy as np
 from scipy.ndimage import distance_transform_edt, binary_dilation
+from tinynav.core.math_utils import obstacle_esdf
 from dataclasses import replace
 from numba import njit
 import rclpy
@@ -1627,7 +1628,7 @@ class PlanningNode(Node):
             robot_z=T[2, 3], config=self.obstacle_config, climb_region=climb_region,
             step_m=self._climb_step_m,
         )
-        ESDF_map = distance_transform_edt(~obstacle_mask).astype(np.float32) * self.resolution
+        ESDF_map = obstacle_esdf(obstacle_mask, self.resolution)
         return climb_region, obstacle_mask, ESDF_map
 
     def generate_trajectories(self, init_p, init_q, v_allow, extra_turn=None):
