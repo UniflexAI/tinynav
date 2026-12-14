@@ -22,6 +22,10 @@ from tinynav.core.math_utils import msg2np
 from tinynav.core.robot_specs import (ROBOT_CONFIG, FOOTPRINT_SCALE_DIRECTIONS,
                                       FOOTPRINT_SCALE_IN_USE_TOPIC, footprint_scale_valid)
 
+#: The least time, by the mask's stamps, between two height maps and grids: the app's planning view reads
+#: them at 5 Hz and the traces at 2 Hz, while the planner's mask comes at about 12 Hz.
+VIS_MIN_PERIOD_S = 0.2
+
 ESDF_CLOUD_FIELDS = [
     PointField(name="x", offset=0, datatype=PointField.FLOAT32, count=1),
     PointField(name="y", offset=4, datatype=PointField.FLOAT32, count=1),
@@ -80,6 +84,7 @@ class PlanningVisNode(Node):
         self.mask = None  # (header, resolution, mask-plane origin, esdf) of the latest mask
         self.grid_msg = None
         self.grid_sub = None
+        self.made_at = None  # the stamp of the mask the last height map and grid were made from
         self.create_subscription(OccupancyGrid, "/planning/obstacle_mask", self.mask_callback, 10)
         self.create_subscription(Odometry, "/slam/odometry_visual", self.odom_callback, 10)
         # The footprint_scale planning checks with right now, per direction (the loaded
@@ -105,6 +110,11 @@ class PlanningVisNode(Node):
         wants_grid = self.occupancy_grid_pub.get_subscription_count() > 0
         if not (wants_map or wants_grid or self.grid_sub is not None):
             return
+        # The voxels pair each step's mask with its grid, so they take every one.
+        stamp = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+        if self.grid_sub is None and self.made_at is not None and 0.0 <= stamp - self.made_at < VIS_MIN_PERIOD_S:
+            return
+        self.made_at = stamp
         mask, resolution, origin = decode_mask(msg)
         esdf = distance_transform_edt(~mask).astype(np.float32) * resolution
         self.mask = (msg.header, resolution, origin, esdf)

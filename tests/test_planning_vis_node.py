@@ -114,3 +114,29 @@ if __name__ == "__main__":
     test_footprint_outlines_the_control_rectangle()
     test_the_footprint_drawn_is_the_one_checked()
     test_the_outline_follows_the_factors_planning_says_it_uses()
+
+
+def test_height_map_and_grid_at_most_every_vis_period():
+    class Pub:
+        def __init__(self):
+            self.sent = 0
+
+        def get_subscription_count(self):
+            return 1
+
+        def publish(self, _msg):
+            self.sent += 1
+
+    X, Y, Z, resolution = 20, 20, 4, 0.05
+    planning = types.SimpleNamespace(origin=np.zeros(3), grid_shape=(X, Y, Z), resolution=resolution,
+                                     obstacle_mask_pub=_Capture())
+    node = types.SimpleNamespace(height_map_pub=Pub(), occupancy_grid_pub=Pub(), grid_sub=None,
+                                 made_at=None, mask=None, grid_msg=None,
+                                 bridge=planning_vis_node.CvBridge(), voxels_pub=Pub(), voxels_esdf_pub=Pub())
+    node.publish_clouds = lambda: None
+    for t in (0.0, 0.1, 0.25, 0.3, 0.5):
+        PlanningNode.publish_obstacle_mask(planning, np.zeros((X, Y), bool),
+                                           Time(sec=int(t), nanosec=int(round(t % 1 * 1e9))))
+        planning_vis_node.PlanningVisNode.mask_callback(node, planning.obstacle_mask_pub.msg)
+    assert (node.height_map_pub.sent, node.occupancy_grid_pub.sent) == (3, 3)   # 0.0, 0.25, 0.5
+
