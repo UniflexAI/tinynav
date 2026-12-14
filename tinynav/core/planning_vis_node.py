@@ -14,11 +14,10 @@ from cv_bridge import CvBridge
 from geometry_msgs.msg import Point32
 from nav_msgs.msg import OccupancyGrid, Odometry
 from rclpy.node import Node
-from scipy.ndimage import distance_transform_edt
 from sensor_msgs.msg import Image, PointCloud, PointCloud2, PointField
 from std_msgs.msg import Float32, Header
 
-from tinynav.core.math_utils import msg2np
+from tinynav.core.math_utils import msg2np, obstacle_esdf
 from tinynav.core.robot_specs import (ROBOT_CONFIG, FOOTPRINT_SCALE_DIRECTIONS,
                                       FOOTPRINT_SCALE_IN_USE_TOPIC, footprint_scale_valid)
 
@@ -116,7 +115,7 @@ class PlanningVisNode(Node):
             return
         self.made_at = stamp
         mask, resolution, origin = decode_mask(msg)
-        esdf = distance_transform_edt(~mask).astype(np.float32) * resolution
+        esdf = obstacle_esdf(mask, resolution)
         self.mask = (msg.header, resolution, origin, esdf)
         if wants_map:
             img = cv2.applyColorMap(np.clip(esdf / 2.0 * 255, 0, 255).astype(np.uint8), cv2.COLORMAP_JET)
