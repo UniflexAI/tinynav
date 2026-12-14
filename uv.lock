@@ -4082,7 +4082,7 @@ requires-dist = [
     { name = "tokenizers", specifier = ">=0.15.0" },
     { name = "torch", marker = "extra == '3dgs'", specifier = ">=2.4,<2.11" },
     { name = "tyro" },
-    { name = "unitree-sdk2py", marker = "extra == 'unitree'", git = "https://github.com/junlinp/unitree_sdk2_python.git?rev=800103eab7e045336b1c40186cda5023dbd05821" },
+    { name = "unitree-sdk2py", marker = "extra == 'unitree'", git = "https://github.com/unitreerobotics/unitree_sdk2_python.git?rev=814556d15970dd2ecf1c9984e845ca02ab07e206" },
     { name = "uvicorn", extras = ["standard"], specifier = ">=0.29.0" },
     { name = "viser" },
 ]
@@ -4405,7 +4405,7 @@ wheels = [
 [[package]]
 name = "unitree-sdk2py"
 version = "1.0.1"
-source = { git = "https://github.com/junlinp/unitree_sdk2_python.git?rev=800103eab7e045336b1c40186cda5023dbd05821#800103eab7e045336b1c40186cda5023dbd05821" }
+source = { git = "https://github.com/unitreerobotics/unitree_sdk2_python.git?rev=814556d15970dd2ecf1c9984e845ca02ab07e206#814556d15970dd2ecf1c9984e845ca02ab07e206" }
 dependencies = [
     { name = "cyclonedds" },
     { name = "numpy" },
