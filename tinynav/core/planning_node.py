@@ -335,6 +335,8 @@ def generate_trajectory_library_3d(
 ROTATE_DEG = np.array([d for d in range(-165, 181, 15) if d != 0], dtype=np.float64)
 #: How far a turn in place has to be able to drive afterwards for it to be offered.
 ROTATE_THEN_GO_M = 0.5
+#: Steer-then-straight turns: the corrections a 3 s constant arc overshoots.
+STEER_DEG = np.array([5.0, 10.0, 15.0])
 
 
 @njit(cache=True)
@@ -369,6 +371,36 @@ def generate_rotate_then_go(init_p, init_q, deltas_rad, turn_rate, go_speed, go_
         params[k, 1] = sign * turn_rate
         durations[k] = abs(d) / turn_rate + go_m / go_speed
     return trajectories, params, durations
+
+
+@njit(cache=True)
+def generate_steer_then_straight(init_p, init_q, speeds, deltas_rad, turn_rate, dt, num_steps):
+    """Per speed, per delta, either way: drive at that speed turning by the delta at
+    `turn_rate`, then straight. Returns (trajectories, params); params are (speed,
+    signed turn_rate) in the lattice's omega convention."""
+    n = len(speeds) * len(deltas_rad) * 2
+    trajectories = np.empty((n, num_steps, 7))
+    params = np.empty((n, 2))
+    k = 0
+    for vx in speeds:
+        for d in deltas_rad:
+            for sign in (-1.0, 1.0):
+                p = init_p.copy()
+                q = quat_to_matrix(init_q)
+                turned = 0.0
+                for i in range(num_steps):
+                    step = min(turn_rate * dt, d - turned)
+                    if step > 1e-9:
+                        q = q @ rotvec_to_matrix(np.array([0.0, sign * step, 0.0]))
+                        turned += step
+                    p += q @ np.array([0.0, 0.0, vx * dt])
+                    trajectories[k, i, :3] = p
+                    trajectories[k, i, 3:] = matrix_to_quat(q)
+                    trajectories[k, i, 2] = init_p[2]
+                params[k, 0] = vx
+                params[k, 1] = sign * turn_rate
+                k += 1
+    return trajectories, params
 
 
 def _hold_to(trajectories, num_steps):
@@ -800,12 +832,13 @@ def select_by_time(vx, yaw, scores, arrive_t, end_rem, end_dev, end_rerr, end_ge
     return int(tied[np.lexsort((t[tied], flips, motion))[0]])
 
 
-def carried_row(params, is_turn, vx, omega):
+def carried_row(params, not_constant, vx, omega):
     """Index of this frame's lattice or reverse row that is last frame's (vx, omega)
     choice, or -1. A constant (vx, omega) row is the same motion from any pose, so
     it is matched, not rebuilt: same direction of travel and of turn, then the
-    nearest omega, then the nearest vx (the speed cap moves the vx samples)."""
-    same = (~is_turn & (np.sign(params[:, 0]) == np.sign(vx))
+    nearest omega, then the nearest vx (the speed cap moves the vx samples).
+    `not_constant` marks the rows that are not (turns in place, steers)."""
+    same = (~not_constant & (np.sign(params[:, 0]) == np.sign(vx))
             & (np.sign(params[:, 1]) == np.sign(omega)))
     idx = np.flatnonzero(same)
     if not len(idx):
@@ -1213,6 +1246,7 @@ class PlanningNode(Node):
         self.last_param = (0.0, 0.0)  # (vx, omega) of the last selected trajectory
         self._last_yaw = 0.0  # its first step's world yaw rate
         self._turn_heading = None  # world heading the last choice turns to, if a turn row
+        self._last_steer = False  # the last choice was a steer-then-straight row
 
         self.create_subscription(Odometry, '/control/target_pose', self.target_pose_callback, 10)
         self.target_pose = None
@@ -1690,9 +1724,10 @@ class PlanningNode(Node):
         return climb_region, obstacle_mask, ESDF_map
 
     def generate_trajectories(self, init_p, init_q, v_allow, extra_turn=None):
-        """(trajectories, params, durations, is_turn): the lattice, rotate-then-go and
-        the reverse vocabulary, all held to the longest so they stack. `extra_turn`
-        (rad) is one more rotate-then-go delta, the last of the turn rows."""
+        """(trajectories, params, durations, is_turn, is_steer): the lattice,
+        steer-then-straight, rotate-then-go and the reverse vocabulary, all held to the
+        longest so they stack. `extra_turn` (rad) is one more rotate-then-go delta, the
+        last of the turn rows."""
         dt, w = self._traj_dt, ROBOT_CONFIG.max_angular_vel
         lattice, lattice_params = generate_trajectory_library_3d(
             init_p=init_p, init_q=init_q,
@@ -1703,6 +1738,10 @@ class PlanningNode(Node):
             turn_slowdown=self._traj_turn_slowdown,
             min_angular_vel=ROBOT_CONFIG.min_angular_vel,
         )
+        moving = lattice_params[:, 0] > 0.0
+        steers, steer_params = generate_steer_then_straight(
+            init_p, init_q, np.unique(lattice_params[moving, 0]), np.deg2rad(STEER_DEG),
+            ROBOT_CONFIG.min_angular_vel, dt, lattice.shape[1])
         longest = np.pi / w + ROTATE_THEN_GO_M / self._vx_min
         turns, turn_params, turn_durations = generate_rotate_then_go(
             init_p, init_q, np.append(np.deg2rad(ROTATE_DEG), [] if extra_turn is None else [extra_turn]), w, self._vx_min, ROTATE_THEN_GO_M, dt,
@@ -1710,13 +1749,17 @@ class PlanningNode(Node):
         vocab, vocab_params = generate_predefined_trajectory_vocabularies(init_p=init_p, init_q=init_q)
         rollout = (lattice.shape[1] - 1) * dt
         n = turns.shape[1]
-        trajectories = np.concatenate([_hold_to(lattice, n), turns, _hold_to(vocab, n)])
-        params = np.concatenate([lattice_params, turn_params, vocab_params])
-        durations = np.concatenate([np.full(len(lattice), rollout), turn_durations,
+        trajectories = np.concatenate([_hold_to(lattice, n), _hold_to(steers, n), turns,
+                                       _hold_to(vocab, n)])
+        params = np.concatenate([lattice_params, steer_params, turn_params, vocab_params])
+        durations = np.concatenate([np.full(len(lattice) + len(steers), rollout), turn_durations,
                                     np.full(len(vocab), rollout)])
+        is_steer = np.zeros(len(trajectories), dtype=bool)
+        is_steer[len(lattice):len(lattice) + len(steers)] = True
         is_turn = np.zeros(len(trajectories), dtype=bool)
-        is_turn[len(lattice):len(lattice) + len(turns)] = True
-        return trajectories, params, durations, is_turn
+        k = len(lattice) + len(steers)
+        is_turn[k:k + len(turns)] = True
+        return trajectories, params, durations, is_turn, is_steer
 
     def score_trajectories(self, trajectories, params, ESDF_map, path_dist_map, remaining_map,
                            route_heading_map, target, has_route):
@@ -1814,13 +1857,16 @@ class PlanningNode(Node):
             # lattice row as itself, and a finished turn as its straight go.
             rem = None if self._turn_heading is None else turn_remainder(
                 init_q, self._turn_heading, ROBOT_CONFIG.max_angular_vel * self._traj_dt)
-            trajectories, params, durations, is_turn = self.generate_trajectories(
+            trajectories, params, durations, is_turn, is_steer = self.generate_trajectories(
                 init_p, init_q, v_allow, rem)
             if rem is not None:
                 carry = int(np.flatnonzero(is_turn)[-1])
+            elif self._last_steer:
+                # A steer is not carried: its (vx, omega) would match the full arc.
+                carry = -1
             else:
                 row = self.last_param if self._turn_heading is None else (self._vx_min, 0.0)
-                carry = carried_row(params, is_turn, row[0], row[1])
+                carry = carried_row(params, is_turn | is_steer, row[0], row[1])
 
         with self._timed('route fields'):
             route_xy = self._route_in_world()
@@ -1932,6 +1978,7 @@ class PlanningNode(Node):
             self.last_param = params[sel]
             self._last_yaw = float(yaws[sel])
             self._turn_heading = float(heading_of_pose7(trajectories[sel][-1])) if is_turn[sel] else None
+            self._last_steer = bool(is_steer[sel])
 
             # `fwd_ok` is what tells the two standstills apart: 0 means blocked,
             # anything else means stuck by cost with somewhere to go.

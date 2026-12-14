@@ -19,6 +19,7 @@ from planning_node import (run_raycasting_loopy, build_route_fields, score_traje
                            REVERSE_CAREFUL_SPEED, REVERSE_CAREFUL_M,
                            ARRIVE_M, ARRIVE_TICKS, ARRIVE_TICK_S,
                            generate_rotate_then_go, ROTATE_DEG, ROTATE_THEN_GO_M,
+                           generate_steer_then_straight, STEER_DEG,
                            footprint_lattice, footprint_cells, PlanningNode, ROBOT_CONFIG,
                            reverse_armed, REVERSE_ENTER_M, REVERSE_EXIT_M,
                            generate_trajectory_library_3d, heading_of_pose7, angle_between,
@@ -912,6 +913,18 @@ def test_the_lattice_turns_only_at_rates_the_chassis_executes():
             max_lat_acc=0.5, min_angular_vel=0.2)
         assert sum(1 for vx, w in params if vx == 0.0) == 1
         assert all(w == 0.0 or abs(w) >= 0.2 for _, w in params)
+
+
+def test_a_steer_turns_by_its_delta_and_then_drives_straight():
+    trajs, params = generate_steer_then_straight(
+        np.zeros(3), _LEVEL_Q, np.array([0.3, 0.6]), np.deg2rad(STEER_DEG), 0.2, 0.1, 31)
+    start = heading_of_pose7(np.concatenate([np.zeros(3), _LEVEL_Q]))
+    assert len(trajs) == 2 * len(STEER_DEG) * 2
+    for traj, (vx, w), deg in zip(trajs, params, np.repeat(np.tile(STEER_DEG, 2), 2)):
+        assert np.rad2deg(angle_between(heading_of_pose7(traj[-1]), start)) == pytest.approx(deg)
+        tail = np.diff(traj[-5:, :2], axis=0)
+        assert np.allclose(np.linalg.norm(tail, axis=1), vx * 0.1)
+        assert np.allclose(np.cross(tail[:-1], tail[1:]), 0.0, atol=1e-12)
 
 
 def test_every_turn_in_place_drives_on_after_it():
