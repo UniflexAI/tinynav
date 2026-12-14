@@ -24,7 +24,8 @@ from planning_node import (run_raycasting_loopy, build_route_fields, score_traje
                            reverse_armed, REVERSE_ENTER_M, REVERSE_EXIT_M,
                            generate_trajectory_library_3d, heading_of_pose7, angle_between,
                            route_left_at, around_obstacles, route_blocked_ahead,
-                           build_obstacle_map, fit_floor, floor_pose)
+                           build_obstacle_map, fit_floor, floor_pose,
+                           Stall, STALL_S, STALL_M)
 from robot_specs import FLOOR_CLEARANCE_M
 from tinynav.tinynav_cpp_bind import run_raycasting_cpp
 
@@ -1109,6 +1110,13 @@ def test_armed_the_careful_reverse_opens_only_when_the_full_one_is_blocked():
     assert list(admit_reverse([0.0, inf, 0.0], params, False)) == [0.0, inf, inf]
 
 
+def test_a_checked_back_off_keeps_the_careful_reverse_s_own_collision():
+    params = np.array([[0.4, 0.0], [-REVERSE_SPEED, 0.0], [-REVERSE_CAREFUL_SPEED, 0.0]])
+    inf = np.inf
+    assert list(admit_reverse([inf, inf, 0.5], params, True, checked=True)) == [inf, inf, 0.5]
+    assert list(admit_reverse([inf, inf, inf], params, True, checked=True)) == [inf, inf, inf]
+
+
 def test_the_careful_reverse_stops_after_its_length():
     trajs, params = generate_predefined_trajectory_vocabularies(init_q=_LEVEL_Q)
     careful = trajs[np.flatnonzero(np.isclose(params[:, 0], -REVERSE_CAREFUL_SPEED))[0]]
@@ -1326,7 +1334,8 @@ def test_planning_reads_the_body_footprint_only_to_log_it():
         return sum(1 for n in ast.walk(node) if isinstance(n, ast.Attribute) and n.attr in body
                    and isinstance(n.value, ast.Name) and n.value.id == 'ROBOT_CONFIG')
 
-    init = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == '__init__')
+    node = next(n for n in ast.walk(tree) if isinstance(n, ast.ClassDef) and n.name == 'PlanningNode')
+    init = next(n for n in node.body if isinstance(n, ast.FunctionDef) and n.name == '__init__')
     assert reads(tree) == reads(init) == 3
 
 
@@ -1495,3 +1504,48 @@ def test_a_g1_turns_to_a_heading_led_by_its_own_carry_and_no_bursts():
     for name in ('go2', 'go2w', 'as2', 'as2w', 'b2', 'b2w'):
         assert turn(getattr(robot_specs, f'{name.upper()}_CONFIG')) == (13.0, True, 5.0), name
     assert turn(G1_CONFIG) == (7.0, False, 0.0)
+
+
+def _drive(stall, track, live=True, counting=None, dt=0.1):
+    """Feed `track` (xy per frame, dt apart); the frames that back off."""
+    counting = live if counting is None else counting
+    return [i for i, xy in enumerate(track)
+            if stall.update(i * dt, xy, live, counting)]
+
+
+def test_no_progress_after_moving_backs_off_until_it_has_backed_the_careful_length():
+    s = Stall()
+    moving = [(0.05 * i, 0.0) for i in range(5)]                 # 0.2 m: armed
+    stuck = [moving[-1]] * int(STALL_S / 0.1 + 3)
+    fired = _drive(s, moving + stuck)
+    assert fired and fired[0] == len(moving) - 1 + int(round(STALL_S / 0.1))
+    # Backing: it keeps backing until REVERSE_CAREFUL_M, then plans again.
+    t0 = len(moving + stuck) * 0.1
+    assert s.update(t0, (0.2 - REVERSE_CAREFUL_M / 2, 0.0), True, True)
+    assert not s.update(t0 + 0.1, (0.2 - REVERSE_CAREFUL_M, 0.0), True, True)
+
+
+def test_steady_progress_never_backs_off():
+    assert _drive(Stall(), [(0.03 * i, 0.0) for i in range(200)]) == []
+
+
+def test_standing_still_from_the_start_is_the_chassis_starting_not_a_stall():
+    assert _drive(Stall(), [(0.0, 0.0)] * 100) == []
+
+
+def test_not_live_strict_stop_paused_or_arrived_never_backs_off_and_restarts_the_count():
+    s = Stall()
+    track = [(0.05 * i, 0.0) for i in range(5)] + [(0.2, 0.0)] * 100
+    assert _drive(s, track, live=False) == []
+    s = Stall()
+    _drive(s, [(0.05 * i, 0.0) for i in range(5)])
+    s.update(10.0, (0.2, 0.0), False, True)        # a strict stop: armed state gone
+    assert _drive(s, [(0.2, 0.0)] * 100) == []
+
+
+def test_a_turn_in_place_does_not_count_as_no_progress_and_does_not_disarm():
+    s = Stall()
+    _drive(s, [(0.05 * i, 0.0) for i in range(5)])
+    assert _drive(s, [(0.2, 0.0)] * 100, counting=False) == []
+    assert _drive(s, [(0.2, 0.0)] * 100) != []
+

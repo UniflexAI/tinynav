@@ -445,17 +445,19 @@ def generate_predefined_trajectory_vocabularies(
     return trajectories, params
 
 
-def admit_reverse(scores, params, should_reverse):
+def admit_reverse(scores, params, should_reverse, checked=False):
     """`scores` with exactly one reverse row open while the gate is armed, and none
     while it is not: the full reverse when it is clear, else the careful one, which
     is open whatever it hits -- a robot armed to back off with its nose on an obstacle
-    cell otherwise has every row in collision and stands there (122, 2026-10-12)."""
+    cell otherwise has every row in collision and stands there (122, 2026-10-12).
+    `checked` keeps the careful row's own score instead: a back-off with the front
+    clear (the no-progress one) does not back into what is behind."""
     scores = np.array(scores, dtype=float)
     full = np.flatnonzero(np.isclose(params[:, 0], -REVERSE_SPEED))
     careful = np.flatnonzero(np.isclose(params[:, 0], -REVERSE_CAREFUL_SPEED))
     if not should_reverse or np.isfinite(scores[full]).all():
         scores[careful] = np.inf
-    else:
+    elif not checked:
         scores[careful] = 0.0
     return scores
 
@@ -508,6 +510,62 @@ def reverse_armed(front_clearance, resolution, engaged=False):
     """
     threshold = REVERSE_EXIT_M if engaged else REVERSE_ENTER_M
     return front_clearance <= threshold + resolution / 2
+
+
+#: No progress: driving to a goal and moved less than STALL_M in STALL_S arms the
+#: careful reverse for one back-off (REVERSE_CAREFUL_M, or STALL_S if it cannot get
+#: that far), then plans as before. It catches what the reverse gate cannot: a leg on
+#: an obstacle the grid has decayed out of the blind spot under the camera, a foot
+#: slipping, every row blocked by cells under the body while the front reads clear.
+STALL_S = 3.0
+STALL_M = 0.10
+
+
+class Stall:
+    """The no-progress back-off's state. `update` once a planning frame."""
+
+    def __init__(self):
+        self._start = None    # xy where the goal went live, until it has moved STALL_M
+        self._armed = False
+        self._anchor = None   # (t, xy): where progress was last measured from
+        self._backing = None  # (t, xy): where the back-off started
+
+    def update(self, t, xy, live, counting):
+        """Whether this frame backs off. `t` in seconds, `xy` the robot centre in the
+        odometry frame (a relocalization does not move it).
+
+        `live`: the plan is being driven to a goal -- nav on, not paused, not arrived,
+        not strict follow's stop. Off ends a back-off, and on again the robot has to
+        move STALL_M before a stall counts: the chassis takes seconds to start walking.
+        `counting`: live and not turning in place, which does not move `xy`."""
+        xy = np.asarray(xy, dtype=float)
+        if not live:
+            self._start = self._anchor = self._backing = None
+            self._armed = False
+            return False
+        if self._backing is not None:
+            t0, xy0 = self._backing
+            if counting and np.hypot(*(xy - xy0)) < REVERSE_CAREFUL_M and t - t0 < STALL_S:
+                return True
+            self._backing = None
+            self._anchor = (t, xy)
+        if not self._armed:
+            if self._start is None:
+                self._start = xy
+            if np.hypot(*(xy - self._start)) < STALL_M:
+                return False
+            self._armed, self._start = True, None
+        if not counting:
+            self._anchor = None
+            return False
+        if self._anchor is None or np.hypot(*(xy - self._anchor[1])) >= STALL_M:
+            self._anchor = (t, xy)
+            return False
+        if t - self._anchor[0] >= STALL_S:
+            self._backing = (t, xy)
+            self._anchor = None
+            return True
+        return False
 
 
 @njit(cache=True)
@@ -1150,6 +1208,15 @@ class PlanningNode(Node):
         #: corridor opens past REVERSE_EXIT_M. It was lost in merge `3a69dbc`, whose
         #: subject says it brings in #247's reverse gate.
         self.reverse_engaged = False
+        self._stall = Stall()
+        self._last_turn = False   # last frame chose a turn in place
+        # The no-progress back-off counts only while cmd_vel_control drives the plan.
+        self._nav_paused, self._nav_active = False, False
+        _latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+        self.create_subscription(Bool, '/nav/paused',
+                                 lambda m: setattr(self, '_nav_paused', bool(m.data)), _latched)
+        self.create_subscription(Bool, '/nav/active',
+                                 lambda m: setattr(self, '_nav_active', bool(m.data)), _latched)
         self._last_hits = None   # this frame's raycast, for the predicted clearance
         # One: planning takes the newest depth frame. It measured no shorter wait than two
         # (pilot's docs/obstacle-latency.md); kept by the operator's choice.
@@ -1851,6 +1918,7 @@ class PlanningNode(Node):
             # one there is nothing to generate or score. The occupancy grid, the ESDF
             # and the speed cap above are maintained either way.
             if self.target_pose is None:
+                self._stall.update(stamp, init_p[:2], False, False)
                 return
             # Last frame's choice is offered again, rebuilt from here: a turn in place by
             # what is left of it (the 15 deg grid has no row for a half-done turn), a
@@ -1912,10 +1980,19 @@ class PlanningNode(Node):
         with self._timed('pub'):
             n_fwd_ok = sum(1 for i in range(len(trajectories))
                            if params[i][0] > 1e-3 and scores[i] != float('inf'))
-            should_reverse = reverse_armed(front_clearance, self.resolution,
-                                           self.reverse_engaged)
-            self.reverse_engaged = should_reverse
-            scores = admit_reverse(scores, params, should_reverse)
+            armed = reverse_armed(front_clearance, self.resolution, self.reverse_engaged)
+            self.reverse_engaged = armed
+            # map_node's arrival circles, from the camera pose; the route at the
+            # control centre is where scoring reads it.
+            here_arrived = (ROBOT_CONFIG.arrival_distance(T, target) < ARRIVE_M
+                            and (not has_route or rem_here <= self.route_terminal_band))
+            live = (self._nav_active and not self._nav_paused and follow != 2
+                    and not here_arrived)
+            stalled = self._stall.update(stamp, init_p[:2], live, live and not self._last_turn)
+            if stalled and not armed:
+                self.get_logger().warn('No progress: backing off')
+            should_reverse = armed or stalled
+            scores = admit_reverse(scores, params, should_reverse, checked=not armed)
 
             _world_heading = heading_of_pose7
 
@@ -1955,10 +2032,6 @@ class PlanningNode(Node):
                 dh = _world_heading(traj[1]) - _world_heading(traj[0])
                 return float(np.arctan2(np.sin(dh), np.cos(dh)) / self._traj_dt)
 
-            # map_node's arrival circles, from the camera pose; the route at the
-            # control centre is where scoring reads it.
-            here_arrived = (ROBOT_CONFIG.arrival_distance(T, target) < ARRIVE_M
-                            and (not has_route or rem_here <= self.route_terminal_band))
             yaws = np.array([_yaw_rate(t) for t in trajectories])
             v_nom = max(float(v_allow), self._vx_min, 0.1)
             # A row's way to the target, and the heading it is judged by, go around what
@@ -1978,6 +2051,7 @@ class PlanningNode(Node):
             self.last_param = params[sel]
             self._last_yaw = float(yaws[sel])
             self._turn_heading = float(heading_of_pose7(trajectories[sel][-1])) if is_turn[sel] else None
+            self._last_turn = bool(is_turn[sel])
             self._last_steer = bool(is_steer[sel])
 
             # `fwd_ok` is what tells the two standstills apart: 0 means blocked,
@@ -2012,6 +2086,7 @@ class PlanningNode(Node):
             _finite = [i for i in range(len(trajectories)) if scores[i] != float('inf')]
             self.gate_pub.publish(String(data=json.dumps({
                 'should_reverse': bool(should_reverse),
+                'stalled': bool(stalled),
                 'front_clr': round(float(front_clearance), 3),
                 'front_pred': round(float(front_pred), 3),
                 'v_allow': round(v_allow, 3),
