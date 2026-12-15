@@ -25,6 +25,8 @@ class LooperBridgeNode(Node):
     def __init__(self, args):
         super().__init__("looper_bridge_node")
         self.args = args
+        from tinynav.llm.sim_faults import PoseFaults
+        self.sim_faults=PoseFaults.from_environment()
         self.bridge = CvBridge()
 
         self.cached_camera_info = None
@@ -82,7 +84,9 @@ class LooperBridgeNode(Node):
 
     def vio_100hz_callback(self, pose_msg: PoseStamped):
         # /camera/camera/vio_100hz already reports T_world_camera.
-        T_world_camera = pose_msg2np(pose_msg)
+        T_world_camera = self.sim_faults.apply(pose_msg2np(pose_msg))
+        if T_world_camera is None:
+            return
         odom_msg = np2msg(T_world_camera, pose_msg.header.stamp, "world", "camera")
         self.odom_pub.publish(odom_msg)
         self.get_logger().info(
@@ -197,8 +201,10 @@ class LooperBridgeNode(Node):
         T_world_camera = pose_msg2np(pose_msg)
         stamp = pose_msg.header.stamp
 
-        odom_msg = self.build_odom(T_world_camera, stamp)
-        self.odom_visual_pub.publish(odom_msg)
+        corrupted=self.sim_faults.apply(T_world_camera)
+        odom_msg = self.build_odom(corrupted, stamp) if corrupted is not None else None
+        if odom_msg is not None:
+            self.odom_visual_pub.publish(odom_msg)
         depth_m = self.decode_depth_meters(depth_msg)
         depth_out = self.build_depth_msg(depth_m, stamp)
         disparity_vis_msg = self.build_disparity_vis(depth_m, stamp)
@@ -222,11 +228,11 @@ class LooperBridgeNode(Node):
         self.slam_camera_info_pub.publish(camera_info_out)
         self.camera_info_alias_pub.publish(camera_info_out)
 
-        if self.should_add_keyframe(T_world_camera, stamp):
+        if odom_msg is not None and not self.sim_faults.control.get("drop_keyframes") and self.should_add_keyframe(corrupted, stamp):
             self.keyframe_pose_visual_pub.publish(odom_msg)
             self.keyframe_image_pub.publish(image_out)
             self.keyframe_depth_pub.publish(depth_out)
-            self.last_keyframe_pose = T_world_camera.copy()
+            self.last_keyframe_pose = corrupted.copy()
             self.last_keyframe_time = self.stamp_to_sec(stamp)
 
 

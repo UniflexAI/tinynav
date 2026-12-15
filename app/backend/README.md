@@ -143,3 +143,8 @@ app/backend/
   gray, occupied cells are dark, unknown cells are medium gray.
 - **POI storage**: POIs are read from and written to `{map_path}/pois.json`,
   which is the same format used by `tool/poi_editor.py`.
+
+## Native visual assistant
+
+The Operate assistant is built into this app and uses the native `/llm` API.
+See [the LLM guide](../../tinynav/llm/README.md) for setup, behavior and verification.

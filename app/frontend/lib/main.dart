@@ -4,6 +4,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'core/providers.dart';
+import 'llm/assistant.dart';
 import 'pages/home_page.dart';
 import 'pages/setup_page.dart';
 
@@ -29,6 +30,7 @@ class TinyNavApp extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final ip = ref.watch(deviceIpProvider);
+    final assistantOpen = ref.watch(operateAssistantOpenProvider);
     return MaterialApp(
       title: 'TinyNav',
       debugShowCheckedModeBanner: false,
@@ -71,7 +73,7 @@ class TinyNavApp extends ConsumerWidget {
         ),
       ),
       builder: (context, child) {
-        if (!kIsWeb || child == null) return child ?? const SizedBox.shrink();
+        if (!kIsWeb || child == null || assistantOpen) return child ?? const SizedBox.shrink();
 
         return LayoutBuilder(
           builder: (context, constraints) {

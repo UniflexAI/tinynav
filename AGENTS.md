@@ -52,3 +52,12 @@ This repo hosts **TinyNav**, a ROS 2 Humble–based stereo SLAM + mapping + plan
 - Performance-critical functions in `planning_node.py` and `map_node.py` are JIT-compiled; keep signatures/NumPy dtypes unchanged.
 - Use ASCII and preserve existing coding style; add concise comments only where logic is non-obvious.
 - Style: favor compact code; avoid broad `try/except` wrappers (fail fast). Keep comments sparse—use them mainly to explain design intent or non-obvious decisions.
+
+## AI copilot follow-ups
+
+Shared assistant behaviour must be maintained in both this native integration
+(`tinynav/llm`, `app/frontend/lib/llm`) and the Pilot plugin/app companions
+(deepmirrorinc/tinynav-pilot-plugins and deepmirrorinc/tinynav-app). Update and test
+both in the same round for task states, round transcripts and arrival/timeout
+settings. Preserve each runtime's control ownership and record paired PRs. Keep
+personal model settings, credentials, images, histories and web builds out of Git.

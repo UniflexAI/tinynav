@@ -78,7 +78,10 @@ def nav_nodes_enable():
     node = _require_node()
     if node._nav_nodes_running:
         raise HTTPException(409, 'Nav nodes already running')
-    node.cmd_start_nav_nodes()
+    try:
+        node.cmd_start_nav_nodes()
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from None
     return {'ok': True}
 
 
@@ -108,7 +111,7 @@ def nav_resume():
 @router.post('/nodes/disable')
 def nav_nodes_disable():
     node = _require_node()
-    if not node._nav_nodes_running:
-        raise HTTPException(409, 'Nav nodes not running')
+    if not node._nav_nodes_running and node._cmd_vel_proc is None:
+        raise HTTPException(409, 'Navigation and local motion control are not running')
     node.cmd_stop_nav_nodes()
     return {'ok': True}
