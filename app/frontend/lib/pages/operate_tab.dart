@@ -16,6 +16,9 @@ import 'esdf_colormap_layer.dart';
 import 'local_voxel_painter.dart';
 import 'map_painter.dart';
 import 'planning_painter.dart';
+import 'perspective_scene.dart';
+
+enum _OccMode { chase, flat, orbit }
 
 const double _maxLinear = 0.5;   // m/s
 const double _maxAngular = 1.0;  // rad/s
@@ -44,7 +47,7 @@ class _OperateTabState extends ConsumerState<OperateTab> {
   bool _navArrived = false;
   bool _showFootprint = true;
   bool _localMapFill = false;
-  bool _showLocal3d = false;
+  _OccMode _occMode = _OccMode.chase;
 
   @override
   void initState() {
@@ -161,7 +164,7 @@ class _OperateTabState extends ConsumerState<OperateTab> {
                         showGlobalPath: _showGlobalPath,
                         showFootprint: _showFootprint,
                         fillViewport: _localMapFill,
-                        show3d: _showLocal3d,
+                        mode: _occMode,
                       ),
               ),
               if (planning != null)
@@ -194,8 +197,8 @@ class _OperateTabState extends ConsumerState<OperateTab> {
                         mainAxisSize: MainAxisSize.min,
                         children: [
                           _LocalViewModeButton(
-                            show3d: _showLocal3d,
-                            onTap: () => setState(() => _showLocal3d = !_showLocal3d),
+                            mode: _occMode,
+                            onTap: () => setState(() => _occMode = _OccMode.values[(_occMode.index + 1) % _OccMode.values.length]),
                           ),
                           const SizedBox(width: 6),
                           _LocalMapScaleButton(
@@ -336,7 +339,7 @@ class _LocalPlanningView extends ConsumerStatefulWidget {
   final bool showGlobalPath;
   final bool showFootprint;
   final bool fillViewport;
-  final bool show3d;
+  final _OccMode mode;
 
   const _LocalPlanningView({
     this.planning,
@@ -346,7 +349,7 @@ class _LocalPlanningView extends ConsumerStatefulWidget {
     this.showGlobalPath = true,
     this.showFootprint = true,
     this.fillViewport = false,
-    this.show3d = false,
+    required this.mode,
   });
 
   @override
@@ -500,6 +503,22 @@ class _LocalPlanningViewState extends ConsumerState<_LocalPlanningView> {
   @override
   Widget build(BuildContext context) {
     final p = widget.planning;
+    // Screen coordinates in the chase view cannot be used as planar targets.
+    if (widget.mode == _OccMode.chase) {
+      return ClipRRect(
+        borderRadius: BorderRadius.circular(16),
+        child: PerspectiveScene(
+          frame: p,
+          obstacles: widget.showObstacle,
+          path: widget.showGlobalPath,
+          plan: widget.showTrajectory,
+          hull: widget.showFootprint,
+          live: p != null,
+          enabled: true,
+          fill: widget.fillViewport,
+        ),
+      );
+    }
     final gi = p?.gridInfo;
     final localAspectRatio =
         (gi != null && gi.height > 0) ? gi.width / gi.height : 1.0;
@@ -527,7 +546,7 @@ class _LocalPlanningViewState extends ConsumerState<_LocalPlanningView> {
                     ? TrajPoint(_pendingTarget!.x, _pendingTarget!.y)
                     : p?.navTargetPose;
 
-                final content = widget.show3d
+                final content = widget.mode == _OccMode.orbit
                     ? _Local3dPlanningView(planning: p)
                     : InteractiveViewer(
                         transformationController: _txCtrl,
@@ -795,10 +814,10 @@ class _Local3dPlanningViewState extends State<_Local3dPlanningView> {
 }
 
 class _LocalViewModeButton extends StatelessWidget {
-  final bool show3d;
+  final _OccMode mode;
   final VoidCallback onTap;
 
-  const _LocalViewModeButton({required this.show3d, required this.onTap});
+  const _LocalViewModeButton({required this.mode, required this.onTap});
 
   @override
   Widget build(BuildContext context) {
@@ -812,7 +831,7 @@ class _LocalViewModeButton extends StatelessWidget {
           border: Border.all(color: Colors.white12),
         ),
         child: Text(
-          show3d ? '3D' : '2D',
+          switch (mode) { _OccMode.chase => 'Go2', _OccMode.flat => '2D', _OccMode.orbit => '3D' },
           style: const TextStyle(
             color: Colors.white70,
             fontSize: 11,
