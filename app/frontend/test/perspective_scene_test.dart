@@ -70,9 +70,45 @@ void main() {
               path: true,
               plan: true,
               hull: true,
-              live: true,
-              enabled: true,
               fill: false)));
+  testWidgets('world skips identical telemetry but follows visible changes',
+      (tester) async {
+    Future<CustomPainter> draw(
+        {double x = 0,
+        double target = 1,
+        double end = 1,
+        double voxel = 1,
+        double stamp = 0}) async {
+      await tester.pumpWidget(MaterialApp(
+          home: Scaffold(
+              body: PerspectiveScene(
+                  frame: PlanningState(
+                      localized: false,
+                      globalPath: const [],
+                      trajectory: [const TrajPoint(0, 0), TrajPoint(end, 0)],
+                      odomPose:
+                          Pose(x: x, y: 0, z: .5, yaw: 0, timestamp: stamp),
+                      navTargetPose: TrajPoint(target, 0),
+                      voxelPoints: [VoxelPoint(voxel, .2, .25)]),
+                  obstacles: true,
+                  path: true,
+                  plan: true,
+                  hull: true,
+                  fill: false))));
+      final paints = find.descendant(
+          of: find.byType(PerspectiveScene),
+          matching: find.byType(CustomPaint));
+      return tester.widget<CustomPaint>(paints.first).painter!;
+    }
+
+    await draw();
+    final base = await draw();
+    expect((await draw(stamp: 2)).shouldRepaint(base), isFalse);
+    expect((await draw(x: .1)).shouldRepaint(base), isTrue);
+    expect((await draw(target: 2)).shouldRepaint(base), isTrue);
+    expect((await draw(end: 2)).shouldRepaint(base), isTrue);
+    expect((await draw(voxel: .7)).shouldRepaint(base), isTrue);
+  });
   testWidgets('wheel and scale signals zoom, clamp, and reset', (tester) async {
     await tester.pumpWidget(scene());
     final view = find.byType(PerspectiveScene);
@@ -140,17 +176,15 @@ void main() {
   testWidgets('Perspective indicates missing, live, hidden and stale data',
       (tester) async {
     Future<void> show(
-            {PlanningState? data, bool live = true, bool plan = true}) =>
+            {PlanningState? data, bool obstacles = true, bool plan = true}) =>
         tester.pumpWidget(MaterialApp(
             home: Scaffold(
                 body: PerspectiveScene(
                     frame: data,
-                    obstacles: true,
+                    obstacles: obstacles,
                     path: true,
                     plan: plan,
                     hull: true,
-                    live: live,
-                    enabled: true,
                     fill: false))));
     await show();
     expect(find.text('Waiting for pose'), findsOneWidget);
@@ -160,7 +194,7 @@ void main() {
     await tester.pump(const Duration(milliseconds: 400));
     await show(data: frame, plan: false);
     expect(find.text('Trajectory hidden'), findsOneWidget);
-    await show(data: frame, live: false);
-    expect(find.text('Map stale'), findsOneWidget);
+    await show(data: frame, obstacles: false);
+    expect(find.text('Obstacles hidden'), findsOneWidget);
   });
 }

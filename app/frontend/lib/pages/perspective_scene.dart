@@ -16,14 +16,21 @@ double occGap(Offset p, Rect body) {
   return math.sqrt(dx * dx + dy * dy);
 }
 
+const _palette = [
+  Color(0xff10cfc0),
+  Color(0xff79edab),
+  Color(0xffe6ec70),
+  Color(0xffff9957),
+  Color(0xffbf86fa)
+];
+
 // Relative to the Go2 display band, not an estimated ground plane.
 Color elevationInk(double z, double light) {
   const stops = [0.0, .14, .28, .43, .60];
-  const inks = [0xff10cfc0, 0xff79edab, 0xffe6ec70, 0xffff9957, 0xffbf86fa];
-  Color ink = Color(inks.last);
+  Color ink = _palette.last;
   for (int i = 1; i < stops.length; i++) {
     if (z <= stops[i]) {
-      ink = Color.lerp(Color(inks[i - 1]), Color(inks[i]),
+      ink = Color.lerp(_palette[i - 1], _palette[i],
           ((z - stops[i - 1]) / (stops[i] - stops[i - 1])).clamp(0, 1))!;
       break;
     }
@@ -33,7 +40,7 @@ Color elevationInk(double z, double light) {
 
 class PerspectiveScene extends StatefulWidget {
   final PlanningState? frame;
-  final bool obstacles, path, plan, hull, live, enabled, fill;
+  final bool obstacles, path, plan, hull, fill;
   const PerspectiveScene(
       {super.key,
       required this.frame,
@@ -41,8 +48,6 @@ class PerspectiveScene extends StatefulWidget {
       required this.path,
       required this.plan,
       required this.hull,
-      required this.live,
-      required this.enabled,
       required this.fill});
   @override
   State<PerspectiveScene> createState() => _SceneState();
@@ -72,7 +77,7 @@ class _SceneState extends State<PerspectiveScene> {
     _updateGeometry();
     final p = widget.frame?.odomPose, a = previous;
     final model = dog;
-    if (p == null || !widget.live || model == null) {
+    if (p == null || model == null) {
       previous = null;
       rest();
       return;
@@ -84,7 +89,9 @@ class _SceneState extends State<PerspectiveScene> {
               p.timestamp == a.timestamp &&
               p.x == a.x &&
               p.y == a.y &&
-              p.yaw == a.yaw)) return;
+              p.yaw == a.yaw)) {
+        return;
+      }
       if (t - last < .04) return;
       final dt = (p.timestamp ?? 0) - (a.timestamp ?? 0);
       model.gait.observe(a, p, dt > 0 && dt < 1 ? dt : t - last);
@@ -149,11 +156,7 @@ class _SceneState extends State<PerspectiveScene> {
   void _updateGeometry() {
     final p = widget.frame;
     final step = p?.gridInfo?.resolution ?? .05;
-    if (!widget.enabled ||
-        !widget.obstacles ||
-        p == null ||
-        !step.isFinite ||
-        step <= 0) {
+    if (!widget.obstacles || p == null || !step.isFinite || step <= 0) {
       _surface = null;
       _points = null;
       return;
@@ -181,25 +184,22 @@ class _SceneState extends State<PerspectiveScene> {
   @override
   Widget build(BuildContext context) {
     final p = widget.frame;
-    final planned = widget.plan &&
-        widget.live &&
-        widget.enabled &&
-        (p?.trajectory.length ?? 0) > 1;
-    final note = p?.odomPose == null
-        ? 'Waiting for pose'
-        : !widget.enabled
-            ? 'Local map off'
-            : !widget.live
-                ? 'Map stale'
-                : !widget.obstacles
-                    ? 'Obstacles hidden'
-                    : p!.voxelPoints.isEmpty || p.odomPose?.z == null
-                        ? 'Waiting for voxels'
-                        : planned
-                            ? 'Local trajectory'
-                            : widget.plan
-                                ? 'No trajectory'
-                                : 'Trajectory hidden';
+    final planned = widget.plan && (p?.trajectory.length ?? 0) > 1;
+    final zoom = scale * (widget.fill ? 1.2 : 1);
+    final note = switch (p) {
+      _ when p?.odomPose == null => 'Waiting for pose',
+      _ when !widget.obstacles => 'Obstacles hidden',
+      _ when p!.voxelPoints.isEmpty || p.odomPose?.z == null =>
+        'Waiting for voxels',
+      _ when !widget.plan => 'Trajectory hidden',
+      _ => planned ? 'Local trajectory' : 'No trajectory',
+    };
+    final status = Row(mainAxisSize: MainAxisSize.min, children: [
+      Icon(planned ? Icons.route : Icons.layers_outlined,
+          size: 15, color: planned ? Colors.lightBlueAccent : Colors.white60),
+      const SizedBox(width: 6),
+      Text(note, style: const TextStyle(color: Colors.white, fontSize: 12)),
+    ]);
     return Listener(
         onPointerSignal: _onSignal,
         child: GestureDetector(
@@ -217,133 +217,77 @@ class _SceneState extends State<PerspectiveScene> {
               return Stack(fit: StackFit.expand, children: [
                 RepaintBoundary(
                     child: CustomPaint(
-                        painter: _World(dog, widget, _surface, orbit,
-                            scale * (widget.fill ? 1.2 : 1)))),
+                        painter: _World(dog, widget, _surface, orbit, zoom))),
                 if (dog != null && p?.odomPose != null)
                   IgnorePointer(
                       child: RepaintBoundary(
                           child: CustomPaint(
-                              painter: DogLayer(
-                                  dog!,
-                                  scale * (widget.fill ? 1.2 : 1),
-                                  orbit,
-                                  frames)))),
+                              painter: DogLayer(dog!, zoom, orbit, frames)))),
                 if (constraints.maxHeight >= 210 &&
                     constraints.maxWidth >= 300 &&
-                    widget.live &&
-                    widget.enabled &&
                     widget.obstacles &&
                     p?.voxelPoints.isNotEmpty == true)
-                  const Positioned(
-                      right: 12,
-                      bottom: 92,
-                      child: IgnorePointer(
-                          child: DecoratedBox(
-                              decoration: BoxDecoration(
-                                  color: Color(0xd5101927),
-                                  borderRadius:
-                                      BorderRadius.all(Radius.circular(12))),
-                              child: Padding(
-                                  padding: EdgeInsets.symmetric(
-                                      horizontal: 10, vertical: 6),
-                                  child: Row(
-                                      mainAxisSize: MainAxisSize.min,
-                                      children: [
-                                        Text('Low  ',
-                                            style: TextStyle(
-                                                color: Colors.white,
-                                                fontSize: 11)),
-                                        DecoratedBox(
-                                            decoration: BoxDecoration(
-                                                borderRadius: BorderRadius.all(
-                                                    Radius.circular(3)),
-                                                gradient:
-                                                    LinearGradient(colors: [
-                                                  Color(0xff10cfc0),
-                                                  Color(0xff79edab),
-                                                  Color(0xffe6ec70),
-                                                  Color(0xffff9957),
-                                                  Color(0xffbf86fa)
-                                                ])),
-                                            child:
-                                                SizedBox(width: 82, height: 6)),
-                                        Text('  High',
-                                            style: TextStyle(
-                                                color: Colors.white,
-                                                fontSize: 11))
-                                      ]))))),
-                if (widget.live &&
-                    widget.enabled &&
-                    widget.obstacles &&
-                    p?.odomPose != null)
                   Positioned(
                       right: 12,
-                      bottom: 56,
-                      width: half,
-                      child: const FittedBox(
-                          fit: BoxFit.scaleDown,
-                          alignment: Alignment.centerRight,
-                          child: IgnorePointer(
-                              child: DecoratedBox(
-                                  decoration: BoxDecoration(
-                                      color: Color(0xd5101927),
-                                      borderRadius: BorderRadius.all(
-                                          Radius.circular(12))),
-                                  child: Padding(
-                                      padding: EdgeInsets.symmetric(
-                                          horizontal: 9, vertical: 7),
-                                      child: Text.rich(TextSpan(
-                                          style: TextStyle(
-                                              fontSize: 11,
-                                              color: Colors.white),
-                                          children: [
-                                            TextSpan(
-                                                text: '▣ ',
-                                                style: TextStyle(
-                                                    color: Color(0xffff7068))),
-                                            TextSpan(text: '≤30 cm   '),
-                                            TextSpan(
-                                                text: '▣ ',
-                                                style: TextStyle(
-                                                    color: Color(0xffffbe53))),
-                                            TextSpan(text: '≤80 cm'),
-                                          ]))))))),
-                Positioned(
-                    left: 14,
-                    bottom: 56,
-                    width: half,
-                    child: FittedBox(
-                        fit: BoxFit.scaleDown,
-                        alignment: Alignment.centerLeft,
-                        child: IgnorePointer(
-                            child: DecoratedBox(
-                                decoration: BoxDecoration(
-                                    color: const Color(0xD5101927),
-                                    borderRadius: BorderRadius.circular(12),
-                                    border: Border.all(color: Colors.white12)),
-                                child: Padding(
-                                    padding: const EdgeInsets.symmetric(
-                                        horizontal: 11, vertical: 7),
-                                    child: Row(
-                                        mainAxisSize: MainAxisSize.min,
-                                        children: [
-                                          Icon(
-                                              planned
-                                                  ? Icons.route
-                                                  : Icons.layers_outlined,
-                                              size: 15,
-                                              color: planned
-                                                  ? Colors.lightBlueAccent
-                                                  : Colors.white60),
-                                          const SizedBox(width: 6),
-                                          Text(note,
-                                              style: const TextStyle(
-                                                  color: Colors.white,
-                                                  fontSize: 12)),
-                                        ])))))),
+                      bottom: 92,
+                      child: _badge(_heightLegend, 10, 6)),
+                if (widget.obstacles && p?.odomPose != null)
+                  _lowerBadge(_badge(_gapLegend, 9, 7), half, right: true),
+                _lowerBadge(
+                    _badge(status, 11, 7,
+                        border: Border.all(color: Colors.white12)),
+                    half),
               ]);
             })));
   }
+}
+
+Widget _lowerBadge(Widget child, double width, {bool right = false}) =>
+    Positioned(
+        left: right ? null : 14,
+        right: right ? 12 : null,
+        bottom: 56,
+        width: width,
+        child: FittedBox(
+            fit: BoxFit.scaleDown,
+            alignment: right ? Alignment.centerRight : Alignment.centerLeft,
+            child: child));
+
+Widget _badge(Widget child, double x, double y, {Border? border}) =>
+    IgnorePointer(
+        child: DecoratedBox(
+            decoration: BoxDecoration(
+                color: const Color(0xd5101927),
+                borderRadius: BorderRadius.circular(12),
+                border: border),
+            child: Padding(
+                padding: EdgeInsets.symmetric(horizontal: x, vertical: y),
+                child: child)));
+
+const _legendStyle = TextStyle(fontSize: 11, color: Colors.white);
+const _heightLegend = Row(mainAxisSize: MainAxisSize.min, children: [
+  Text('Low  ', style: _legendStyle),
+  DecoratedBox(
+      decoration: BoxDecoration(
+          borderRadius: BorderRadius.all(Radius.circular(3)),
+          gradient: LinearGradient(colors: _palette)),
+      child: SizedBox(width: 82, height: 6)),
+  Text('  High', style: _legendStyle),
+]);
+const _gapLegend = Text.rich(TextSpan(style: _legendStyle, children: [
+  TextSpan(text: '▣ ', style: TextStyle(color: Color(0xffff7068))),
+  TextSpan(text: '≤30 cm   '),
+  TextSpan(text: '▣ ', style: TextStyle(color: Color(0xffffbe53))),
+  TextSpan(text: '≤80 cm'),
+]));
+
+bool _samePath(List<TrajPoint> a, List<TrajPoint> b) {
+  if (identical(a, b)) return true;
+  if (a.length != b.length) return false;
+  for (var i = 0; i < a.length; i++) {
+    if (a[i].x != b[i].x || a[i].y != b[i].y) return false;
+  }
+  return true;
 }
 
 class _World extends CustomPainter {
@@ -352,12 +296,32 @@ class _World extends CustomPainter {
   final OccSurface? surface;
   final Go2View? dog;
   _World(this.dog, this.scene, this.surface, this.orbit, this.zoom);
+  // Only compare fields drawn here. New timestamps need not repaint a stationary scene.
   @override
-  bool shouldRepaint(_World old) =>
-      old.dog != dog ||
-      old.scene != scene ||
-      old.orbit != orbit ||
-      old.zoom != zoom;
+  bool shouldRepaint(covariant _World old) {
+    if (old.dog != dog ||
+        old.orbit != orbit ||
+        old.zoom != zoom ||
+        old.surface != surface ||
+        old.scene.hull != scene.hull ||
+        old.scene.plan != scene.plan ||
+        old.scene.path != scene.path) {
+      return true;
+    }
+    final a = old.scene.frame, b = scene.frame;
+    if (identical(a, b)) return false;
+    if (a == null || b == null) return true;
+    final p = a.odomPose, q = b.odomPose, g = a.gridInfo, h = b.gridInfo;
+    return (p?.x, p?.y, p?.z, p?.yaw) != (q?.x, q?.y, q?.z, q?.yaw) ||
+        (g?.originX, g?.originY, g?.width, g?.height, g?.resolution) !=
+            (h?.originX, h?.originY, h?.width, h?.height, h?.resolution) ||
+        (a.navTargetPose?.x, a.navTargetPose?.y) !=
+            (b.navTargetPose?.x, b.navTargetPose?.y) ||
+        !_samePath(a.footprint, b.footprint) ||
+        (scene.path && !_samePath(a.globalPath, b.globalPath)) ||
+        (scene.plan && !_samePath(a.trajectory, b.trajectory));
+  }
+
   @override
   void paint(Canvas canvas, Size size) {
     final bounds = Offset.zero & size;
@@ -395,8 +359,7 @@ class _World extends CustomPainter {
     }
 
     final fp = [for (final p in data.footprint) local(p.x, p.y)];
-    final box =
-        fp.length >= 3 && scene.enabled ? (Path()..addPolygon(fp, true)) : null;
+    final box = fp.length >= 3 ? (Path()..addPolygon(fp, true)) : null;
     final rect = box?.getBounds() ?? const Rect.fromLTWH(-.16, -.31, .32, .62);
     final mid = rect.center;
     final co = math.cos(orbit), si = math.sin(orbit);
@@ -404,27 +367,17 @@ class _World extends CustomPainter {
     double depth(Offset a) => (a.dy - mid.dy) * co + (a.dx - mid.dx) * si;
     Offset project(Offset a, [double z = 0]) {
       final f = depth(a), r = (a.dx - mid.dx) * co - (a.dy - mid.dy) * si;
-      final k = unit * 3.1 / math.max(.65, 3.1 + .854 * f - .52 * z);
+      final k = unit * 3.1 / math.max(_nearPlane, 3.1 + .854 * f - .52 * z);
       return Offset(size.width * .5 + r * k,
           size.height * .635 - (f * .52 + z * .854) * k);
     }
 
-    final pen = Paint()
-      ..strokeCap = StrokeCap.round
-      ..strokeJoin = StrokeJoin.round;
-    void line(Offset a, Offset b, int color, double width) {
-      canvas.drawLine(
-          a,
-          b,
-          pen
-            ..color = Color(color)
-            ..strokeWidth = width);
-    }
-
-    void poly(List<Offset> v, int color) {
-      canvas.drawPath(
-          Path()..addPolygon(v, true), Paint()..color = Color(color));
-    }
+    Paint stroke(int ink, double width, {bool round = false}) => Paint()
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = width
+      ..strokeCap = round ? StrokeCap.round : StrokeCap.butt
+      ..strokeJoin = round ? StrokeJoin.round : StrokeJoin.miter
+      ..color = Color(ink);
 
     final lattice = Path(), major = Path();
     Offset at(double r, double f) =>
@@ -439,18 +392,8 @@ class _World extends CustomPainter {
       ruled(at(i * .1, -1.8), at(i * .1, 6), i % 5 == 0);
       if (i >= -18) ruled(at(-6, i * .1), at(6, i * .1), i % 5 == 0);
     }
-    canvas.drawPath(
-        lattice,
-        Paint()
-          ..style = PaintingStyle.stroke
-          ..strokeWidth = .65
-          ..color = const Color(0x387cdbc9));
-    canvas.drawPath(
-        major,
-        Paint()
-          ..style = PaintingStyle.stroke
-          ..strokeWidth = 1
-          ..color = const Color(0x6689eddf));
+    canvas.drawPath(lattice, stroke(0x387cdbc9, .65));
+    canvas.drawPath(major, stroke(0x6689eddf, 1));
     canvas.drawRect(
         bounds,
         Paint()
@@ -460,7 +403,7 @@ class _World extends CustomPainter {
               colors: [Color(0xff09172c), Color(0xe609172c), Color(0x0009172c)],
               stops: [0, .105, .30]).createShader(bounds));
     final grid = data.gridInfo;
-    if (grid != null && scene.enabled) {
+    if (grid != null) {
       final corners = [
         for (final o in [
           Offset.zero,
@@ -470,9 +413,11 @@ class _World extends CustomPainter {
         ])
           project(local(grid.originX + o.dx, grid.originY + o.dy))
       ];
-      poly(corners, 0x1316d8ba);
+      canvas.drawPath(Path()..addPolygon(corners, true),
+          Paint()..color = const Color(0x1316d8ba));
+      final edge = stroke(0x4899f3d9, 1, round: true);
       for (int i = 0; i < 4; i++) {
-        line(corners[i], corners[(i + 1) % 4], 0x4899f3d9, 1);
+        canvas.drawLine(corners[i], corners[(i + 1) % 4], edge);
       }
     }
     void route(List<TrajPoint> pts, bool bright) {
@@ -493,52 +438,35 @@ class _World extends CustomPainter {
           path.lineTo(b.dx, b.dy);
         }
       }
-      void stroke(int ink, double width) => canvas.drawPath(
-          path,
-          Paint()
-            ..color = Color(ink)
-            ..style = PaintingStyle.stroke
-            ..strokeWidth = width
-            ..strokeCap = StrokeCap.round
-            ..strokeJoin = StrokeJoin.round);
+      void trace(int ink, double width) =>
+          canvas.drawPath(path, stroke(ink, width, round: true));
       if (bright) {
-        stroke(0x502c9bff, 20);
-        stroke(0xff196aff, 9);
-        stroke(0xff93ebff, 3);
+        trace(0x502c9bff, 20);
+        trace(0xff196aff, 9);
+        trace(0xff93ebff, 3);
       } else {
-        stroke(0xffecf5ff, 2);
+        trace(0xffecf5ff, 2);
       }
     }
 
     if (scene.path) route(data.globalPath, false);
-    if (scene.plan && scene.live && scene.enabled) route(data.trajectory, true);
+    if (scene.plan) route(data.trajectory, true);
     final mesh = surface;
     if (mesh != null && pose.z != null) {
-      paintOccupancy(
-          canvas, mesh, pose.z!, rect, local, depth, project, scene.live);
+      paintOccupancy(canvas, mesh, pose.z!, rect, local, depth, project);
     }
     if (scene.hull && box != null) {
       final outline = Path()
         ..addPolygon(fp.map((p) => project(p)).toList(), true);
       canvas.drawPath(outline, Paint()..color = const Color(0x225cdcff));
-      canvas.drawPath(
-          outline,
-          Paint()
-            ..style = PaintingStyle.stroke
-            ..strokeWidth = 1.4
-            ..color = const Color(0xbb90ffed));
+      canvas.drawPath(outline, stroke(0xbb90ffed, 1.4));
     }
-    for (final mark in [data.navTargetPose]) {
-      if (mark == null || !scene.live || !scene.enabled) continue;
+    final mark = data.navTargetPose;
+    if (mark != null) {
       final at = local(mark.x, mark.y);
-      if (3.1 + .854 * depth(at) < .65) continue;
-      canvas.drawCircle(
-          project(at),
-          7,
-          Paint()
-            ..style = PaintingStyle.stroke
-            ..strokeWidth = 3
-            ..color = Colors.orange);
+      if (3.1 + .854 * depth(at) >= _nearPlane) {
+        canvas.drawCircle(project(at), 7, stroke(0xffff9800, 3));
+      }
     }
     if (dog == null) {
       canvas.drawPath(

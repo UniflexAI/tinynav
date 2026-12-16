@@ -509,8 +509,6 @@ class _LocalPlanningViewState extends ConsumerState<_LocalPlanningView> {
           path: widget.showGlobalPath,
           plan: widget.showTrajectory,
           hull: widget.showFootprint,
-          live: p != null,
-          enabled: true,
           fill: widget.fillViewport,
         ),
       );

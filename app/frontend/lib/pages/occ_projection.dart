@@ -84,8 +84,7 @@ void paintOccupancy(
     Rect body,
     Offset Function(double, double) local,
     double Function(Offset) depth,
-    Offset Function(Offset, double) project,
-    bool live) {
+    Offset Function(Offset, double) project) {
   final faces = <({
     double d,
     List<Offset> points,
@@ -107,7 +106,7 @@ void paintOccupancy(
     final a = pts[1] - pts.first, b = pts.last - pts.first;
     if ((a.dx * b.dy - a.dy * b.dx) * face.sign >= 0) return;
     final light = const [.28, .60, 1.0][face.axis];
-    final near = live && gap <= .8;
+    final near = gap <= .8;
     faces.add((
       d: clipped.fold<double>(0, (sum, p) => sum + p.distance) / pts.length,
       points: pts,
@@ -117,10 +116,7 @@ void paintOccupancy(
           : gap <= .3
               ? const Color(0xffff3557)
               : const Color(0xffffb331),
-      colors: [
-        for (final p in clipped)
-          live ? elevationInk(p.z, light) : const Color(0xff627387)
-      ]
+      colors: [for (final p in clipped) elevationInk(p.z, light)]
     ));
   });
   faces.sort((a, b) => b.d.compareTo(a.d));
