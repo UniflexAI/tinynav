@@ -1,11 +1,5 @@
 import '../core/models.dart';
 
-typedef OccBlock = ({
-  VoxelPoint center,
-  double width,
-  double length,
-  double height
-});
 typedef Cell = (int, int, int);
 
 // A face spans a rectangle in the two axes following its normal, cyclically.
@@ -29,37 +23,18 @@ class OccSurface {
   final List<OccFace> faces;
   OccSurface._(this.origin, this.step, this.faces);
 
-  factory OccSurface(List<VoxelPoint> points, double step,
-      {List<OccBlock>? blocks, int? maxSpan}) {
+  factory OccSurface(List<VoxelPoint> points, double step) {
     final cells = <Cell>{};
-    final first =
-        blocks == null ? points.firstOrNull : blocks.firstOrNull?.center;
-    if (first == null) return OccSurface._(const VoxelPoint(0, 0, 0), step, []);
-    VoxelPoint start(OccBlock b) => VoxelPoint(
-        b.center.x - (b.width - step) / 2,
-        b.center.y - (b.length - step) / 2,
-        b.center.z - (b.height - step) / 2);
-    final origin = blocks == null ? first : start(blocks.first);
+    final origin = points.firstOrNull;
+    if (origin == null)
+      return OccSurface._(const VoxelPoint(0, 0, 0), step, []);
     Cell index(VoxelPoint p) => (
           ((p.x - origin.x) / step).round(),
           ((p.y - origin.y) / step).round(),
           ((p.z - origin.z) / step).round()
         );
-    if (blocks == null) {
-      for (final p in points) {
-        cells.add(index(p));
-      }
-    } else {
-      for (final b in blocks) {
-        final (x, y, z) = index(start(b));
-        for (int i = 0; i < (b.width / step).round(); i++) {
-          for (int j = 0; j < (b.length / step).round(); j++) {
-            for (int k = 0; k < (b.height / step).round(); k++) {
-              cells.add((x + i, y + j, z + k));
-            }
-          }
-        }
-      }
+    for (final p in points) {
+      cells.add(index(p));
     }
     final faces = <OccFace>[];
     for (int axis = 0; axis < 3; axis++) {
@@ -84,12 +59,11 @@ class OccSurface {
         for (final (u, v) in sorted) {
           if (!remaining.contains((u, v))) continue;
           int w = 1, h = 1;
-          while ((maxSpan == null || w < maxSpan) &&
-              remaining.contains((u + w, v))) {
+          while (remaining.contains((u + w, v))) {
             w++;
           }
           rows:
-          while (maxSpan == null || h < maxSpan) {
+          while (true) {
             for (int i = 0; i < w; i++) {
               if (!remaining.contains((u + i, v + h))) break rows;
             }
