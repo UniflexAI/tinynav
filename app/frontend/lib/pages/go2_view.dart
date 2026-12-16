@@ -7,10 +7,27 @@ import 'package:flutter/services.dart';
 import 'go2_gait.dart';
 import 'package:flutter/rendering.dart';
 
+typedef _Triangle = ({double depth, List<Offset> points, Color color});
+
 // Unitree home pose. Never used for navigation or collision geometry.
 class Go2View {
-  final ByteData data;
-  Go2View(this.data);
+  final Float32List _xyz;
+  final List<Color> _colors;
+  final _fixed = <_Triangle>[];
+  bool _wasMoving = false;
+
+  Go2View(ByteData data)
+      : _xyz = Float32List((data.lengthInBytes ~/ 21) * 9),
+        _colors = [
+          for (int i = 18; i < data.lengthInBytes; i += 21)
+            Color.fromARGB(255, data.getUint8(i), data.getUint8(i + 1),
+                data.getUint8(i + 2))
+        ] {
+    for (int i = 0; i < _xyz.length; i++) {
+      _xyz[i] =
+          data.getInt16((i ~/ 9) * 21 + (i % 9) * 2, Endian.little) * .0001;
+    }
+  }
   static Future<Go2View> load() async =>
       Go2View(await rootBundle.load('assets/go2/go2.bin'));
   final gait = Gait();
@@ -25,20 +42,22 @@ class Go2View {
   Vertices? _mesh;
   void dispose() => _mesh?.dispose();
   void draw(Canvas canvas, Offset center, double scale, double angle) {
-    if (_angle != angle || gait.moving) {
+    final rotated = _angle != angle;
+    if (rotated || gait.moving || _wasMoving) {
+      if (rotated) _fixed.clear();
       final legs = [for (int i = 0; i < 4; i++) LegPose(gait, i)];
       int leg = 0;
       final c = math.cos(angle), s = math.sin(angle);
-      final tris = <({double depth, List<Offset> points, Color color})>[];
-      for (int i = 0; i + 21 <= data.lengthInBytes; i += 21) {
-        final face = i ~/ 21;
+      final tris = <_Triangle>[];
+      for (int face = 0; face < _colors.length; face++) {
         if (leg < 3 && face >= ranges[leg].$3) leg++;
-        final animate = gait.moving && face >= ranges[leg].$1;
+        final fixed = face < ranges[leg].$1;
+        if (fixed && !rotated) continue;
+        final animate = gait.moving && !fixed;
         double depth = 0;
         Offset point(int off) {
-          double read(int k) =>
-              data.getInt16(i + off + k, Endian.little) * .0001;
-          var x = -read(2), y = read(0), z = read(4);
+          final i = face * 9 + off;
+          var x = -_xyz[i + 1], y = _xyz[i], z = _xyz[i + 2];
           if (animate) {
             final moved = legs[leg].move(y, z, face >= ranges[leg].$2);
             y = moved.dx;
@@ -52,16 +71,13 @@ class Go2View {
           return Offset(r * k, -(.52 * f + .854 * z) * k);
         }
 
-        final a = point(0), b = point(6), d = point(12);
+        final a = point(0), b = point(3), d = point(6);
         if ((b.dx - a.dx) * (d.dy - a.dy) >= (b.dy - a.dy) * (d.dx - a.dx))
           continue;
-        tris.add((
-          depth: depth,
-          points: [a, b, d],
-          color: Color.fromARGB(255, data.getUint8(i + 18),
-              data.getUint8(i + 19), data.getUint8(i + 20))
-        ));
+        (fixed ? _fixed : tris)
+            .add((depth: depth, points: [a, b, d], color: _colors[face]));
       }
+      tris.addAll(_fixed);
       tris.sort((a, b) => b.depth.compareTo(a.depth));
       _mesh?.dispose();
       _mesh = Vertices(VertexMode.triangles, [
@@ -69,7 +85,8 @@ class Go2View {
       ], colors: [
         for (final t in tris) ...[t.color, t.color, t.color]
       ]);
-      _angle = gait.moving ? null : angle;
+      _angle = angle;
+      _wasMoving = gait.moving;
     }
     canvas.save();
     canvas.translate(center.dx, center.dy);

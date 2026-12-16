@@ -18,7 +18,7 @@ import 'map_painter.dart';
 import 'planning_painter.dart';
 import 'perspective_scene.dart';
 
-enum _OccMode { chase, flat, orbit }
+enum _OccMode { flat, orbit, chase }
 
 const double _maxLinear = 0.5;   // m/s
 const double _maxAngular = 1.0;  // rad/s
@@ -47,7 +47,7 @@ class _OperateTabState extends ConsumerState<OperateTab> {
   bool _navArrived = false;
   bool _showFootprint = true;
   bool _localMapFill = false;
-  _OccMode _occMode = _OccMode.chase;
+  _OccMode _occMode = _OccMode.flat;
 
   @override
   void initState() {
@@ -198,7 +198,10 @@ class _OperateTabState extends ConsumerState<OperateTab> {
                         children: [
                           _LocalViewModeButton(
                             mode: _occMode,
-                            onTap: () => setState(() => _occMode = _OccMode.values[(_occMode.index + 1) % _OccMode.values.length]),
+                            onTap: () => setState(() {
+                              const modes = _OccMode.values;
+                              _occMode = modes[(_occMode.index + 1) % modes.length];
+                            }),
                           ),
                           const SizedBox(width: 6),
                           _LocalMapScaleButton(
