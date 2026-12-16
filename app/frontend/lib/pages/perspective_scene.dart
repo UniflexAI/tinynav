@@ -227,7 +227,7 @@ class _SceneState extends State<PerspectiveScene> {
               p?.voxelPoints.isNotEmpty == true)
             const Positioned(
                 right: 12,
-                bottom: 50,
+                bottom: 92,
                 child: IgnorePointer(
                     child: DecoratedBox(
                         decoration: BoxDecoration(
@@ -264,7 +264,7 @@ class _SceneState extends State<PerspectiveScene> {
               p?.odomPose != null)
             const Positioned(
                 right: 12,
-                bottom: 14,
+                bottom: 56,
                 child: IgnorePointer(
                     child: DecoratedBox(
                         decoration: BoxDecoration(
@@ -292,7 +292,7 @@ class _SceneState extends State<PerspectiveScene> {
           if (!widget.driving)
             Positioned(
                 left: 14,
-                bottom: 14,
+                bottom: 56,
                 child: IgnorePointer(
                     child: DecoratedBox(
                         decoration: BoxDecoration(
