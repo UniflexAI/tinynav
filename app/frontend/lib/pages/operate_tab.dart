@@ -6,19 +6,15 @@ import 'dart:typed_data';
 import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/gestures.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:web_socket_channel/web_socket_channel.dart';
 
 import '../core/models.dart';
 import '../core/providers.dart';
 import 'esdf_colormap_layer.dart';
-import 'local_voxel_painter.dart';
 import 'map_painter.dart';
 import 'planning_painter.dart';
 import 'perspective_scene.dart';
-
-enum _OccMode { flat, orbit, chase }
 
 const double _maxLinear = 0.5;   // m/s
 const double _maxAngular = 1.0;  // rad/s
@@ -47,7 +43,7 @@ class _OperateTabState extends ConsumerState<OperateTab> {
   bool _navArrived = false;
   bool _showFootprint = true;
   bool _localMapFill = false;
-  _OccMode _occMode = _OccMode.flat;
+  bool _showLocal3d = true;
 
   @override
   void initState() {
@@ -164,7 +160,7 @@ class _OperateTabState extends ConsumerState<OperateTab> {
                         showGlobalPath: _showGlobalPath,
                         showFootprint: _showFootprint,
                         fillViewport: _localMapFill,
-                        mode: _occMode,
+                        show3d: _showLocal3d,
                       ),
               ),
               if (planning != null)
@@ -197,11 +193,8 @@ class _OperateTabState extends ConsumerState<OperateTab> {
                         mainAxisSize: MainAxisSize.min,
                         children: [
                           _LocalViewModeButton(
-                            mode: _occMode,
-                            onTap: () => setState(() {
-                              const modes = _OccMode.values;
-                              _occMode = modes[(_occMode.index + 1) % modes.length];
-                            }),
+                            show3d: _showLocal3d,
+                            onTap: () => setState(() => _showLocal3d = !_showLocal3d),
                           ),
                           const SizedBox(width: 6),
                           _LocalMapScaleButton(
@@ -342,7 +335,7 @@ class _LocalPlanningView extends ConsumerStatefulWidget {
   final bool showGlobalPath;
   final bool showFootprint;
   final bool fillViewport;
-  final _OccMode mode;
+  final bool show3d;
 
   const _LocalPlanningView({
     this.planning,
@@ -352,7 +345,7 @@ class _LocalPlanningView extends ConsumerStatefulWidget {
     this.showGlobalPath = true,
     this.showFootprint = true,
     this.fillViewport = false,
-    required this.mode,
+    required this.show3d,
   });
 
   @override
@@ -507,7 +500,7 @@ class _LocalPlanningViewState extends ConsumerState<_LocalPlanningView> {
   Widget build(BuildContext context) {
     final p = widget.planning;
     // Screen coordinates in the chase view cannot be used as planar targets.
-    if (widget.mode == _OccMode.chase) {
+    if (widget.show3d) {
       return ClipRRect(
         borderRadius: BorderRadius.circular(16),
         child: PerspectiveScene(
@@ -549,109 +542,107 @@ class _LocalPlanningViewState extends ConsumerState<_LocalPlanningView> {
                     ? TrajPoint(_pendingTarget!.x, _pendingTarget!.y)
                     : p?.navTargetPose;
 
-                final content = widget.mode == _OccMode.orbit
-                    ? _Local3dPlanningView(planning: p)
-                    : InteractiveViewer(
-                        transformationController: _txCtrl,
-                        minScale: 0.5,
-                        maxScale: 8.0,
-                        boundaryMargin: const EdgeInsets.all(double.infinity),
-                        child: Stack(
-                          fit: StackFit.expand,
-                          children: [
-                            const ColoredBox(color: Color(0xFF0F1621)),
-                            if (widget.showEsdf && p?.esdfImage != null)
-                              Positioned.fill(
-                                child: EsdfColormapLayer(
-                                  bytes: p!.esdfImage!,
-                                  opacity: 0.85,
-                                ),
-                              ),
-                            if (widget.showObstacle && p?.obstacleImage != null)
-                              Opacity(
-                                opacity: 0.45,
-                                child: Image.memory(
-                                  p!.obstacleImage!,
-                                  fit: BoxFit.fill,
-                                  gaplessPlayback: true,
-                                ),
-                              ),
-                            if (p != null)
-                              CustomPaint(
-                                painter: LocalPlanningPainter(
-                                  trajectory: p.trajectory,
-                                  globalPath: p.globalPath,
-                                  footprint: p.footprint,
-                                  gridInfo: p.gridInfo,
-                                  odomPose: p.odomPose,
-                                  showTrajectory: widget.showTrajectory,
-                                  showGlobalPath: widget.showGlobalPath,
-                                  showFootprint: widget.showFootprint,
-                                  navTargetPose: targetPose,
-                                ),
-                              )
-                            else
-                              Center(
-                                child: Container(
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 14,
-                                    vertical: 10,
-                                  ),
-                                  decoration: BoxDecoration(
-                                    color: Colors.black.withOpacity(0.45),
-                                    borderRadius: BorderRadius.circular(12),
-                                    border: Border.all(
-                                      color: Colors.white.withOpacity(0.12),
-                                    ),
-                                  ),
-                                  child: const Column(
-                                    mainAxisSize: MainAxisSize.min,
-                                    children: [
-                                      Icon(
-                                        Icons.map_outlined,
-                                        size: 40,
-                                        color: Colors.white38,
-                                      ),
-                                      SizedBox(height: 8),
-                                      Text(
-                                        'Waiting for planning data…',
-                                        style: TextStyle(
-                                          color: Colors.white70,
-                                          fontSize: 13,
-                                          fontWeight: FontWeight.w500,
-                                        ),
-                                      ),
-                                      SizedBox(height: 2),
-                                      Text(
-                                        'Connect device and start local planning',
-                                        style: TextStyle(
-                                          color: Colors.white38,
-                                          fontSize: 11,
-                                        ),
-                                      ),
-                                    ],
-                                  ),
-                                ),
-                              ),
-                            IgnorePointer(
-                              child: DecoratedBox(
-                                decoration: BoxDecoration(
-                                  gradient: LinearGradient(
-                                    begin: Alignment.topCenter,
-                                    end: Alignment.bottomCenter,
-                                    colors: [
-                                      Colors.white.withOpacity(0.04),
-                                      Colors.transparent,
-                                      Colors.black.withOpacity(0.08),
-                                    ],
-                                    stops: const [0.0, 0.35, 1.0],
-                                  ),
-                                ),
+                final content = InteractiveViewer(
+                  transformationController: _txCtrl,
+                  minScale: 0.5,
+                  maxScale: 8.0,
+                  boundaryMargin: const EdgeInsets.all(double.infinity),
+                  child: Stack(
+                    fit: StackFit.expand,
+                    children: [
+                      const ColoredBox(color: Color(0xFF0F1621)),
+                      if (widget.showEsdf && p?.esdfImage != null)
+                        Positioned.fill(
+                          child: EsdfColormapLayer(
+                            bytes: p!.esdfImage!,
+                            opacity: 0.85,
+                          ),
+                        ),
+                      if (widget.showObstacle && p?.obstacleImage != null)
+                        Opacity(
+                          opacity: 0.45,
+                          child: Image.memory(
+                            p!.obstacleImage!,
+                            fit: BoxFit.fill,
+                            gaplessPlayback: true,
+                          ),
+                        ),
+                      if (p != null)
+                        CustomPaint(
+                          painter: LocalPlanningPainter(
+                            trajectory: p.trajectory,
+                            globalPath: p.globalPath,
+                            footprint: p.footprint,
+                            gridInfo: p.gridInfo,
+                            odomPose: p.odomPose,
+                            showTrajectory: widget.showTrajectory,
+                            showGlobalPath: widget.showGlobalPath,
+                            showFootprint: widget.showFootprint,
+                            navTargetPose: targetPose,
+                          ),
+                        )
+                      else
+                        Center(
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 14,
+                              vertical: 10,
+                            ),
+                            decoration: BoxDecoration(
+                              color: Colors.black.withOpacity(0.45),
+                              borderRadius: BorderRadius.circular(12),
+                              border: Border.all(
+                                color: Colors.white.withOpacity(0.12),
                               ),
                             ),
-                          ],
+                            child: const Column(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(
+                                  Icons.map_outlined,
+                                  size: 40,
+                                  color: Colors.white38,
+                                ),
+                                SizedBox(height: 8),
+                                Text(
+                                  'Waiting for planning data…',
+                                  style: TextStyle(
+                                    color: Colors.white70,
+                                    fontSize: 13,
+                                    fontWeight: FontWeight.w500,
+                                  ),
+                                ),
+                                SizedBox(height: 2),
+                                Text(
+                                  'Connect device and start local planning',
+                                  style: TextStyle(
+                                    color: Colors.white38,
+                                    fontSize: 11,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
                         ),
-                      );
+                      IgnorePointer(
+                        child: DecoratedBox(
+                          decoration: BoxDecoration(
+                            gradient: LinearGradient(
+                              begin: Alignment.topCenter,
+                              end: Alignment.bottomCenter,
+                              colors: [
+                                Colors.white.withOpacity(0.04),
+                                Colors.transparent,
+                                Colors.black.withOpacity(0.08),
+                              ],
+                              stops: const [0.0, 0.35, 1.0],
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                );
 
                 return SizedBox(
                   width: viewportSize.width,
@@ -693,134 +684,11 @@ class _LocalPlanningViewState extends ConsumerState<_LocalPlanningView> {
     );
   }
 }
-class _Local3dPlanningView extends StatefulWidget {
-  final PlanningState? planning;
-
-  const _Local3dPlanningView({this.planning});
-
-  @override
-  State<_Local3dPlanningView> createState() => _Local3dPlanningViewState();
-}
-
-class _Local3dPlanningViewState extends State<_Local3dPlanningView> {
-  static const double _minScale = 0.5;
-  static const double _maxScale = 8.0;
-
-  double _scale = 1.0;
-  double _viewYaw = 0.0;
-  Offset _pan = Offset.zero;
-
-  double _startScale = 1.0;
-  double _startYaw = 0.0;
-  Offset _startPan = Offset.zero;
-  Offset _startFocalPoint = Offset.zero;
-
-  void _onScaleStart(ScaleStartDetails details) {
-    _startScale = _scale;
-    _startYaw = _viewYaw;
-    _startPan = _pan;
-    _startFocalPoint = details.focalPoint;
-  }
-
-  bool get _isControlPressed {
-    final keys = HardwareKeyboard.instance.logicalKeysPressed;
-    return keys.contains(LogicalKeyboardKey.controlLeft) ||
-        keys.contains(LogicalKeyboardKey.controlRight);
-  }
-
-  void _onScaleUpdate(ScaleUpdateDetails details) {
-    final ctrlRotate = _isControlPressed && details.pointerCount <= 1;
-    setState(() {
-      if (ctrlRotate) {
-        _viewYaw = _startYaw + (details.focalPoint.dx - _startFocalPoint.dx) * 0.012;
-        return;
-      }
-
-      _scale = (_startScale * details.scale).clamp(_minScale, _maxScale).toDouble();
-      _pan = _startPan + details.focalPoint - _startFocalPoint;
-      if (details.pointerCount >= 2) {
-        _viewYaw = _startYaw + details.rotation;
-      }
-    });
-  }
-
-  void _onPointerSignal(PointerSignalEvent event) {
-    if (event is! PointerScrollEvent) return;
-    final zoom = event.scrollDelta.dy < 0 ? 1.10 : 0.90;
-    setState(() => _scale = (_scale * zoom).clamp(_minScale, _maxScale).toDouble());
-  }
-
-  void _resetView() {
-    setState(() {
-      _scale = 1.0;
-      _viewYaw = 0.0;
-      _pan = Offset.zero;
-    });
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final p = widget.planning;
-    return Listener(
-      onPointerSignal: _onPointerSignal,
-      child: GestureDetector(
-        behavior: HitTestBehavior.opaque,
-        onDoubleTap: _resetView,
-        onScaleStart: _onScaleStart,
-        onScaleUpdate: _onScaleUpdate,
-        child: Stack(
-          fit: StackFit.expand,
-          children: [
-            Transform.translate(
-              offset: _pan,
-              child: Transform.scale(
-                scale: _scale,
-                alignment: Alignment.center,
-                child: CustomPaint(
-                  painter: LocalVoxelPainter(
-                    points: p?.voxelPoints ?? const [],
-                    trajectory: p?.trajectory ?? const [],
-                    globalPath: p?.globalPath ?? const [],
-                    footprint: p?.footprint ?? const [],
-                    navTargetPose: p?.navTargetPose,
-                    odomPose: p?.odomPose,
-                    viewYaw: _viewYaw,
-                  ),
-                ),
-              ),
-            ),
-            Positioned(
-              left: 8,
-              bottom: 8,
-              child: IgnorePointer(
-                child: DecoratedBox(
-                  decoration: BoxDecoration(
-                    color: Colors.black45,
-                    borderRadius: BorderRadius.circular(10),
-                    border: Border.all(color: Colors.white12),
-                  ),
-                  child: const Padding(
-                    padding: EdgeInsets.symmetric(horizontal: 8, vertical: 5),
-                    child: Text(
-                      'Pinch rotate · Ctrl+drag rotate · double tap reset',
-                      style: TextStyle(color: Colors.white54, fontSize: 10),
-                    ),
-                  ),
-                ),
-              ),
-            ),
-          ],
-        ),
-      )
-    );
-  }
-}
-
 class _LocalViewModeButton extends StatelessWidget {
-  final _OccMode mode;
+  final bool show3d;
   final VoidCallback onTap;
 
-  const _LocalViewModeButton({required this.mode, required this.onTap});
+  const _LocalViewModeButton({required this.show3d, required this.onTap});
 
   @override
   Widget build(BuildContext context) {
@@ -834,7 +702,7 @@ class _LocalViewModeButton extends StatelessWidget {
           border: Border.all(color: Colors.white12),
         ),
         child: Text(
-          switch (mode) { _OccMode.chase => 'Go2', _OccMode.flat => '2D', _OccMode.orbit => '3D' },
+          show3d ? '3D' : '2D',
           style: const TextStyle(
             color: Colors.white70,
             fontSize: 11,
