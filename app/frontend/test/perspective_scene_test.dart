@@ -1,3 +1,4 @@
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tinynav_app/core/models.dart';
@@ -53,15 +54,91 @@ void main() {
     expect(occGap(const Offset(.15, .4), body), closeTo(0, 1e-9));
     expect(occGap(const Offset(.45, .8), body), closeTo(.5, 1e-9));
   });
+  const frame = PlanningState(
+    localized: false,
+    trajectory: [TrajPoint(0, 0), TrajPoint(1, 0)],
+    globalPath: [],
+    odomPose: Pose(x: 0, y: 0, yaw: 0, z: .5),
+    voxelPoints: [VoxelPoint(1, .2, .25)],
+  );
+
+  Widget scene() => const MaterialApp(
+      home: Scaffold(
+          body: PerspectiveScene(
+              frame: frame,
+              obstacles: true,
+              path: true,
+              plan: true,
+              hull: true,
+              live: true,
+              enabled: true,
+              fill: false)));
+  testWidgets('wheel and scale signals zoom, clamp, and reset', (tester) async {
+    await tester.pumpWidget(scene());
+    final view = find.byType(PerspectiveScene);
+    final center = tester.getCenter(view);
+    double zoom() => (tester.state(view) as dynamic).scale as double;
+    Future<void> wheel(double dy) async {
+      tester.binding.handlePointerEvent(
+          PointerScrollEvent(position: center, scrollDelta: Offset(0, dy)));
+      await tester.pump();
+    }
+
+    await wheel(-120);
+    expect(zoom(), greaterThan(1));
+    await wheel(10000);
+    expect(zoom(), .65);
+    tester.binding
+        .handlePointerEvent(PointerScaleEvent(position: center, scale: 5));
+    await tester.pump();
+    expect(zoom(), 2.2);
+    await tester.tapAt(center);
+    await tester.pump(const Duration(milliseconds: 80));
+    await tester.tapAt(center);
+    await tester.pump();
+    expect(zoom(), 1);
+    await tester.pump(const Duration(milliseconds: 400));
+    final a =
+        await tester.startGesture(center - const Offset(50, 0), pointer: 7);
+    final b =
+        await tester.startGesture(center + const Offset(50, 0), pointer: 8);
+    for (int i = 0; i < 4; i++) {
+      await a.moveBy(const Offset(-12, 0));
+      await b.moveBy(const Offset(12, 0));
+      await tester.pump();
+    }
+    await a.up();
+    await b.up();
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(zoom(), greaterThan(1));
+  });
+  testWidgets('compact OCC keeps labels clear of each other and controls',
+      (tester) async {
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    for (final size in [
+      const Size(280, 160),
+      const Size(320, 204),
+      const Size(390, 260),
+      const Size(640, 180)
+    ]) {
+      await tester.binding.setSurfaceSize(size);
+      await tester.pumpWidget(scene());
+      await tester.pump();
+      final note = tester.getRect(find.text('Local trajectory'));
+      expect(note.bottom, lessThan(size.height - 48));
+      final warning = find.textContaining('30 cm', findRichText: true);
+      expect(warning, findsOneWidget);
+      {
+        final bounds = tester.getRect(warning);
+        expect(bounds.left, greaterThan(note.right + 12));
+        expect(bounds.bottom, lessThan(size.height - 48));
+      }
+      if (size.height < 210) expect(find.text('Low  '), findsNothing);
+      expect(tester.takeException(), isNull);
+    }
+  });
   testWidgets('Perspective indicates missing, live, hidden and stale data',
       (tester) async {
-    const frame = PlanningState(
-      localized: false,
-      trajectory: [TrajPoint(0, 0), TrajPoint(1, 0)],
-      globalPath: [],
-      odomPose: Pose(x: 0, y: 0, yaw: 0, z: .5),
-      voxelPoints: [VoxelPoint(1, .2, .25)],
-    );
     Future<void> show(
             {PlanningState? data, bool live = true, bool plan = true}) =>
         tester.pumpWidget(MaterialApp(

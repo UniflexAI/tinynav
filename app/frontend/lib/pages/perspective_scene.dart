@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'package:flutter/gestures.dart';
 import 'go2_view.dart';
 import 'dart:math' as math;
 import 'package:flutter/material.dart';
@@ -164,6 +165,19 @@ class _SceneState extends State<PerspectiveScene> {
   }
 
   double orbit = 0, scale = 1, base = 1;
+
+  void _onSignal(PointerSignalEvent event) {
+    final factor = switch (event) {
+      PointerScrollEvent e => math.exp(-e.scrollDelta.dy / 500),
+      PointerScaleEvent e => e.scale,
+      _ => 1.0,
+    };
+    if (factor == 1 || factor.isNaN) return;
+    GestureBinding.instance.pointerSignalResolver.register(event, (_) {
+      setState(() => scale = (scale * factor).clamp(.65, 2.2));
+    });
+  }
+
   @override
   Widget build(BuildContext context) {
     final p = widget.frame;
@@ -186,119 +200,149 @@ class _SceneState extends State<PerspectiveScene> {
                             : widget.plan
                                 ? 'No trajectory'
                                 : 'Trajectory hidden';
-    return GestureDetector(
-        onScaleStart: (_) => base = scale,
-        onScaleUpdate: (d) => setState(() {
-              orbit += d.focalPointDelta.dx * .008;
-              scale = (base * d.scale).clamp(.65, 2.2);
-            }),
-        onDoubleTap: () => setState(() {
-              orbit = 0;
-              scale = 1;
-            }),
-        child: Stack(fit: StackFit.expand, children: [
-          RepaintBoundary(
-              child: CustomPaint(
-                  painter: _World(dog, widget, _surface, orbit,
-                      scale * (widget.fill ? 1.2 : 1)))),
-          if (dog != null && p?.odomPose != null)
-            IgnorePointer(
-                child: RepaintBoundary(
+    return Listener(
+        onPointerSignal: _onSignal,
+        child: GestureDetector(
+            onScaleStart: (_) => base = scale,
+            onScaleUpdate: (d) => setState(() {
+                  orbit += d.focalPointDelta.dx * .008;
+                  scale = (base * d.scale).clamp(.65, 2.2);
+                }),
+            onDoubleTap: () => setState(() {
+                  orbit = 0;
+                  scale = 1;
+                }),
+            child: LayoutBuilder(builder: (context, constraints) {
+              final half = math.max(0.0, constraints.maxWidth / 2 - 18);
+              return Stack(fit: StackFit.expand, children: [
+                RepaintBoundary(
                     child: CustomPaint(
-                        painter: DogLayer(dog!, scale * (widget.fill ? 1.2 : 1),
-                            orbit, frames)))),
-          if (widget.live &&
-              widget.enabled &&
-              widget.obstacles &&
-              p?.voxelPoints.isNotEmpty == true)
-            const Positioned(
-                right: 12,
-                bottom: 92,
-                child: IgnorePointer(
-                    child: DecoratedBox(
-                        decoration: BoxDecoration(
-                            color: Color(0xd5101927),
-                            borderRadius:
-                                BorderRadius.all(Radius.circular(12))),
-                        child: Padding(
-                            padding: EdgeInsets.symmetric(
-                                horizontal: 10, vertical: 6),
-                            child:
-                                Row(mainAxisSize: MainAxisSize.min, children: [
-                              Text('Low  ',
-                                  style: TextStyle(
-                                      color: Colors.white, fontSize: 11)),
-                              DecoratedBox(
+                        painter: _World(dog, widget, _surface, orbit,
+                            scale * (widget.fill ? 1.2 : 1)))),
+                if (dog != null && p?.odomPose != null)
+                  IgnorePointer(
+                      child: RepaintBoundary(
+                          child: CustomPaint(
+                              painter: DogLayer(
+                                  dog!,
+                                  scale * (widget.fill ? 1.2 : 1),
+                                  orbit,
+                                  frames)))),
+                if (constraints.maxHeight >= 210 &&
+                    constraints.maxWidth >= 300 &&
+                    widget.live &&
+                    widget.enabled &&
+                    widget.obstacles &&
+                    p?.voxelPoints.isNotEmpty == true)
+                  const Positioned(
+                      right: 12,
+                      bottom: 92,
+                      child: IgnorePointer(
+                          child: DecoratedBox(
+                              decoration: BoxDecoration(
+                                  color: Color(0xd5101927),
+                                  borderRadius:
+                                      BorderRadius.all(Radius.circular(12))),
+                              child: Padding(
+                                  padding: EdgeInsets.symmetric(
+                                      horizontal: 10, vertical: 6),
+                                  child: Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        Text('Low  ',
+                                            style: TextStyle(
+                                                color: Colors.white,
+                                                fontSize: 11)),
+                                        DecoratedBox(
+                                            decoration: BoxDecoration(
+                                                borderRadius: BorderRadius.all(
+                                                    Radius.circular(3)),
+                                                gradient:
+                                                    LinearGradient(colors: [
+                                                  Color(0xff10cfc0),
+                                                  Color(0xff79edab),
+                                                  Color(0xffe6ec70),
+                                                  Color(0xffff9957),
+                                                  Color(0xffbf86fa)
+                                                ])),
+                                            child:
+                                                SizedBox(width: 82, height: 6)),
+                                        Text('  High',
+                                            style: TextStyle(
+                                                color: Colors.white,
+                                                fontSize: 11))
+                                      ]))))),
+                if (widget.live &&
+                    widget.enabled &&
+                    widget.obstacles &&
+                    p?.odomPose != null)
+                  Positioned(
+                      right: 12,
+                      bottom: 56,
+                      width: half,
+                      child: const FittedBox(
+                          fit: BoxFit.scaleDown,
+                          alignment: Alignment.centerRight,
+                          child: IgnorePointer(
+                              child: DecoratedBox(
                                   decoration: BoxDecoration(
-                                      borderRadius:
-                                          BorderRadius.all(Radius.circular(3)),
-                                      gradient: LinearGradient(colors: [
-                                        Color(0xff10cfc0),
-                                        Color(0xff79edab),
-                                        Color(0xffe6ec70),
-                                        Color(0xffff9957),
-                                        Color(0xffbf86fa)
-                                      ])),
-                                  child: SizedBox(width: 82, height: 6)),
-                              Text('  High',
-                                  style: TextStyle(
-                                      color: Colors.white, fontSize: 11))
-                            ]))))),
-          if (widget.live &&
-              widget.enabled &&
-              widget.obstacles &&
-              p?.odomPose != null)
-            const Positioned(
-                right: 12,
-                bottom: 56,
-                child: IgnorePointer(
-                    child: DecoratedBox(
-                        decoration: BoxDecoration(
-                            color: Color(0xd5101927),
-                            borderRadius:
-                                BorderRadius.all(Radius.circular(12))),
-                        child: Padding(
-                            padding: EdgeInsets.symmetric(
-                                horizontal: 9, vertical: 7),
-                            child: Text.rich(TextSpan(
-                                style: TextStyle(
-                                    fontSize: 11, color: Colors.white),
-                                children: [
-                                  TextSpan(
-                                      text: '▣ ',
-                                      style:
-                                          TextStyle(color: Color(0xffff7068))),
-                                  TextSpan(text: '≤30 cm   '),
-                                  TextSpan(
-                                      text: '▣ ',
-                                      style:
-                                          TextStyle(color: Color(0xffffbe53))),
-                                  TextSpan(text: '≤80 cm'),
-                                ])))))),
-          Positioned(
-              left: 14,
-              bottom: 56,
-              child: IgnorePointer(
-                  child: DecoratedBox(
-                      decoration: BoxDecoration(
-                          color: const Color(0xD5101927),
-                          borderRadius: BorderRadius.circular(12),
-                          border: Border.all(color: Colors.white12)),
-                      child: Padding(
-                          padding: const EdgeInsets.symmetric(
-                              horizontal: 11, vertical: 7),
-                          child: Row(mainAxisSize: MainAxisSize.min, children: [
-                            Icon(planned ? Icons.route : Icons.layers_outlined,
-                                size: 15,
-                                color: planned
-                                    ? Colors.lightBlueAccent
-                                    : Colors.white60),
-                            const SizedBox(width: 6),
-                            Text(note,
-                                style: const TextStyle(
-                                    color: Colors.white, fontSize: 12)),
-                          ]))))),
-        ]));
+                                      color: Color(0xd5101927),
+                                      borderRadius: BorderRadius.all(
+                                          Radius.circular(12))),
+                                  child: Padding(
+                                      padding: EdgeInsets.symmetric(
+                                          horizontal: 9, vertical: 7),
+                                      child: Text.rich(TextSpan(
+                                          style: TextStyle(
+                                              fontSize: 11,
+                                              color: Colors.white),
+                                          children: [
+                                            TextSpan(
+                                                text: '▣ ',
+                                                style: TextStyle(
+                                                    color: Color(0xffff7068))),
+                                            TextSpan(text: '≤30 cm   '),
+                                            TextSpan(
+                                                text: '▣ ',
+                                                style: TextStyle(
+                                                    color: Color(0xffffbe53))),
+                                            TextSpan(text: '≤80 cm'),
+                                          ]))))))),
+                Positioned(
+                    left: 14,
+                    bottom: 56,
+                    width: half,
+                    child: FittedBox(
+                        fit: BoxFit.scaleDown,
+                        alignment: Alignment.centerLeft,
+                        child: IgnorePointer(
+                            child: DecoratedBox(
+                                decoration: BoxDecoration(
+                                    color: const Color(0xD5101927),
+                                    borderRadius: BorderRadius.circular(12),
+                                    border: Border.all(color: Colors.white12)),
+                                child: Padding(
+                                    padding: const EdgeInsets.symmetric(
+                                        horizontal: 11, vertical: 7),
+                                    child: Row(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          Icon(
+                                              planned
+                                                  ? Icons.route
+                                                  : Icons.layers_outlined,
+                                              size: 15,
+                                              color: planned
+                                                  ? Colors.lightBlueAccent
+                                                  : Colors.white60),
+                                          const SizedBox(width: 6),
+                                          Text(note,
+                                              style: const TextStyle(
+                                                  color: Colors.white,
+                                                  fontSize: 12)),
+                                        ])))))),
+              ]);
+            })));
   }
 }
 
@@ -319,14 +363,25 @@ class _World extends CustomPainter {
     final bounds = Offset.zero & size;
     canvas.save();
     canvas.clipRect(bounds);
+    // Reference lattice only. No inferred floor occupancy.
     canvas.drawRect(
         bounds,
         Paint()
           ..shader = const LinearGradient(
               begin: Alignment.topCenter,
               end: Alignment.bottomCenter,
-              colors: [Color(0xff081525), Color(0xff183448), Color(0xff102537)],
-              stops: [0, .54, 1]).createShader(bounds));
+              colors: [
+                Color(0xff09172c),
+                Color(0xff153247),
+                Color(0xff217174),
+                Color(0xff174859)
+              ],
+              stops: [
+                0,
+                .22,
+                .70,
+                1
+              ]).createShader(bounds));
     final data = scene.frame, pose = data?.odomPose;
     if (pose == null || data == null) {
       canvas.restore();
@@ -371,25 +426,6 @@ class _World extends CustomPainter {
           Path()..addPolygon(v, true), Paint()..color = Color(color));
     }
 
-    // Reference lattice only. No inferred floor occupancy.
-    canvas.drawRect(
-        bounds,
-        Paint()
-          ..shader = const LinearGradient(
-              begin: Alignment.topCenter,
-              end: Alignment.bottomCenter,
-              colors: [
-                Color(0xff09172c),
-                Color(0xff153247),
-                Color(0xff217174),
-                Color(0xff174859)
-              ],
-              stops: [
-                0,
-                .22,
-                .70,
-                1
-              ]).createShader(bounds));
     final lattice = Path(), major = Path();
     Offset at(double r, double f) =>
         project(mid + Offset(r * co + f * si, f * co - r * si));
