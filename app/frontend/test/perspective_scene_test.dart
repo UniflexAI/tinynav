@@ -148,10 +148,11 @@ void main() {
     await tester.pump(const Duration(milliseconds: 400));
     expect(zoom(), greaterThan(1));
   });
-  testWidgets('compact OCC keeps labels clear of each other and controls',
+  testWidgets('OCC keeps trajectory status clear of controls without legends',
       (tester) async {
     addTearDown(() => tester.binding.setSurfaceSize(null));
     for (final size in [
+      const Size(820, 330),
       const Size(280, 160),
       const Size(320, 204),
       const Size(390, 260),
@@ -162,14 +163,11 @@ void main() {
       await tester.pump();
       final note = tester.getRect(find.text('Local trajectory'));
       expect(note.bottom, lessThan(size.height - 48));
-      final warning = find.textContaining('30 cm', findRichText: true);
-      expect(warning, findsOneWidget);
-      {
-        final bounds = tester.getRect(warning);
-        expect(bounds.left, greaterThan(note.right + 12));
-        expect(bounds.bottom, lessThan(size.height - 48));
+      expect(find.textContaining('Low  '), findsNothing);
+      expect(find.textContaining('  High'), findsNothing);
+      for (final label in ['30 cm', '80 cm']) {
+        expect(find.textContaining(label, findRichText: true), findsNothing);
       }
-      if (size.height < 210) expect(find.text('Low  '), findsNothing);
       expect(tester.takeException(), isNull);
     }
   });

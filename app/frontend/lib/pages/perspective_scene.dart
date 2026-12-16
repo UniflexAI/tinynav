@@ -223,63 +223,29 @@ class _SceneState extends State<PerspectiveScene> {
                       child: RepaintBoundary(
                           child: CustomPaint(
                               painter: DogLayer(dog!, zoom, orbit, frames)))),
-                if (constraints.maxHeight >= 210 &&
-                    constraints.maxWidth >= 300 &&
-                    widget.obstacles &&
-                    p?.voxelPoints.isNotEmpty == true)
-                  Positioned(
-                      right: 12,
-                      bottom: 92,
-                      child: _badge(_heightLegend, 10, 6)),
-                if (widget.obstacles && p?.odomPose != null)
-                  _lowerBadge(_badge(_gapLegend, 9, 7), half, right: true),
-                _lowerBadge(
-                    _badge(status, 11, 7,
-                        border: Border.all(color: Colors.white12)),
-                    half),
+                Positioned(
+                  left: 14,
+                  bottom: 56,
+                  width: half,
+                  child: IgnorePointer(
+                      child: FittedBox(
+                    fit: BoxFit.scaleDown,
+                    alignment: Alignment.centerLeft,
+                    child: Container(
+                      decoration: BoxDecoration(
+                          color: const Color(0xd5101927),
+                          borderRadius: BorderRadius.circular(12),
+                          border: Border.all(color: Colors.white12)),
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 10, vertical: 6),
+                      child: status,
+                    ),
+                  )),
+                ),
               ]);
             })));
   }
 }
-
-Widget _lowerBadge(Widget child, double width, {bool right = false}) =>
-    Positioned(
-        left: right ? null : 14,
-        right: right ? 12 : null,
-        bottom: 56,
-        width: width,
-        child: FittedBox(
-            fit: BoxFit.scaleDown,
-            alignment: right ? Alignment.centerRight : Alignment.centerLeft,
-            child: child));
-
-Widget _badge(Widget child, double x, double y, {Border? border}) =>
-    IgnorePointer(
-        child: DecoratedBox(
-            decoration: BoxDecoration(
-                color: const Color(0xd5101927),
-                borderRadius: BorderRadius.circular(12),
-                border: border),
-            child: Padding(
-                padding: EdgeInsets.symmetric(horizontal: x, vertical: y),
-                child: child)));
-
-const _legendStyle = TextStyle(fontSize: 11, color: Colors.white);
-const _heightLegend = Row(mainAxisSize: MainAxisSize.min, children: [
-  Text('Low  ', style: _legendStyle),
-  DecoratedBox(
-      decoration: BoxDecoration(
-          borderRadius: BorderRadius.all(Radius.circular(3)),
-          gradient: LinearGradient(colors: _palette)),
-      child: SizedBox(width: 82, height: 6)),
-  Text('  High', style: _legendStyle),
-]);
-const _gapLegend = Text.rich(TextSpan(style: _legendStyle, children: [
-  TextSpan(text: '▣ ', style: TextStyle(color: Color(0xffff7068))),
-  TextSpan(text: '≤30 cm   '),
-  TextSpan(text: '▣ ', style: TextStyle(color: Color(0xffffbe53))),
-  TextSpan(text: '≤80 cm'),
-]));
 
 bool _samePath(List<TrajPoint> a, List<TrajPoint> b) {
   if (identical(a, b)) return true;
