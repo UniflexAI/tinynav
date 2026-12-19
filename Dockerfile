@@ -103,12 +103,16 @@ RUN ldconfig && ln -sf /usr/bin/python3 /usr/bin/python \
     && echo "source /opt/ros/jazzy/setup.bash" >> /root/.bashrc \
     && echo "source /3rdparty/message_filters_ws/install/local_setup.bash" >> /root/.bashrc
 # PyPI publishes the decord wheel for x86_64 only.
-RUN if [ "$(dpkg --print-architecture)" = arm64 ]; then \
+RUN --mount=type=bind,source=docker/decord-ffmpeg6.patch,target=/fix.patch \
+    if [ "$(dpkg --print-architecture)" = arm64 ]; then \
     apt-get update && apt-get install -y --no-install-recommends \
       libavcodec-dev libavformat-dev libavutil-dev libavfilter-dev libavdevice-dev libswscale-dev \
     && rm -rf /var/lib/apt/lists/* \
-    && git clone --recursive https://github.com/dmlc/decord.git /tmp/decord \
+    && git clone https://github.com/dmlc/decord.git /tmp/decord \
     && cd /tmp/decord \
+    && git checkout d2e56190286ae394032a8141885f76d5372bd44b \
+    && git submodule update --init --recursive \
+    && git apply /fix.patch \
     && mkdir -p build \
     && cd build \
     && cmake .. -DUSE_CUDA=0 -DCMAKE_BUILD_TYPE=Release \

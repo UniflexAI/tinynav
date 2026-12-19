@@ -34,3 +34,4 @@ dist/
 install/
 log/
 .buildx-cache*/
+.jetson-inputs/
