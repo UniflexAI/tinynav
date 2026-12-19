@@ -9,21 +9,12 @@ on:
 
 jobs:
   build:
-    runs-on: X64
-    container:
-      image: uniflexai/tinynav:latest
+    runs-on: ubuntu-24.04
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-        with:
-          lfs: false
-
-      - name: Build
-        shell: bash
+      - uses: actions/checkout@v4
+      - name: Build native bindings
         run: |
-          source /opt/ros/humble/setup.bash
-          colcon --log-base /tmp/cpp_log build \
-            --build-base /tmp/cpp_build \
-            --install-base /tmp/cpp_install
-          chmod -R 777 $(pwd)/*
-          chmod -R 777 $(pwd)/.git
+          sudo apt-get update
+          sudo apt-get install -y libceres-dev pybind11-dev python3-dev
+          cmake -S tinynav/cpp -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build -j2

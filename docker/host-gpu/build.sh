@@ -11,7 +11,7 @@
 #   --no-app        leave out the web app and Flutter (smaller, faster to build)
 #   --host-gpu      build the host-GPU image or fail, never the complete one
 #   --full          build the complete image without checking the host
-#   --base IMAGE    the ros:humble to start the host-GPU image from (default ros:humble)
+#   --base IMAGE    the ros:jazzy-ros-core to start the host-GPU image from (default ros:jazzy-ros-core)
 #   anything after -- goes to docker build as is
 #
 # The host-GPU image carries no TensorRT, so it keeps working when the host's TensorRT
@@ -20,7 +20,7 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../.." && pwd)
 tag=tinynav:local
-base=ros:humble
+base=ros:jazzy-ros-core
 want=auto
 cross=0
 args=()

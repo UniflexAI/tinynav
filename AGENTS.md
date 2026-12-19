@@ -1,5 +1,5 @@
 # Agents Guide
-This repo hosts **TinyNav**, a ROS 2 Humble–based stereo SLAM + mapping + planning stack optimized for Jetson/desktop GPUs. Use this guide when automating edits or troubleshooting with an AI coding agent.
+This repo hosts **TinyNav**, a ROS 2 Jazzy–based stereo SLAM + mapping + planning stack optimized for Jetson/desktop GPUs. Use this guide when automating edits or troubleshooting with an AI coding agent.
 
 ## Project Snapshot
 - Core ROS 2 nodes: `perception_node.py` (stereo odom + depth + TensorRT feature/stereo models), `planning_node.py` (occupancy grid, ESDF, trajectory library scoring), `control_node.py`/`path_follow_node.py` (teleop + trajectory following), `driver_node.py` (KITTI playback), `map_node.py` (loop closure, pose graph, map merge, DINO features).
@@ -17,13 +17,8 @@ This repo hosts **TinyNav**, a ROS 2 Humble–based stereo SLAM + mapping + plan
 - `tests/`: unit/benchmark tests (`test_planning_node.py`, `test_map_node.py`, `test_func.py`, disjoint set tests, TRT loading checks).
 
 ## Environment & Setup
-- Python 3.10.x, ROS 2 Humble. GPU strongly recommended; TRT engines expect NVIDIA runtime.
-- Preferred flow: open in Dev Container (`devcontainer up --workspace-folder .`), then:
-  ```bash
-  uv venv --system-site-packages
-  uv sync
-  uv run pip install -e .  # builds C++ extension via scikit-build
-  ```
+- Python 3.12.x, ROS 2 Jazzy. GPU strongly recommended; TRT engines expect NVIDIA runtime.
+- Open the Dev Container (`devcontainer up --workspace-folder .`). It uses the root Dockerfile and /opt/venv. After changing C++ sources, rebuild the image or run `uv sync --frozen --extra unitree` inside the container.
 - Quick sanity check (Docker, LFS, NVIDIA runtime patching): `bash scripts/check_env.sh`.
 - Optional extras in `pyproject.toml`: `lekiwi`, `unitree`, `3dgs` (LightGlue from GitHub, nerfstudio, etc).
 

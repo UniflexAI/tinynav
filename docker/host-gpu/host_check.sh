@@ -9,7 +9,7 @@
 # Supported hosts, with TensorRT 10 (and its Python binding and trtexec), cuDNN 9 and
 # CUDA 12 installed from NVIDIA's packages, and Docker with the NVIDIA runtime:
 #   * Jetson Orin, JetPack 6.1 - 6.2.x (L4T R36.4 or later in R36, CUDA 12.6);
-#   * x86_64 with an NVIDIA GPU, Ubuntu 22.04 (the image's release), CUDA 12.x.
+#   * x86_64 with an NVIDIA GPU, Ubuntu 24.04 (the image's release), CUDA 12.x.
 # On any other host use the default build (build.sh falls back to it). Nothing on the
 # host is changed.
 #
@@ -23,7 +23,7 @@ arch="${TINYNAV_ARCH:-$(uname -m)}"
 LIB=/usr/lib/$arch-linux-gnu
 # TensorRT's Python binding (python3-libnvinfer) and trtexec (libnvinfer-bin), mounted
 # as they are, so they always match the host's TensorRT
-PYSITE=/usr/lib/python3.10/dist-packages
+PYSITE=/usr/lib/python3.12/dist-packages
 TRTEXEC_DIR=/usr/src/tensorrt/bin
 # The libraries the image takes from the host: every TensorRT (libnvinfer*, including
 # the builder resource trtexec loads), ONNX parser and cuDNN library (cuDNN 9 is split
@@ -45,7 +45,7 @@ problems=()
 note() { [ "$mode" = check ] || [ "$mode" = check-no-docker ] && echo "$@" || true; }
 fail() { problems+=("$1"); note "❌ $1"; }
 
-# 1. The platform: a Jetson on JetPack 6.1 - 6.2.x, or x86_64 on Ubuntu 22.04.
+# 1. The platform: a Jetson on JetPack 6.1 - 6.2.x, or x86_64 on Ubuntu 24.04.
 cuda=""
 case "$arch" in
   aarch64)
@@ -68,10 +68,10 @@ case "$arch" in
     ;;
   x86_64)
     version=$(sed -n 's/^VERSION_ID="\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' "$ROOT/etc/os-release" 2>/dev/null || true)
-    if [ "$version" != 22.04 ]; then
-      fail "Ubuntu ${version:-?}: needs Ubuntu 22.04, the image's release (the host's libraries must load in it)"
+    if [ "$version" != 24.04 ]; then
+      fail "Ubuntu ${version:-?}: needs Ubuntu 24.04, the image's release (the host's libraries must load in it)"
     else
-      note "✅ Ubuntu 22.04"
+      note "✅ Ubuntu 24.04"
     fi
     # CUDA 12: the one /usr/local/cuda points to, or the only /usr/local/cuda-12.x
     if [ -L "$ROOT/usr/local/cuda" ]; then

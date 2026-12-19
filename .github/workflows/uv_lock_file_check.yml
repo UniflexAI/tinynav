@@ -9,17 +9,10 @@ on:
 
 jobs:
   build:
-    runs-on: X64
-    container:
-      image: uniflexai/tinynav:latest
+    runs-on: ubuntu-24.04
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
         with:
-          lfs: false
-
-      - name: Lock file check
-        run: |
-          uv lock --check
-          chmod -R 777 $(pwd)/*
-          chmod -R 777 $(pwd)/.git
+          version: "0.7.3"
+      - run: uv lock --check --python 3.12

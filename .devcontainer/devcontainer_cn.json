@@ -1,7 +1,6 @@
 {
   "name": "tinynav-dev",
-  "image": "docker.1ms.run/uniflexai/tinynav:latest",
-  "context": "..",
+  "build": { "dockerfile": "../Dockerfile", "context": ".." },
 
   "containerEnv": {
     "DISPLAY": "${localEnv:DISPLAY}",

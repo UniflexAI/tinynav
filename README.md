@@ -200,8 +200,20 @@ Before you begin, make sure you have the following installed:
 
 **Platform-specific requirements:**
 - For **x86_64** (PC): [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html) (for GPU support)
-- For **Jetson Orin**: [JetPack SDK](https://developer.nvidia.com/embedded/jetpack) version 6.2 or higher
-- On JetPack 6.1 – 6.2.x, or x86_64 Ubuntu 22.04 with CUDA 12, cuDNN 9 and TensorRT 10 installed, a smaller image that reuses the host's CUDA, cuDNN and TensorRT instead of carrying them (`HOST_GPU=1`): [docker/host-gpu](docker/host-gpu/README.md)
+- For Ubuntu 24.04 hosts with CUDA 12, cuDNN 9 and TensorRT 10 bindings for Python 3.12, see the [host GPU build](docker/host-gpu/README.md).
+- The arm64 CUDA packages target SBSA. Stock JetPack 6 ships Python 3.10 bindings and cannot supply the Jazzy environment.
+
+### Build from source
+
+TinyNav uses ROS 2 Jazzy, Ubuntu 24.04 and Python 3.12. Perception (including IMU propagation) and planning use rclpy's experimental EventsExecutor. Rebuild the container and Python environment when upgrading.
+
+```bash
+git lfs pull
+docker build --target navigation -t tinynav:jazzy .
+docker run --rm --gpus all tinynav:jazzy python -c "from tinynav.core import perception_node, planning_node, map_node, build_map_node"
+```
+
+The navigation target includes the native extensions and rosbag tools. Build without `--target` for the development environment with RViz, Gazebo, RealSense, Unitree and the web app. Generate TensorRT plans on the target GPU with `make -C tinynav/models all` inside the container. Plans are excluded from the Docker build context.
 
 ## 🚀 Quick Start
 

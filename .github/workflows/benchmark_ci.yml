@@ -21,26 +21,25 @@ jobs:
 
       - name: Benchmark mapping
         run: |
+            docker build --target navigation -t tinynav:bench-${{ github.sha }} .
             docker run --rm -i --gpus all \
             --entrypoint "" \
             -v /tmp/benchmark_data_cache:/tmp/benchmark_data_cache \
             -v /tmp/benchmark_results:/tmp/benchmark_results \
             -v ${{ github.workspace }}:/tinynav \
             -w /tinynav \
-            uniflexai/tinynav:latest \
+            tinynav:bench-${{ github.sha }} \
             bash -c "
               set -e
-              source /opt/ros/humble/setup.bash
-              source /3rdparty/ros2_ws/install/local_setup.bash
+              source /opt/ros/jazzy/setup.bash
+              source /3rdparty/message_filters_ws/install/local_setup.bash
               cd /tinynav/tinynav/models
               make all
               cd /tinynav
-              uv venv --system-site-packages
-              chmod 777 -R /tinynav/.venv
               mkdir -p /tmp/benchmark_results/${{env.SHORT_SHA}}
               bag_a_path=/tmp/benchmark_data_cache/rosbag2_2025_09_17-16_27_38
               bag_b_path=/tmp/benchmark_data_cache/rosbag2_2025_09_17-16_31_03
-              uv run python tool/benchmark/benchmark_mapping.py \
+              python tool/benchmark/benchmark_mapping.py \
                 --bag_a \$bag_a_path \
                 --bag_b \$bag_b_path \
                 --output_dir /tmp/benchmark_results/${{env.SHORT_SHA}}

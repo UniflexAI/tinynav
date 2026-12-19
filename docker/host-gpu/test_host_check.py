@@ -17,13 +17,13 @@ class RootDockerfile(unittest.TestCase):
     """What build.sh and run.sh rely on in the root Dockerfile."""
 
     def test_host_gpu_build_arguments(self):
-        for arg in ('ARG BASE=uniflexai/base_image:latest', 'ARG HOST_GPU=0', 'ARG HOST_ARCH',
-                    'ARG HOST_GPU_CUDA=', 'ARG WITH_APP=1', 'FROM ${BASE} AS build', 'FROM image-${HOST_GPU}'):
+        for arg in ('ARG BASE=ros:jazzy-ros-core', 'ARG HOST_GPU=0', 'ARG HOST_ARCH',
+                    'ARG HOST_GPU_CUDA=', 'ARG WITH_APP=1', 'FROM gpu-${HOST_GPU} AS build', 'FROM ros AS gpu-1'):
             self.assertIn(arg, ROOT_DOCKERFILE)
 
     def test_the_entrypoint_checks_the_mounts_only_in_a_host_gpu_image(self):
         self.assertIn('if [[ -n "${TINYNAV_HOST_GPU:-}" && "${TINYNAV_SKIP_GPU_CHECK:-0}" != 1 ]]', ROOT_DOCKERFILE)
-        image = ROOT_DOCKERFILE.split('FROM build AS image-1', 1)[1]
+        image = ROOT_DOCKERFILE.split('FROM ros AS gpu-1', 1)[1]
         self.assertIn('ENV TINYNAV_HOST_GPU=', image)
         self.assertIn('LABEL org.tinynav.host-gpu="cuda-${HOST_GPU_CUDA} ', image)  # run.sh reads it
 
@@ -50,7 +50,7 @@ class HostCheck(unittest.TestCase):
                      'libnvinfer.so.10.bak-old'):
             (lib / name).touch()
         (self.root / f'usr/local/cuda-{cuda}').mkdir(parents=True)
-        site = self.root / 'usr/lib/python3.10/dist-packages'
+        site = self.root / 'usr/lib/python3.12/dist-packages'
         for name in ('tensorrt', 'tensorrt_lean', 'tensorrt_dispatch', 'tensorrt-10.3.0.dist-info', 'tensorrt_old'):
             (site / name).mkdir(parents=True)
         (site / 'tensorrt/__init__.py').touch()
@@ -67,7 +67,7 @@ class HostCheck(unittest.TestCase):
 
     def x86(self):
         self.common('x86_64', '12.8', '10.13.0.35-1+cuda12.9')
-        (self.root / 'etc/os-release').write_text('NAME="Ubuntu"\nVERSION_ID="22.04"\n')
+        (self.root / 'etc/os-release').write_text('NAME="Ubuntu"\nVERSION_ID="24.04"\n')
 
     def fresh(self, platform):
         self.tearDown()
@@ -102,7 +102,7 @@ class HostCheck(unittest.TestCase):
         self.fresh(self.x86)
         result = self.run_check('--no-docker')
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn('✅ Ubuntu 22.04', result.stdout)
+        self.assertIn('✅ Ubuntu 24.04', result.stdout)
         self.assertIn('✅ CUDA 12.8', result.stdout)
         self.assertEqual(self.run_check('--build-args').stdout.split(),
                          ['--build-arg', 'HOST_ARCH=x86_64', '--build-arg', 'HOST_GPU_CUDA=12.8'])
@@ -122,7 +122,7 @@ class HostCheck(unittest.TestCase):
     def test_mounts_are_the_host_tensorrt_cudnn_and_cuda_read_only(self):
         mounts = self.run_check('--mounts').stdout.split()
         lib = '/usr/lib/aarch64-linux-gnu/'
-        site = '/usr/lib/python3.10/dist-packages/'
+        site = '/usr/lib/python3.12/dist-packages/'
         self.assertEqual(mounts[0], '/usr/local/cuda-12.6:/usr/local/cuda-12.6:ro')
         paths = [m.split(':')[0] for m in mounts[1:]]
         self.assertEqual(sorted(p.removeprefix(lib) for p in paths if p.startswith(lib)),
@@ -165,7 +165,7 @@ class HostCheck(unittest.TestCase):
         self.check_says(self.jetson, [
             (lambda: self.release('# R35 (release), REVISION: 6.0, GCID: 1'), 'needs R36.4'),
             (lambda: self.release('# R36 (release), REVISION: 3.0, GCID: 1'), 'needs R36.4'),
-            (lambda: (self.root / 'usr/lib/python3.10/dist-packages/tensorrt/__init__.py').unlink(),
+            (lambda: (self.root / 'usr/lib/python3.12/dist-packages/tensorrt/__init__.py').unlink(),
              'sudo apt install python3-libnvinfer'),
             (lambda: (self.root / 'usr/src/tensorrt/bin/trtexec').unlink(), 'sudo apt install libnvinfer-bin'),
             (lambda: self.trt(''), 'libnvinfer10) is not installed'),
@@ -177,7 +177,7 @@ class HostCheck(unittest.TestCase):
 
     def test_unsupported_x86_64_hosts_say_why(self):
         self.check_says(self.x86, [
-            (lambda: (self.root / 'etc/os-release').write_text('VERSION_ID="24.04"\n'), 'needs Ubuntu 22.04'),
+            (lambda: (self.root / 'etc/os-release').write_text('VERSION_ID="22.04"\n'), 'needs Ubuntu 24.04'),
             (lambda: (self.root / 'usr/local/cuda-12.8').rmdir(), 'no CUDA 12'),
             (lambda: self.trt('10.13.0.35-1+cuda13.0'), 'not built for CUDA 12'),
             (lambda: self.trt(''), 'libnvinfer10) is not installed'),

@@ -21,13 +21,13 @@ on:
 
 jobs:
   check:
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.10'
+          python-version: '3.12'
 
       - name: Script tests
         run: python3 -m unittest discover -s docker/host-gpu -p 'test_*.py'
@@ -40,7 +40,7 @@ jobs:
   build-arm64:
     if: github.event_name == 'workflow_dispatch' && inputs.build_arm64
     needs: check
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     timeout-minutes: 360
     steps:
       - uses: actions/checkout@v4
@@ -58,7 +58,7 @@ jobs:
           platforms: linux/arm64
           build-args: |
             HOST_GPU=1
-            BASE=ros:humble
+            BASE=ros:jazzy-ros-core
             WITH_APP=0
             HOST_ARCH=aarch64
             HOST_GPU_CUDA=12.6
@@ -68,4 +68,4 @@ jobs:
       - name: Imports without a GPU (TensorRT itself needs a Jetson)
         run: |
           docker run --rm --platform linux/arm64 -e TINYNAV_SKIP_GPU_CHECK=1 tinynav:host-gpu-check \
-            bash -lc 'source /opt/ros/humble/setup.bash && python -c "import gtsam, cv2, numpy, rclpy; print(\"ok\")"'
+            bash -lc 'source /opt/ros/jazzy/setup.bash && python -c "import gtsam, cv2, numpy, rclpy; print(\"ok\")"'
