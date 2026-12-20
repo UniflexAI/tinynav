@@ -6,6 +6,7 @@ from nav_msgs.msg import Path
 import numpy as np
 from scipy.spatial.transform import Rotation as R
 from tinynav.core.robot_specs import ROBOT_CONFIG
+from tinynav.core.trajectory_timing import lookahead_segment
 
 
 class SimulatorControlNode(Node):
@@ -21,9 +22,6 @@ class SimulatorControlNode(Node):
             [1, 0, 0, 0],
             [0, 0, 0, 1]]
         )
-        self.planner_dt = 0.1
-        self.path_pose_stride = 10
-        self.lookahead_steps = 1
         self.max_forward_speed = ROBOT_CONFIG.max_linear_vel
         self.max_angular_speed = ROBOT_CONFIG.max_angular_vel
 
@@ -43,11 +41,10 @@ class SimulatorControlNode(Node):
             T[:3, 3] = np.array([position.x, position.y, position.z]).ravel()
             return T
 
-        step_idx = int(min(self.lookahead_steps, len(self.last_path.poses) - 1))
+        step_idx, dt = lookahead_segment(self.last_path.poses)
         T1 = msg2np(self.last_path.poses[0]) @ self.T_robot_to_camera
         T2 = msg2np(self.last_path.poses[step_idx]) @ self.T_robot_to_camera
         T_robot_2_to_1 = np.linalg.inv(T1) @ T2
-        dt = self.planner_dt * self.path_pose_stride * max(1, step_idx)
         p = T_robot_2_to_1[:3, 3]
         linear_velocity_vec = p / dt
         angular_velocity_vec = R.from_matrix(T_robot_2_to_1[:3, :3]).as_rotvec() / dt

@@ -1,8 +1,11 @@
 import array
+from collections import OrderedDict
 import rclpy
 from rclpy.node import Node
+from rclpy.qos import DurabilityPolicy, QoSProfile
 from sensor_msgs.msg import Image, CameraInfo, PointField
 from nav_msgs.msg import Path, Odometry, OccupancyGrid
+import cv2
 from cv_bridge import CvBridge
 import numpy as np
 from scipy.ndimage import distance_transform_edt, binary_dilation
@@ -13,96 +16,53 @@ from rclpy.time import Time
 from sensor_msgs.msg import PointCloud2, PointCloud
 from geometry_msgs.msg import PoseStamped, Point32
 import sensor_msgs_py.point_cloud2 as pc2
-from std_msgs.msg import Header
+from std_msgs.msg import Bool, Header
+from builtin_interfaces.msg import Time as RosTime
+from tinynav_msgs.msg import Trajectory, TrajectoryWaypoint
 from codetiming import Timer
-import cv2
 from tinynav.core.math_utils import rotvec_to_matrix, quat_to_matrix, matrix_to_quat, msg2np
+from tinynav.core.func import run_raycasting_loopy
+from tinynav.core.planning_prediction import PreviousPlan
 from tinynav.core.robot_specs import ROBOT_CONFIG, ObstacleConfig
+from tinynav.core.trajectory_timing import (
+    NANOSECONDS_PER_SECOND, SAMPLE_PERIOD_NS, reverse_speed_for_distance, stamp_ns,
+)
+
+TRAJECTORY_DT = SAMPLE_PERIOD_NS / NANOSECONDS_PER_SECOND
+PLANNING_LATENCY_STEPS = 2  # 200 ms at a 100 ms sample period.
+PLAN_MAX_LINEAR_ACCEL = 0.6
+PLAN_MAX_ANGULAR_ACCEL = 0.8
+
+
+@njit(cache=True)
+def ramp_speeds(target, initial, steps, dt):
+    speeds = np.empty((steps, 2))
+    for i in range(steps):
+        elapsed = (i + 1) * dt
+        vx_delta = PLAN_MAX_LINEAR_ACCEL * elapsed
+        yaw_delta = PLAN_MAX_ANGULAR_ACCEL * elapsed
+        speeds[i, 0] = initial[0] + min(vx_delta, max(-vx_delta, target[0] - initial[0]))
+        speeds[i, 1] = initial[1] + min(yaw_delta, max(-yaw_delta, target[1] - initial[1]))
+    return speeds
+
+
+@njit(cache=True)
+def integrate_trajectory(init_p, init_q, speeds, dt):
+    position = init_p.copy()
+    rotation = quat_to_matrix(init_q)
+    traj = np.empty((len(speeds), 7))
+    for i in range(len(speeds)):
+        vx, turn_rate = speeds[i]
+        rotation = rotation @ rotvec_to_matrix(np.array([0.0, turn_rate * dt, 0.0]))
+        position += (rotation @ np.array([0.0, 0.0, vx])) * dt
+        traj[i, :3] = position
+        traj[i, 3:] = matrix_to_quat(rotation)
+    for i in range(len(traj)):
+        traj[i, 2] = traj[0, 2]
+    return traj
+
 
 # === Helper functions ===
-@njit(cache=True)
-def run_raycasting_loopy(depth_image, T_cam_to_world, grid_shape, fx, fy, cx, cy, origin, step, resolution, filter_ground = False):
-    """
-    A "C-style" version of run_raycasting that uses explicit loops instead of
-    NumPy vector operations, designed for optimal Numba performance.
-    Reference: https://numba.readthedocs.io/en/stable/user/performance-tips.html#loops
-    """
-    occupancy_grid = np.zeros(grid_shape)
-    depth_height, depth_width = depth_image.shape
-
-    grid_shape_x, grid_shape_y, grid_shape_z = grid_shape
-    origin_x, origin_y, origin_z = origin
-
-    cam_orig_x = T_cam_to_world[0, 3]
-    cam_orig_y = T_cam_to_world[1, 3]
-    cam_orig_z = T_cam_to_world[2, 3]
-
-    start_voxel_x = int(np.floor((cam_orig_x - origin_x) / resolution))
-    start_voxel_y = int(np.floor((cam_orig_y - origin_y) / resolution))
-    start_voxel_z = int(np.floor((cam_orig_z - origin_z) / resolution))
-
-    for v in range(0, depth_height, step):
-        for u in range(0, depth_width, step):
-            d = depth_image[v, u]
-            if (not np.isfinite(d)) or d <= 0:
-                continue
-
-            # Project to camera coordinates
-            px = (u - cx) * d / fx
-            py = (v - cy) * d / fy
-            pz = d
-            is_ground = py > 0
-
-            # Transform to world coordinates (manual matrix multiplication)
-            pw_x = T_cam_to_world[0, 0] * px + T_cam_to_world[0, 1] * py + T_cam_to_world[0, 2] * pz + T_cam_to_world[0, 3]
-            pw_y = T_cam_to_world[1, 0] * px + T_cam_to_world[1, 1] * py + T_cam_to_world[1, 2] * pz + T_cam_to_world[1, 3]
-            pw_z = T_cam_to_world[2, 0] * px + T_cam_to_world[2, 1] * py + T_cam_to_world[2, 2] * pz + T_cam_to_world[2, 3]
-
-            # Calculate end voxel
-            end_voxel_x = int(np.floor((pw_x - origin_x) / resolution))
-            end_voxel_y = int(np.floor((pw_y - origin_y) / resolution))
-            end_voxel_z = int(np.floor((pw_z - origin_z) / resolution))
-
-            # Bresenham's line algorithm (simplified)
-            diff_x = end_voxel_x - start_voxel_x
-            diff_y = end_voxel_y - start_voxel_y
-            diff_z = end_voxel_z - start_voxel_z
-
-            steps = max(abs(diff_x), abs(diff_y), abs(diff_z))
-            if steps == 0:
-                continue
-
-            for i in range(steps + 1):
-                t = i / steps
-                interp_x = int(round(start_voxel_x + t * diff_x))
-                interp_y = int(round(start_voxel_y + t * diff_y))
-                interp_z = int(round(start_voxel_z + t * diff_z))
-
-                if (0 <= interp_x < grid_shape_x and
-                    0 <= interp_y < grid_shape_y and
-                    0 <= interp_z < grid_shape_z):
-                    occupancy_grid[interp_x, interp_y, interp_z] -= 0.05
-
-            if (0 <= end_voxel_x < grid_shape_x and
-                0 <= end_voxel_y < grid_shape_y and
-                0 <= end_voxel_z < grid_shape_z):
-                if filter_ground and is_ground:
-                    pass
-                else:
-                    occupancy_grid[end_voxel_x, end_voxel_y, end_voxel_z] += 0.2
-
-    # Explicit clipping loop
-    for i in range(grid_shape_x):
-        for j in range(grid_shape_y):
-            for k in range(grid_shape_z):
-                if occupancy_grid[i, j, k] < -0.1:
-                    occupancy_grid[i, j, k] = -0.1
-                elif occupancy_grid[i, j, k] > 0.1:
-                    occupancy_grid[i, j, k] = 0.1
-
-    return occupancy_grid
-
-
 def build_obstacle_map(occupancy_grid, origin, resolution, robot_z, config=None):
     """Obstacle = cells where occupied voxels span >= min_wall_span_m in z.
     Walls have large z-span; stair risers / ground bumps have small span."""
@@ -129,9 +89,9 @@ def build_obstacle_map(occupancy_grid, origin, resolution, robot_z, config=None)
 
 @njit(cache=True)
 def generate_trajectory_library_3d(
-    num_samples=15, duration=3.0, dt=0.1,
+    num_samples=15, duration=3.0, dt=TRAJECTORY_DT,
     init_p=np.zeros(3), init_q=np.array([0, 0, 0, 1]),
-    max_linear_vel=0.5, max_angular_vel=np.pi / 3,
+    max_linear_vel=0.5, max_angular_vel=np.pi / 3, initial_velocity=None,
 ):
     """Regular sampled lattice (forward-only)."""
     num_steps = int(duration / dt) + 1
@@ -152,53 +112,81 @@ def generate_trajectory_library_3d(
             k += 1
             vx = vx_samples[i_vx]
             omega_y = omega_y_samples[i_omega]
-            p = init_p.copy()
-            q = quat_to_matrix(init_q)
-            traj = np.empty((num_steps, 7))
-            for i in range(num_steps):
-                dq = rotvec_to_matrix(np.array([0.0, omega_y * dt, 0.0]))
-                q = q @ dq
-                v_world = q @ np.array([0.0, 0.0, vx])
-                p += v_world * dt
-                traj[i, :3] = p
-                traj[i, 3:] = matrix_to_quat(q)
-            #hack
-            for i in range(num_steps):
-                traj[i, 2] = traj[0, 2]
-            trajectories[k] = traj
-            params[k, 0] = vx
-            params[k, 1] = omega_y
+            target = np.array([vx, omega_y])
+            initial = target if initial_velocity is None else initial_velocity
+            trajectories[k] = integrate_trajectory(init_p, init_q, ramp_speeds(target, initial, num_steps, dt), dt)
+            params[k] = target
     return trajectories, params
 
 
 def generate_predefined_trajectory_vocabularies(
-    duration=3.0, dt=0.1,
-    init_p=np.zeros(3), init_q=np.array([0, 0, 0, 1])
+    duration=3.0, dt=TRAJECTORY_DT,
+    init_p=np.zeros(3), init_q=np.array([0, 0, 0, 1]), initial_velocity=None,
+    reverse_budget_s=None,
 ):
-    """
-    Predefined trajectory vocabularies.
-    """
-    num_steps = int(duration / dt) + 1
-    trajectories = []
-    params = []
+    """Straight reverse candidate with the same acceleration bounds."""
+    target = np.array([-ROBOT_CONFIG.max_reverse_vel, 0.0])
+    initial = candidate_initial_velocity(target, initial_velocity)
+    speeds = candidate_speeds(target, initial, int(duration / dt) + 1, dt, reverse_budget_s)
+    return integrate_trajectory(init_p, init_q, speeds, dt)[None, :, :], target[None, :]
 
-    # constant reverse trajectory
-    # vx = -0.3 m/s, omega = 0
-    reverse_speed = 0.3
-    p = init_p.copy()
-    q = quat_to_matrix(init_q)
-    traj = np.empty((num_steps, 7), dtype=np.float64)
-    for i in range(num_steps):
-        v_world = q @ np.array([0.0, 0.0, -reverse_speed])
-        p += v_world * dt
-        traj[i, :3] = p
-        traj[i, 3:] = matrix_to_quat(q)
-    for i in range(num_steps):
-        traj[i, 2] = traj[0, 2]
-    trajectories.append(traj)
-    params.append(np.array([-reverse_speed, 0.0], dtype=np.float64))
 
-    return np.asarray(trajectories), np.asarray(params)
+def candidate_initial_velocity(target, initial):
+    if initial is not None:
+        return initial
+    if target[0] < 0.0 and ROBOT_CONFIG.max_reverse_distance is not None:
+        return np.zeros(2)
+    return target
+
+
+def candidate_speeds(target, initial, steps, dt, reverse_budget_s=None):
+    speeds = ramp_speeds(target, initial, steps, dt)
+    remaining = ROBOT_CONFIG.max_reverse_distance
+    if remaining is None or target[0] >= 0.0:
+        return speeds
+    deadband = ROBOT_CONFIG.reverse_deadband
+    pulse_s = None if deadband is None else deadband.fixed_pulse_s
+    if pulse_s is not None:
+        braking_steps = int(np.ceil(max(
+            max(0.0, initial[0]) / PLAN_MAX_LINEAR_ACCEL,
+            abs(initial[1]) / PLAN_MAX_ANGULAR_ACCEL,
+        ) / dt))
+        forward = speeds[:braking_steps]
+        forward[:, 0] = np.maximum(0.0, forward[:, 0])
+        speeds[braking_steps:] = 0.0
+        time_budget = None if reverse_budget_s is None else reverse_budget_s - braking_steps * dt
+        pulse_steps = deadband.fixed_pulse_steps(remaining, dt, time_budget)
+        if braking_steps + pulse_steps < steps:
+            speeds[braking_steps:braking_steps + pulse_steps, 0] = -deadband.start_speed
+        return speeds
+
+    previous = initial[0]
+    step = PLAN_MAX_LINEAR_ACCEL * dt
+    for index, speed in enumerate(speeds):
+        if deadband is None:
+            maximum = reverse_speed_for_distance(remaining, PLAN_MAX_LINEAR_ACCEL, dt)
+            speed[0] = max(speed[0], -maximum, previous - step)
+        elif previous <= 0.0 and speed[0] < 0.0:
+            minimum, maximum = deadband.speed_bounds(previous, remaining, PLAN_MAX_LINEAR_ACCEL)
+            if maximum + 1e-9 < minimum:
+                speeds[index:] = 0.0
+                break
+            speed[0] = -min(maximum, max(minimum, min(-target[0], -previous + step)))
+        elif speed[0] < 0.0:
+            speed[0] = 0.0  # Finish braking forward before starting to reverse.
+        remaining -= max(0.0, -speed[0]) * dt
+        previous = speed[0]
+    if deadband is not None and deadband.max_pulse_s is not None:
+        moving = np.flatnonzero(speeds[:, 0] < 0.0)
+        if moving.size:
+            begin = moving[0]
+            duration = deadband.max_pulse_s
+            if reverse_budget_s is not None:
+                duration = min(duration, max(0.0, reverse_budget_s - begin * dt))
+            end = begin + int(duration / dt + 1e-9)
+            speeds[end:, 0] = 0.0
+    return speeds
+
 
 @njit(cache=True)
 def score_trajectories_by_ESDF(trajectories, ESDF_map, origin, resolution, safety_radius=0.1,
@@ -210,7 +198,7 @@ def score_trajectories_by_ESDF(trajectories, ESDF_map, origin, resolution, safet
 
     for t in range(len(trajectories)):
         traj = trajectories[t]
-        min_dist_for_traj = float('inf')
+        min_dist_for_traj = np.inf
         closest_step_for_traj = -1
 
         for i in range(len(traj)):
@@ -255,8 +243,8 @@ def score_trajectories_by_ESDF(trajectories, ESDF_map, origin, resolution, safet
                         closest_step_for_traj = i
 
         if min_dist_for_traj < 1e-3:  # collision
-            scores.append(float('inf'))
-        elif min_dist_for_traj != float('inf'):
+            scores.append(np.inf)
+        elif min_dist_for_traj != np.inf:
             if min_dist_for_traj > safety_radius:
                 scores.append(0.0)
             else:
@@ -300,13 +288,16 @@ def roll_occupancy_grid(occupancy_grid, old_origin, new_origin, resolution):
     return rolled, updated_origin
 
 
-def generate_trajectories(init_p, init_q):
+def generate_trajectories(init_p, init_q, initial_velocity=None, reverse_budget_s=None):
     trajectories, params = generate_trajectory_library_3d(
         init_p=init_p, init_q=init_q,
-        max_linear_vel=ROBOT_CONFIG.max_linear_vel,
+        max_linear_vel=ROBOT_CONFIG.max_planned_forward_speed,
         max_angular_vel=ROBOT_CONFIG.max_angular_vel,
+        initial_velocity=initial_velocity,
     )
-    vocab_trajs, vocab_params = generate_predefined_trajectory_vocabularies(init_p=init_p, init_q=init_q)
+    vocab_trajs, vocab_params = generate_predefined_trajectory_vocabularies(
+        init_p=init_p, init_q=init_q, initial_velocity=initial_velocity, reverse_budget_s=reverse_budget_s,
+    )
     trajectories = np.concatenate([trajectories, vocab_trajs], axis=0)
     params = np.concatenate([params, vocab_params], axis=0)
     return trajectories, params
@@ -321,10 +312,14 @@ class PlanningNode(Node):
             f"cam=({ROBOT_CONFIG.camera_x},{ROBOT_CONFIG.camera_y}), "
             f"ctrl=({ROBOT_CONFIG.control_x},{ROBOT_CONFIG.control_y}), "
             f"safety_r={ROBOT_CONFIG.safety_radius}m, "
+            f"max_forward={ROBOT_CONFIG.max_planned_forward_speed:.2f}m/s, "
             f"z_band=[{ROBOT_CONFIG.obstacle.robot_z_bottom}, {ROBOT_CONFIG.obstacle.robot_z_top}]m)"
         )
+        if ROBOT_CONFIG.reverse_deadband is not None:
+            self.get_logger().info(f"R1 reverse calibration: {ROBOT_CONFIG.reverse_deadband}")
         self.bridge = CvBridge()
         self.path_pub = self.create_publisher(Path, '/planning/trajectory_path', 10)
+        self.trajectory_pub = self.create_publisher(Trajectory, '/planning/trajectory', 10)
         self.height_map_pub = self.create_publisher(Image, "/planning/height_map", 10)
         self.obstacle_mask_pub = self.create_publisher(OccupancyGrid, '/planning/obstacle_mask', 10)
         self.footprint_pub = self.create_publisher(PointCloud, '/planning/footprint', 10)
@@ -338,7 +333,7 @@ class PlanningNode(Node):
         self.ts.registerCallback(self.sync_callback)
         self.camerainfo_sub = self.create_subscription(CameraInfo, '/camera/camera/infra2/camera_info', self.info_callback, 10)
 
-        self.grid_shape = (100, 100, 10)
+        self.grid_shape = (100, 100, ROBOT_CONFIG.obstacle.grid_z_layers)
         self.resolution = 0.05
         self.origin = np.array(self.grid_shape) * self.resolution / -2.
         self.step = 10
@@ -360,14 +355,43 @@ class PlanningNode(Node):
         self.reverse_enter_threshold = 0.30
         self.reverse_exit_threshold = 0.45
         self.reverse_engaged = False
+        self.reverse_deadline_ns = None
 
         self.create_subscription(Odometry, '/control/target_pose', self.target_pose_callback, 10)
         self.target_pose = None
+        self.previous_plan = None
+        self.sent_plans = OrderedDict()
+        self.nav_active = False
+        self.nav_paused = False
+        nav_qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+        self.create_subscription(Bool, '/nav/active', self.nav_active_callback, nav_qos)
+        self.create_subscription(Bool, '/nav/paused', self.nav_paused_callback, nav_qos)
+        self.create_subscription(RosTime, '/planning/trajectory_active', self.trajectory_active_callback, 10)
 
         self.poi_change_sub = self.create_subscription(Odometry, "/mapping/poi_change", self.poi_change_callback, 10)
 
+    def clear_plan_history(self):
+        self.previous_plan = None
+        self.sent_plans.clear()
+
+    def trajectory_active_callback(self, stamp):
+        if self.nav_active and not self.nav_paused:
+            self.previous_plan = self.sent_plans.get(stamp_ns(stamp))
+
+    def nav_active_callback(self, msg):
+        self.nav_active = msg.data
+        if not self.nav_active:
+            self.reverse_deadline_ns = None
+            self.clear_plan_history()
+
+    def nav_paused_callback(self, msg):
+        self.nav_paused = msg.data
+        if self.nav_paused:
+            self.clear_plan_history()
+
     def poi_change_callback(self, msg):
         self.target_pose = None
+        self.clear_plan_history()
 
     def target_pose_callback(self, msg):
         self.target_pose = np.array([msg.pose.pose.position.x, msg.pose.pose.position.y, msg.pose.pose.position.z])
@@ -564,25 +588,60 @@ class PlanningNode(Node):
             + reverse_gate_penalty
         )
 
-    def publish_selected_path(self, trajectories, top_indices, header):
+    def publish_selected_path(self, trajectory, speeds, header, prediction):
         path = Path()
-        path.header = header
+        path.header.stamp = header.stamp
         path.header.frame_id = "world"
+        start_ns = stamp_ns(header.stamp)
 
-        for i in top_indices:
-            for j in range(0, len(trajectories[i]), 10):
-                x,y,z,qx,qy,qz,qw = trajectories[i][j]
-                pose = PoseStamped()
-                pose.header = header
-                pose.pose.position.x = x
-                pose.pose.position.y = y
-                pose.pose.position.z = z
-                pose.pose.orientation.x = qx
-                pose.pose.orientation.y = qy
-                pose.pose.orientation.z = qz
-                pose.pose.orientation.w = qw
-                path.poses.append(pose)
+        timed = Trajectory()
+        timed.header = path.header
+        prefix_size = 0 if prediction is None else len(prediction[0]) - 1
+        activation_ns = start_ns + prefix_size * SAMPLE_PERIOD_NS
+        timed.activation_stamp.sec, timed.activation_stamp.nanosec = divmod(activation_ns, NANOSECONDS_PER_SECOND)
+        rotations = R.from_quat(trajectory[prefix_size:, 3:7])
+        axes = np.zeros((len(speeds), 3))
+        axes[:, 2] = speeds[:, 0]
+        linear_world = rotations.apply(axes)
+        axes[:, 2] = 0.0
+        axes[:, 1] = speeds[:, 1]
+        angular_world = rotations.apply(axes)
+        linear_world[:, 2] = 0.0
+        if prediction is not None:
+            _, previous_linear, previous_angular = prediction
+            linear_world = np.vstack((previous_linear[:-1], linear_world))
+            angular_world = np.vstack((previous_angular[:-1], angular_world))
+
+        for j, ((x, y, z, qx, qy, qz, qw), linear, angular) in enumerate(
+            zip(trajectory, linear_world, angular_world)
+        ):
+            offset_ns = j * SAMPLE_PERIOD_NS
+            pose = PoseStamped()
+            pose.header.frame_id = path.header.frame_id
+            pose.header.stamp.sec, pose.header.stamp.nanosec = divmod(
+                start_ns + offset_ns, NANOSECONDS_PER_SECOND
+            )
+            pose.pose.position.x = x
+            pose.pose.position.y = y
+            pose.pose.position.z = z
+            pose.pose.orientation.x = qx
+            pose.pose.orientation.y = qy
+            pose.pose.orientation.z = qz
+            pose.pose.orientation.w = qw
+            path.poses.append(pose)
+
+            waypoint = TrajectoryWaypoint()
+            waypoint.stamp = pose.header.stamp
+            waypoint.pose = pose.pose
+            waypoint.velocity.linear.x, waypoint.velocity.linear.y, waypoint.velocity.linear.z = map(float, linear)
+            waypoint.velocity.angular.x, waypoint.velocity.angular.y, waypoint.velocity.angular.z = map(float, angular)
+            timed.waypoints.append(waypoint)
         self.path_pub.publish(path)
+        self.trajectory_pub.publish(timed)
+        if self.nav_active and not self.nav_paused:
+            self.sent_plans[start_ns] = PreviousPlan(start_ns, trajectory, linear_world, angular_world)
+            if len(self.sent_plans) > 16:
+                self.sent_plans.popitem(last=False)
 
     @Timer(name="Planning Loop", text="\n\n[{name}] Elapsed time: {milliseconds:.0f} ms")
     def sync_callback(self, depth_msg, odom_msg):
@@ -616,34 +675,88 @@ class PlanningNode(Node):
             self.publish_footprint(T, depth_msg.header.stamp)
 
         with Timer(name='traj gen', text="[{name}] Elapsed time: {milliseconds:.0f} ms"):
-            init_p = self.camera_to_robot_center(T)
-            init_q = np.array([odom_msg.pose.pose.orientation.x, odom_msg.pose.pose.orientation.y, odom_msg.pose.pose.orientation.z, odom_msg.pose.pose.orientation.w])
-            trajectories, params = generate_trajectories(init_p, init_q)
-            self.last_T = T
-            self.last_stamp = stamp
-
-        with Timer(name='traj score', text="[{name}] Elapsed time: {milliseconds:.0f} ms"):
-            front_len, rear_len, half_w = ROBOT_CONFIG.footprint_from_control()
-            scores, occ_points = score_trajectories_by_ESDF(trajectories, ESDF_map, self.origin, self.resolution, ROBOT_CONFIG.safety_radius, front_len, rear_len, half_w)
-
-        with Timer(name='pub', text="[{name}] Elapsed time: {milliseconds:.0f} ms"):
             front_clearance = self._front_obstacle_dist(T, obstacle_mask)
             threshold = self.reverse_exit_threshold if self.reverse_engaged else self.reverse_enter_threshold
             should_reverse = front_clearance <= threshold
             self.reverse_engaged = should_reverse
+            if not should_reverse:
+                self.reverse_deadline_ns = None
+            center = self.camera_to_robot_center(T)
+            orientation = odom_msg.pose.pose.orientation
+            current_pose = np.r_[center, orientation.x, orientation.y, orientation.z, orientation.w]
+            prefix = current_pose[None, :]
+            prediction = None
+            front_len, rear_len, half_w = ROBOT_CONFIG.footprint_from_control()
+            if self.nav_active and not self.nav_paused and self.previous_plan is not None:
+                prediction = self.previous_plan.predict(
+                    current_pose, stamp_ns(depth_msg.header.stamp), PLANNING_LATENCY_STEPS
+                )
+                if prediction is not None:
+                    prefix_scores, _ = score_trajectories_by_ESDF(
+                        prediction[0][None, :, :], ESDF_map, self.origin, self.resolution,
+                        ROBOT_CONFIG.safety_radius, front_len, rear_len, half_w,
+                    )
+                    if np.isfinite(prefix_scores[0]):
+                        prefix = prediction[0]
+                    else:
+                        prediction = None
+            start = prefix[-1]
+            initial_velocity = None
+            if prediction is not None:
+                _, previous_linear, previous_angular = prediction
+                rotation = R.from_quat(start[3:7])
+                forward = rotation.apply([0.0, 0.0, 1.0])[:2]
+                initial_velocity = np.array([
+                    previous_linear[-1, :2] @ forward / (forward @ forward),
+                    rotation.inv().apply(previous_angular[-1])[1],
+                ])
+            activation_ns = stamp_ns(depth_msg.header.stamp) + (len(prefix) - 1) * SAMPLE_PERIOD_NS
+            reverse_budget_s = None
+            if self.reverse_deadline_ns is not None:
+                reverse_budget_s = (self.reverse_deadline_ns - activation_ns) / NANOSECONDS_PER_SECOND
+            trajectories, params = generate_trajectories(start[:3], start[3:7], initial_velocity, reverse_budget_s)
+            self.last_T = T
+            self.last_stamp = stamp
 
-            top_k = 1
-            top_indices = np.argsort(np.array([self.trajectory_cost(trajectories[i], params[i], scores[i], self.target_pose, should_reverse) for i in range(len(trajectories))]), kind='stable')[:top_k]
-            self.last_param = params[top_indices[0]]
+        with Timer(name='traj score', text="[{name}] Elapsed time: {milliseconds:.0f} ms"):
+            scores, occ_points = score_trajectories_by_ESDF(trajectories, ESDF_map, self.origin, self.resolution, ROBOT_CONFIG.safety_radius, front_len, rear_len, half_w)
 
-            if self.target_pose is None:
+        with Timer(name='pub', text="[{name}] Elapsed time: {milliseconds:.0f} ms"):
+            costs = [
+                self.trajectory_cost(traj, param, score, self.target_pose, should_reverse)
+                for traj, param, score in zip(trajectories, params, scores)
+            ]
+            if prediction is not None:
+                costs = np.asarray(costs) + self.previous_plan.continuity_cost(trajectories, activation_ns)
+            best = int(np.argmin(costs))
+            self.last_param = params[best]
+
+            if self.target_pose is None or not np.isfinite(scores[best]):
+                self.clear_plan_history()
+                self.trajectory_pub.publish(Trajectory(header=Header(
+                    stamp=depth_msg.header.stamp, frame_id="world"
+                )))
                 return
 
-            if all(s == float('inf') for s in scores):
-                self.get_logger().info('All trajectories in collision, stopping path.')
-                return
+            initial = candidate_initial_velocity(params[best], initial_velocity)
+            speeds = candidate_speeds(params[best], initial, len(trajectories[best]), TRAJECTORY_DT, reverse_budget_s)
+            deadband = ROBOT_CONFIG.reverse_deadband
+            if params[best, 0] < 0.0 and deadband is not None and deadband.max_pulse_s is not None:
+                reverse_steps = np.flatnonzero(speeds[:, 0] < 0.0)
+                if reverse_steps.size:
+                    end_step = reverse_steps[-1] + 1
+                    if self.nav_active and not self.nav_paused and should_reverse and self.reverse_deadline_ns is None:
+                        self.reverse_deadline_ns = activation_ns + int(end_step) * SAMPLE_PERIOD_NS
+                    # The last moving point is reached with a zero velocity
+                    # reference, so interpolation cannot carry reverse past it.
+                    speeds[end_step - 1, 0] = 0.0
+                elif initial[0] < 0.0:
+                    initial = np.array([0.0, initial[1]])
+            timed_path = np.vstack((prefix, trajectories[best]))
+            self.publish_selected_path(
+                timed_path, np.vstack((initial, speeds)), depth_msg.header, prediction
+            )
 
-            self.publish_selected_path(trajectories, top_indices, depth_msg.header)
 
 def main(args=None):
     rclpy.init(args=args)

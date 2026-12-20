@@ -213,6 +213,8 @@ ENV PATH=$PATH:/root/.local/bin/
 # Pre-create venv and sync dependencies at build time
 WORKDIR /tinynav
 COPY . /tinynav
+RUN bash -c 'source /opt/ros/humble/setup.bash && colcon --log-base /tmp/tinynav-msgs-log build --base-paths /tinynav/ros2 --build-base /tmp/tinynav-msgs-build --install-base /opt/tinynav-msgs'
+RUN echo 'source /opt/tinynav-msgs/setup.bash' >> /root/.bashrc
 RUN rm -rf .venv
 RUN /root/.local/bin/uv venv /opt/venv --system-site-packages --seed
 ENV VIRTUAL_ENV=/opt/venv
@@ -241,6 +243,7 @@ RUN git clone --recursive https://github.com/dmlc/decord.git /tmp/decord \
 RUN cat > /usr/local/bin/entrypoint.sh <<'EOF'
 #!/usr/bin/env bash
 set -e
+source /opt/tinynav-msgs/setup.bash
 
 # HOST_GPU=1 image: the host's CUDA, cuDNN and TensorRT must be mounted
 # (docker/host-gpu/run.sh does it)
