@@ -1,8 +1,0 @@
-.git
-**/__pycache__
-**/*.pyc
-**/*.plan
-**/*.engine
-**/*.onnx
-.venv
-.jetson-inputs/

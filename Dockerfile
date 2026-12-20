@@ -1,4 +1,4 @@
-ARG HOST_GPU=0
+ARG TARGETARCH
 ARG BASE=ros:jazzy-ros-core
 FROM ${BASE} AS native
 ARG DEBIAN_FRONTEND=noninteractive
@@ -48,32 +48,51 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     && uv export --frozen --no-dev --no-emit-project -o /tmp/requirements.txt > /dev/null \
     && uv pip sync ${UV_FIND_LINKS:+--no-index} --python /opt/venv/bin/python --require-hashes /tmp/requirements.txt
 
-# Download the CUDA runtime, TensorRT Python bindings and trtexec from the
-# Ubuntu 24.04 repository. Check every package even when using a local mirror.
 FROM ${BASE} AS nvidia
-ARG NVIDIA_REPO=https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404
+ARG TARGETARCH
 COPY docker/*.sha256 /manifest/
 WORKDIR /packages
-RUN set -eu; case "$(dpkg --print-architecture)" in amd64) repo=x86_64;; arm64) repo=sbsa;; *) exit 1;; esac; \
+RUN set -eu; case "$TARGETARCH" in amd64) repo=ubuntu2404/x86_64;; arm64) repo=ubuntu2204/arm64;; esac; \
     while read -r hash file; do \
-        curl -fsSL --retry 4 "$NVIDIA_REPO/$repo/$file" -o "$file"; \
+        curl -fsSL --retry 4 "https://developer.download.nvidia.com/compute/cuda/repos/$repo/$file" -o "$file"; \
         echo "$hash  $file" | sha256sum -c -; \
-    done < "/manifest/$repo.sha256"
+    done < "/manifest/$TARGETARCH.sha256"
 
-FROM ros AS gpu-0
-RUN --mount=type=bind,from=nvidia,source=/packages,target=/packages \
-    dpkg -i /packages/*.deb && ldconfig
-ENV CUDA_HOME=/usr/local/cuda-12.9
-ENV LD_LIBRARY_PATH=/usr/local/cuda-12.9/lib64
-FROM ros AS gpu-1
-RUN test "$(dpkg --print-architecture)" = amd64 || { echo "HOST_GPU=1 requires amd64. For Jetson use docker/jetson/build.sh." >&2; exit 1; }
-ARG HOST_GPU_CUDA=12.6
-ENV CUDA_HOME=/usr/local/cuda-${HOST_GPU_CUDA}
-ENV LD_LIBRARY_PATH=/usr/local/cuda-${HOST_GPU_CUDA}/targets/x86_64-linux/lib:/usr/lib/x86_64-linux-gnu/nvidia
-ENV TINYNAV_HOST_GPU="cuda-${HOST_GPU_CUDA} tensorrt-10"
-LABEL org.tinynav.host-gpu="cuda-${HOST_GPU_CUDA} tensorrt-10"
+FROM ros AS gpu-amd64
+RUN --mount=from=nvidia,source=/packages,target=/packages dpkg -i /packages/*.deb && ldconfig
+ENV CUDA_HOME=/usr/local/cuda-12.9 LD_LIBRARY_PATH=/usr/local/cuda-12.9/lib64
 
-FROM gpu-${HOST_GPU} AS build
+# JetPack 6 ships Python 3.10 bindings. Build only the extension for Jazzy's Python 3.12.
+FROM ros AS trt
+WORKDIR /src
+RUN --mount=from=nvidia,source=/packages,target=/packages \
+    set -e; for deb in /packages/*.deb; do dpkg-deb -x "$deb" /sdk; done; \
+    ln -s /sdk/usr/include/aarch64-linux-gnu /sdk/include; \
+    cd /sdk/usr/lib/aarch64-linux-gnu; \
+    for lib in nvinfer nvinfer_plugin nvonnxparser; do ln -sf lib$lib.so.10 lib$lib.so; done
+RUN curl -fsSL --retry 4 https://codeload.github.com/NVIDIA/TensorRT/tar.gz/refs/heads/release/10.7 -o /tmp/trt.tgz \
+    && echo "7a54a6d0cbb63eebc6fbf8a471fcd8af200765665585276b1d649bef255c7e6b  /tmp/trt.tgz" | sha256sum -c - \
+    && tar xf /tmp/trt.tgz --strip-components=1 \
+    && mkdir -p onnx && cp /sdk/include/NvOnnxParser.h onnx/ \
+    && curl -fsSL --retry 4 'https://raw.githubusercontent.com/onnx/onnx-tensorrt/10.7-GA/{errorHelpers,Status}.hpp' -o 'onnx/#1.hpp' \
+    && echo "7ee8da85df1a8be77e68518653f27554d031454fcae7bed44ef2ad48ace24cc6  onnx/errorHelpers.hpp" | sha256sum -c - \
+    && echo "c7b3527b9dfc8ab4d9cbcd1de14bf246059377b5388e87f338a7010c180a8ece  onnx/Status.hpp" | sha256sum -c -
+RUN cmake -S python -B build -DCMAKE_CXX_FLAGS="-O1 -g0 -Wno-deprecated-declarations" \
+      -DEXT_PATH=/sdk -DTARGET=aarch64 -DTENSORRT_MODULE=tensorrt -DTENSORRT_ROOT=/sdk \
+      -DTENSORRT_BUILD=/sdk/usr/lib/aarch64-linux-gnu -DCUDA_INCLUDE_DIRS=/sdk/usr/local/cuda-12.6/targets/aarch64-linux/include \
+      -DPYBIND11_DIR=/usr/include -DONNX_INC_DIR=/src -DPYTHON_MAJOR_VERSION=3 -DPYTHON_MINOR_VERSION=12 \
+      -DPY_INCLUDE=/usr/include/python3.12 -DPY_CONFIG_INCLUDE=/usr/include/aarch64-linux-gnu/python3.12 \
+    && cmake --build build -j2 \
+    && cp /sdk/usr/lib/python3.10/dist-packages/tensorrt/__init__.py build/tensorrt/
+
+FROM ros AS gpu-arm64
+COPY --from=trt /sdk/usr/lib/aarch64-linux-gnu/*.so* /usr/lib/aarch64-linux-gnu/
+COPY --from=trt /sdk/usr/local/cuda-12.6/targets/aarch64-linux/lib/*.so* /usr/local/cuda-12.6/lib64/
+COPY --from=trt /sdk/usr/src/tensorrt/bin/trtexec /usr/src/tensorrt/bin/
+COPY --from=trt /src/build/tensorrt/ /usr/lib/python3/dist-packages/tensorrt/
+ENV CUDA_HOME=/usr/local/cuda-12.6 LD_LIBRARY_PATH=/usr/local/cuda-12.6/lib64:/usr/lib/aarch64-linux-gnu/nvidia
+
+FROM gpu-${TARGETARCH} AS build
 ENV NVIDIA_VISIBLE_DEVICES=all NVIDIA_DRIVER_CAPABILITIES=all \
     RMW_FASTRTPS_PUBLICATION_MODE=ASYNCHRONOUS FASTDDS_BUILTIN_TRANSPORTS=LARGE_DATA \
     OPENBLAS_NUM_THREADS=1 CYCLONEDDS_URI=/tinynav/scripts/cyclone_dds_localhost.xml
@@ -127,32 +146,13 @@ RUN --mount=type=bind,source=docker/decord-ffmpeg6.patch,target=/fix.patch \
 COPY . /tinynav
 RUN . /opt/ros/jazzy/setup.sh && . /3rdparty/message_filters_ws/install/local_setup.sh \
     && python -c "from rclpy.experimental.events_executor import EventsExecutor; from message_filters import InputAligner; from gtsam_unstable import SmartStereoProjectionPoseFactor; import tinynav.tinynav_cpp_bind; import decord" \
-    && if [ -z "${TINYNAV_HOST_GPU:-}" ]; then \
+    && if [ "$(dpkg --print-architecture)" = amd64 ]; then \
         python -c "from tinynav.core import perception_node, planning_node, build_map_node, map_node"; \
     fi
 # Write entrypoint.sh (model build prompt only)
 RUN cat > /usr/local/bin/entrypoint.sh <<'EOF'
 #!/usr/bin/env bash
 set -e
-
-# HOST_GPU=1 image: the host's CUDA and TensorRT must be mounted
-# (docker/host-gpu/run.sh does it)
-if [[ -n "${TINYNAV_HOST_GPU:-}" && "${TINYNAV_SKIP_GPU_CHECK:-0}" != 1 ]]; then
-  missing=()
-  for lib in libnvinfer.so.10 libnvinfer_plugin.so.10 libnvonnxparser.so.10; do
-    [[ -e "/usr/lib/$(uname -m)-linux-gnu/$lib" ]] || missing+=("$lib")
-  done
-  [[ -d "$CUDA_HOME" ]] || missing+=("$CUDA_HOME (CUDA)")
-  [[ -e /usr/lib/python3.12/dist-packages/tensorrt/__init__.py ]] || missing+=("TensorRT's Python binding")
-  [[ -x /usr/src/tensorrt/bin/trtexec ]] || missing+=("trtexec")
-  if (( ${#missing[@]} )); then
-    echo "[entrypoint] This image uses the host's CUDA and TensorRT ($TINYNAV_HOST_GPU)." >&2
-    echo "[entrypoint] Not mounted: ${missing[*]}" >&2
-    echo "[entrypoint] Start it with docker/host-gpu/run.sh, or see docker/host-gpu/README.md." >&2
-    echo "[entrypoint] TINYNAV_SKIP_GPU_CHECK=1 starts it anyway (no TensorRT: CPU-only use and checks)." >&2
-    exit 1
-  fi
-fi
 
 source /opt/ros/jazzy/setup.bash
 source /3rdparty/message_filters_ws/install/local_setup.bash
