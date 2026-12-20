@@ -94,7 +94,7 @@ ENV CUDA_HOME=/usr/local/cuda-12.6 LD_LIBRARY_PATH=/usr/local/cuda-12.6/lib64:/u
 
 FROM gpu-${TARGETARCH} AS build
 ENV NVIDIA_VISIBLE_DEVICES=all NVIDIA_DRIVER_CAPABILITIES=all \
-    RMW_FASTRTPS_PUBLICATION_MODE=ASYNCHRONOUS FASTDDS_BUILTIN_TRANSPORTS=LARGE_DATA \
+    RMW_FASTRTPS_PUBLICATION_MODE=ASYNCHRONOUS \
     OPENBLAS_NUM_THREADS=1 CYCLONEDDS_URI=/tinynav/scripts/cyclone_dds_localhost.xml
 ENV PATH=/opt/venv/bin:/usr/src/tensorrt/bin:${PATH}
 # TinyNav's fork supplies InputAligner in addition to the standard filters.
