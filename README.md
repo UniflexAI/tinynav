@@ -200,7 +200,7 @@ Before you begin, make sure you have the following installed:
 
 **Platform-specific requirements:**
 - For **x86_64** (PC): [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html) (for GPU support)
-- For Ubuntu 24.04 hosts with CUDA 12, cuDNN 9 and TensorRT 10 bindings for Python 3.12, see the [host GPU build](docker/host-gpu/README.md).
+- For x86_64 Ubuntu 24.04 hosts with CUDA 12 and TensorRT 10 bindings for Python 3.12, see the [host GPU build](docker/host-gpu/README.md).
 - The default arm64 CUDA packages target SBSA. For Orin with L4T R36, CUDA 12.6 and TensorRT 10.7, use the [Jetson build](docker/jetson/README.md). It builds the TensorRT Python 3.12 extension against the JetPack SDK.
 
 ### Build from source

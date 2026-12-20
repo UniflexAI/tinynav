@@ -12,7 +12,7 @@ resolution-markers = [
 ]
 
 [manifest]
-overrides = [{ name = "pymeshlab", specifier = ">=2023.12.post2" }]
+overrides = [{ name = "pymeshlab", specifier = "==2025.7.post1" }]
 
 [[package]]
 name = "absl-py"
@@ -3968,7 +3968,7 @@ requires-dist = [
     { name = "plyfile", marker = "extra == '3dgs'" },
     { name = "pybind11" },
     { name = "pygame" },
-    { name = "pymeshlab", marker = "extra == '3dgs'", specifier = ">=2023.12" },
+    { name = "pymeshlab", marker = "extra == '3dgs'" },
     { name = "reportlab", specifier = ">=4.4.3" },
     { name = "scipy" },
     { name = "tabulate" },

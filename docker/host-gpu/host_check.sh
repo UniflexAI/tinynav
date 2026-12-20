@@ -1,17 +1,13 @@
 #!/bin/bash
 # Can this host run the host-GPU image (the root Dockerfile with HOST_GPU=1), which takes
-# CUDA, cuDNN and TensorRT from the host instead of carrying them?
+# CUDA, optional cuDNN and TensorRT from the host instead of carrying them?
 #
 #   bash docker/host-gpu/host_check.sh               # the verdict, one line per check
 #   bash docker/host-gpu/host_check.sh --build-args  # docker build arguments for this host
 #   bash docker/host-gpu/host_check.sh --mounts      # docker run -v arguments, one per line
 #
-# Supported hosts, with TensorRT 10 (and its Python binding and trtexec), cuDNN 9 and
-# CUDA 12 installed from NVIDIA's packages, and Docker with the NVIDIA runtime:
-#   * Jetson Orin, JetPack 6.1 - 6.2.x (L4T R36.4 or later in R36, CUDA 12.6);
-#   * x86_64 with an NVIDIA GPU, Ubuntu 24.04 (the image's release), CUDA 12.x.
-# On any other host use the default build (build.sh falls back to it). Nothing on the
-# host is changed.
+# Supported host: x86_64 Ubuntu 24.04 with CUDA 12, TensorRT 10 for Python 3.12
+# and Docker with the NVIDIA runtime. For Jetson use docker/jetson/build.sh.
 #
 # TINYNAV_HOST_ROOT (default empty) prefixes every host path, and DPKG_QUERY names the
 # dpkg-query to use; both exist for testing this script off such a host.
@@ -26,10 +22,10 @@ LIB=/usr/lib/$arch-linux-gnu
 PYSITE=/usr/lib/python3.12/dist-packages
 TRTEXEC_DIR=/usr/src/tensorrt/bin
 # The libraries the image takes from the host: every TensorRT (libnvinfer*, including
-# the builder resource trtexec loads), ONNX parser and cuDNN library (cuDNN 9 is split
+# the builder resource trtexec loads), ONNX parser and optional cuDNN library (cuDNN 9 is split
 # into libcudnn_ops, libcudnn_cnn, libcudnn_engines_* ...), with their version links.
 PATTERNS=(libnvinfer libnvonnxparser libcudnn)
-REQUIRED=(libnvinfer.so.10 libnvinfer_plugin.so.10 libnvonnxparser.so.10 libcudnn.so.9)
+REQUIRED=(libnvinfer.so.10 libnvinfer_plugin.so.10 libnvonnxparser.so.10)
 
 mode=check
 case "${1:-}" in
@@ -37,7 +33,7 @@ case "${1:-}" in
   --build-args) mode=build-args ;;
   --mounts) mode=mounts ;;
   --no-docker) mode=check-no-docker ;;
-  -h|--help) sed -n '2,17p' "$0"; exit 0 ;;
+  -h|--help) sed -n '2,13p' "$0"; exit 0 ;;
   *) echo "unknown argument: $1" >&2; exit 2 ;;
 esac
 
@@ -45,58 +41,37 @@ problems=()
 note() { [ "$mode" = check ] || [ "$mode" = check-no-docker ] && echo "$@" || true; }
 fail() { problems+=("$1"); note "❌ $1"; }
 
-# 1. The platform: a Jetson on JetPack 6.1 - 6.2.x, or x86_64 on Ubuntu 24.04.
+if [ "$arch" != x86_64 ]; then
+  echo "HOST_GPU=1 requires x86_64. For Jetson use docker/jetson/build.sh." >&2
+  exit 1
+fi
+
 cuda=""
-case "$arch" in
-  aarch64)
-    release_file="$ROOT/etc/nv_tegra_release"
-    if [ ! -f "$release_file" ]; then
-      fail "no $release_file: not a Jetson running L4T/JetPack"
-    else
-      # e.g. "# R36 (release), REVISION: 4.3, GCID: ..., BOARD: generic, EABI: aarch64, ..."
-      line=$(head -n 1 "$release_file")
-      major=$(sed -n 's/^# R\([0-9]*\) .*/\1/p' <<<"$line")
-      revision=$(sed -n 's/.*REVISION: \([0-9.]*\).*/\1/p' <<<"$line")
-      minor=${revision%%.*}
-      if [ "$major" != 36 ] || [ -z "$minor" ] || [ "$minor" -lt 4 ]; then
-        fail "L4T R${major:-?}.${revision:-?}: needs R36.4 or later in R36 (JetPack 6.1 - 6.2.x)"
-      else
-        note "✅ L4T R$major.$revision"
-      fi
-    fi
-    cuda=12.6  # JetPack 6
-    ;;
-  x86_64)
-    version=$(sed -n 's/^VERSION_ID="\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' "$ROOT/etc/os-release" 2>/dev/null || true)
-    if [ "$version" != 24.04 ]; then
-      fail "Ubuntu ${version:-?}: needs Ubuntu 24.04, the image's release (the host's libraries must load in it)"
-    else
-      note "✅ Ubuntu 24.04"
-    fi
-    # CUDA 12: the one /usr/local/cuda points to, or the only /usr/local/cuda-12.x
-    if [ -L "$ROOT/usr/local/cuda" ]; then
-      cuda=$(basename "$(readlink "$ROOT/usr/local/cuda")")
-      cuda=${cuda#cuda-}
-    else
-      dirs=("$ROOT"/usr/local/cuda-12.*)
-      [ ${#dirs[@]} = 1 ] && [ -d "${dirs[0]}" ] && cuda=${dirs[0]##*/cuda-}
-    fi
-    if [[ ! "$cuda" =~ ^12\.[0-9]+$ ]]; then
-      fail "no CUDA 12 in /usr/local (cuda-12.x, or /usr/local/cuda pointing to one): ${cuda:-none found}"
-      cuda=""
-    fi
-    ;;
-  *)
-    fail "this is $arch: the host-GPU image supports Jetson (aarch64) and x86_64 hosts"
-    ;;
-esac
+version=$(sed -n 's/^VERSION_ID="\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' "$ROOT/etc/os-release" 2>/dev/null || true)
+if [ "$version" != 24.04 ]; then
+  fail "Ubuntu ${version:-?}: needs Ubuntu 24.04, the image's release (the host's libraries must load in it)"
+else
+  note "✅ Ubuntu 24.04"
+fi
+# CUDA 12: the one /usr/local/cuda points to, or the only /usr/local/cuda-12.x
+if [ -L "$ROOT/usr/local/cuda" ]; then
+  cuda=$(basename "$(readlink "$ROOT/usr/local/cuda")")
+  cuda=${cuda#cuda-}
+else
+  dirs=("$ROOT"/usr/local/cuda-12.*)
+  [ ${#dirs[@]} = 1 ] && [ -d "${dirs[0]}" ] && cuda=${dirs[0]##*/cuda-}
+fi
+if [[ ! "$cuda" =~ ^12\.[0-9]+$ ]]; then
+  fail "no CUDA 12 in /usr/local (cuda-12.x, or /usr/local/cuda pointing to one): ${cuda:-none found}"
+  cuda=""
+fi
 
 # 2. TensorRT 10 for CUDA 12, with its Python binding and trtexec (all used from the host).
 # shellcheck disable=SC2016  # ${Version} is a dpkg-query field, not a shell variable
 trt=$("$DPKG_QUERY" -W -f='${Version}' libnvinfer10 2>/dev/null || true)
 if [ -z "$trt" ]; then
-  fail "TensorRT 10 (package libnvinfer10) is not installed: on a Jetson sudo apt install nvidia-jetpack, elsewhere NVIDIA's tensorrt packages"
-elif [ "$arch" = x86_64 ] && [[ ! "$trt" =~ \+cuda12\. ]]; then
+  fail "TensorRT 10 (package libnvinfer10) is not installed: install NVIDIA TensorRT for CUDA 12"
+elif [[ ! "$trt" =~ \+cuda12\. ]]; then
   fail "TensorRT $trt is not built for CUDA 12"
 else
   note "✅ TensorRT $trt"
@@ -144,7 +119,6 @@ fi
 
 case "$mode" in
   build-args)
-    echo "--build-arg HOST_ARCH=$arch"
     echo "--build-arg HOST_GPU_CUDA=$cuda"
     ;;
   mounts)

@@ -66,12 +66,12 @@ RUN --mount=type=bind,from=nvidia,source=/packages,target=/packages \
 ENV CUDA_HOME=/usr/local/cuda-12.9
 ENV LD_LIBRARY_PATH=/usr/local/cuda-12.9/lib64
 FROM ros AS gpu-1
-ARG HOST_ARCH
+RUN test "$(dpkg --print-architecture)" = amd64 || { echo "HOST_GPU=1 requires amd64. For Jetson use docker/jetson/build.sh." >&2; exit 1; }
 ARG HOST_GPU_CUDA=12.6
 ENV CUDA_HOME=/usr/local/cuda-${HOST_GPU_CUDA}
-ENV LD_LIBRARY_PATH=/usr/local/cuda-${HOST_GPU_CUDA}/targets/${HOST_ARCH}-linux/lib:/usr/lib/${HOST_ARCH}-linux-gnu/nvidia
-ENV TINYNAV_HOST_GPU="cuda-${HOST_GPU_CUDA} cudnn-9 tensorrt-10"
-LABEL org.tinynav.host-gpu="cuda-${HOST_GPU_CUDA} cudnn-9 tensorrt-10"
+ENV LD_LIBRARY_PATH=/usr/local/cuda-${HOST_GPU_CUDA}/targets/x86_64-linux/lib:/usr/lib/x86_64-linux-gnu/nvidia
+ENV TINYNAV_HOST_GPU="cuda-${HOST_GPU_CUDA} tensorrt-10"
+LABEL org.tinynav.host-gpu="cuda-${HOST_GPU_CUDA} tensorrt-10"
 
 FROM gpu-${HOST_GPU} AS build
 ENV NVIDIA_VISIBLE_DEVICES=all NVIDIA_DRIVER_CAPABILITIES=all \
@@ -135,18 +135,18 @@ RUN cat > /usr/local/bin/entrypoint.sh <<'EOF'
 #!/usr/bin/env bash
 set -e
 
-# HOST_GPU=1 image: the host's CUDA, cuDNN and TensorRT must be mounted
+# HOST_GPU=1 image: the host's CUDA and TensorRT must be mounted
 # (docker/host-gpu/run.sh does it)
 if [[ -n "${TINYNAV_HOST_GPU:-}" && "${TINYNAV_SKIP_GPU_CHECK:-0}" != 1 ]]; then
   missing=()
-  for lib in libnvinfer.so.10 libnvinfer_plugin.so.10 libnvonnxparser.so.10 libcudnn.so.9; do
+  for lib in libnvinfer.so.10 libnvinfer_plugin.so.10 libnvonnxparser.so.10; do
     [[ -e "/usr/lib/$(uname -m)-linux-gnu/$lib" ]] || missing+=("$lib")
   done
   [[ -d "$CUDA_HOME" ]] || missing+=("$CUDA_HOME (CUDA)")
   [[ -e /usr/lib/python3.12/dist-packages/tensorrt/__init__.py ]] || missing+=("TensorRT's Python binding")
   [[ -x /usr/src/tensorrt/bin/trtexec ]] || missing+=("trtexec")
   if (( ${#missing[@]} )); then
-    echo "[entrypoint] This image uses the host's CUDA, cuDNN and TensorRT ($TINYNAV_HOST_GPU)." >&2
+    echo "[entrypoint] This image uses the host's CUDA and TensorRT ($TINYNAV_HOST_GPU)." >&2
     echo "[entrypoint] Not mounted: ${missing[*]}" >&2
     echo "[entrypoint] Start it with docker/host-gpu/run.sh, or see docker/host-gpu/README.md." >&2
     echo "[entrypoint] TINYNAV_SKIP_GPU_CHECK=1 starts it anyway (no TensorRT: CPU-only use and checks)." >&2

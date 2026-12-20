@@ -60,7 +60,7 @@ unitree = [
     "lightglue @ git+https://github.com/cvg/LightGlue.git@746fac2c042e05d1865315b1413419f1c1e7ba55",
     "plyfile",
     "nerfstudio @ git+https://github.com/junlinp/nerfstudio.git@d69136d198beea473aaa148cbd5114d01c2f847e",
-    "pymeshlab>=2023.12",
+    "pymeshlab",
     "newrawpy<=1.0.0b0",
 ]
 
@@ -69,5 +69,5 @@ unitree = [
 select = ["E4", "E7", "E9", "F"]
 
 [tool.uv]
-# The pinned Nerfstudio release predates Python 3.12 wheels for PyMeshLab.
-override-dependencies = ["pymeshlab>=2023.12.post2"]
+# Nerfstudio caps PyMeshLab below 2023.12.post2 on Windows, excluding CPython 3.12 wheels.
+override-dependencies = ["pymeshlab==2025.7.post1"]

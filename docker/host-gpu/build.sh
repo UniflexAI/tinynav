@@ -1,11 +1,9 @@
 #!/bin/bash
 # Build TinyNav from this checkout: the host-GPU image (the root Dockerfile with
-# HOST_GPU=1, which takes CUDA, cuDNN and TensorRT from the host) when host_check.sh
+# HOST_GPU=1, which takes CUDA and TensorRT from the host) when host_check.sh
 # accepts this host, otherwise the default, complete image.
 #
 #   bash docker/host-gpu/build.sh [--tag TAG] [--no-app] [--host-gpu | --full]
-#   On another machine, for Jetsons, through arm64 emulation (qemu-user-static / binfmt):
-#     bash docker/host-gpu/build.sh --cross [--tag TAG] [--no-app]
 #
 #   --tag TAG       image tag (default tinynav:local)
 #   --no-app        leave out the web app and Flutter (smaller, faster to build)
@@ -22,7 +20,6 @@ repo=$(cd "$here/../.." && pwd)
 tag=tinynav:local
 base=ros:jazzy-ros-core
 want=auto
-cross=0
 args=()
 while [ $# -gt 0 ]; do
   case $1 in
@@ -31,23 +28,23 @@ while [ $# -gt 0 ]; do
     --host-gpu) want=host-gpu; shift ;;
     --full) want=full; shift ;;
     --base) base=$2; shift 2 ;;
-    --cross) cross=1; shift ;;
+    --cross) echo "Build on the Jetson with docker/jetson/build.sh." >&2; exit 2 ;;
     --) shift; break ;;
-    -h|--help) sed -n '2,19p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,16p' "$0"; exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
 
 cd "$repo"
-if [ "$cross" = 1 ]; then
-  # for Jetsons on JetPack 6 (CUDA 12.6)
-  kind=host-gpu
-  args=(--platform linux/arm64 --build-arg HOST_ARCH=aarch64 --build-arg HOST_GPU_CUDA=12.6 "${args[@]}")
-elif [ "$want" = full ]; then
+if [ -f "${TINYNAV_HOST_ROOT:-}/etc/nv_tegra_release" ]; then
+  echo "Build on the Jetson with docker/jetson/build.sh." >&2
+  exit 1
+fi
+if [ "$want" = full ]; then
   kind=full
 elif host_args=$(bash "$here/host_check.sh" --build-args); then
   kind=host-gpu
-  read -r -a host_args <<<"$(tr '\n' ' ' <<<"$host_args")"
+  read -r -a host_args <<<"$host_args"
   args=("${host_args[@]}" "${args[@]}")
 elif [ "$want" = host-gpu ]; then
   echo "This host cannot use the host-GPU image (above)." >&2

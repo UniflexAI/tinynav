@@ -1,5 +1,5 @@
 #!/bin/bash
-# Start a TinyNav image built by build.sh. A host-GPU image gets the host's CUDA, cuDNN
+# Start a TinyNav image built by build.sh. A host-GPU image gets the host's CUDA, optional cuDNN
 # and TensorRT mounted read-only; a complete image runs as it is.
 #
 #   bash docker/host-gpu/run.sh [--image IMAGE] [--name NAME] [--no-workspace] [-- COMMAND ...]
@@ -10,8 +10,6 @@
 #                    at /tinynav (mounting it is what the dev container does)
 #   COMMAND          what to run (default: bash)
 #
-# The other run arguments are .devcontainer/devcontainer.json's; Jetsons use the NVIDIA
-# runtime instead of --gpus.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../.." && pwd)
@@ -24,7 +22,7 @@ while [ $# -gt 0 ]; do
     --name) name=(--name "$2"); shift 2 ;;
     --no-workspace) workspace=(); shift ;;
     --) shift; break ;;
-    -h|--help) sed -n '2,14p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,12p' "$0"; exit 0 ;;
     *) echo "unknown argument: $1 (put the command after --)" >&2; exit 2 ;;
   esac
 done
@@ -36,11 +34,10 @@ if ! label=$(docker image inspect -f '{{index .Config.Labels "org.tinynav.host-g
   exit 1
 fi
 
-arch=$(uname -m)
-if [ "$arch" = aarch64 ]; then gpu=(--runtime nvidia); else gpu=(--gpus all); fi
+gpu=(--gpus all)
 
 if [ -n "$label" ] && [ "$label" != "<no value>" ]; then
-  # A host-GPU image, e.g. "cuda-12.6 cudnn-9 tensorrt-10"
+  # A host-GPU image, e.g. "cuda-12.6 tensorrt-10"
   if ! verdict=$(bash "$here/host_check.sh" 2>&1); then
     echo "$verdict" >&2
     exit 1
@@ -54,15 +51,6 @@ if [ -n "$label" ] && [ "$label" != "<no value>" ]; then
   while IFS= read -r mount; do
     gpu+=(-v "$mount")
   done < <(bash "$here/host_check.sh" --mounts)
-
-  # Jetson's driver directory: newer NVIDIA container runtimes fill it themselves (and
-  # their hook writes a libcuda.so link into it, which a read-only mount would break);
-  # older ones leave it empty. Ask the runtime which it is.
-  driver=/usr/lib/aarch64-linux-gnu/nvidia
-  if [ "$arch" = aarch64 ] && ! docker run --rm --pull=never --runtime nvidia --network none --entrypoint ls "$image" -1 "$driver" 2>/dev/null \
-      | grep -qx 'libcuda.so.1'; then
-    gpu+=(-v "$driver:$driver:ro")
-  fi
 fi
 
 tty=(-i)

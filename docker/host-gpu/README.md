@@ -1,147 +1,83 @@
-# TinyNav image that reuses the host's CUDA, cuDNN and TensorRT (`HOST_GPU=1`)
+# Use the host GPU libraries on x86_64
 
-Both targets use ROS 2 Jazzy on Ubuntu 24.04 and Python 3.12. The default
-build installs the CUDA runtime and TensorRT from NVIDIA's Ubuntu repository
-(x86_64 or server arm64/SBSA). With `HOST_GPU=1`, the host supplies the GPU
-libraries, Python bindings and trtexec through read-only mounts.
+The root Dockerfile uses ROS 2 Jazzy, Ubuntu 24.04 and Python 3.12. The default
+`gpu-0` stage installs a pinned CUDA runtime and TensorRT for x86_64 or server
+arm64 (SBSA). Setting `HOST_GPU=1` selects `gpu-1` on x86_64. That stage sets
+the CUDA paths and an image label for `run.sh`. The entrypoint checks that
+the required host libraries and tools are mounted.
 
-Stock JetPack 6 provides Python 3.10 TensorRT bindings. Its standard packages
-cannot be mounted into Python 3.12. The Jetson checks below also require
-a matching Python 3.12 binding. The SBSA image is not a Jetson fallback.
+**Jetson Orin** uses the [on-device build](../jetson/README.md). Stock JetPack 6
+ships TensorRT bindings for Python 3.10. The Jetson build compiles the binding
+for Python 3.12 against the JetPack SDK. Do not use the SBSA packages on Jetson.
 
 ## Requirements
 
-On every host: TensorRT 10 with its Python binding (`python3-libnvinfer`) and `trtexec`
-(`libnvinfer-bin`), cuDNN 9 and CUDA 12, installed from NVIDIA's packages, and Docker
-with the NVIDIA container runtime (`docker info` lists `nvidia` under Runtimes).
+- An x86_64 Ubuntu 24.04 host with an NVIDIA GPU and driver, Docker and the
+  NVIDIA container runtime.
+- CUDA 12 in `/usr/local/cuda-12.x`. If multiple versions are installed, point
+  `/usr/local/cuda` at the version to use.
+- NVIDIA's TensorRT 10 deb packages for CUDA 12, including `libnvinfer10`,
+  `python3-libnvinfer` for Python 3.12 and `libnvinfer-bin` for `trtexec`.
 
-| | Jetson | x86_64 |
-|---|---|---|
-| Device | NVIDIA Jetson Orin (Nano, NX, AGX) | a PC with an NVIDIA GPU and its driver |
-| System | **JetPack 6.1 – 6.2.x**: L4T R36.4 or a later R36 release | **Ubuntu 24.04**, the image's release, so the host's libraries load in it |
-| CUDA | 12.6, from JetPack | any 12.x in `/usr/local/cuda-12.x` (the one `/usr/local/cuda` points to, if several) |
-| TensorRT | 10.3 from JetPack, or a later 10.x from the CUDA repository | any 10.x built for CUDA 12 (the `libnvinfer10` package version ends in `+cuda12.x`) |
-| Packages | `sudo apt install nvidia-jetpack` | NVIDIA's `cuda-toolkit-12-x`, `cudnn9-cuda-12`, `tensorrt` (or `libnvinfer10`, `python3-libnvinfer`, `libnvinfer-bin`) from the CUDA repository |
+cuDNN is optional. The launcher mounts the host's cuDNN libraries when present.
+Install the version required by any additional plugins you use.
 
-Outside the host-GPU checks: JetPack 5.x (L4T R35) and 6.0
-(R36.3, TensorRT 8.6), JetPack 7, other Ubuntu releases, CUDA 13, TensorRT from a tar
-or pip instead of the deb packages.
+## Check and build
 
-Check a host first; nothing on it is changed:
+Run from the repository root. The build helper selects host libraries when the
+checks pass. Otherwise it builds the complete image on desktop and server hosts.
 
 ```bash
 bash docker/host-gpu/host_check.sh
-```
-
-```text
-✅ Ubuntu 24.04
-✅ TensorRT 10.13.0.35-1+cuda12.9
-✅ TensorRT Python binding
-✅ trtexec
-✅ CUDA 12.8
-✅ libnvinfer.so.10
-...
-✅ Docker with the nvidia runtime
-This host can run the host-GPU image.
-```
-
-Each failed line says what is missing and how to fix it.
-
-## Build
-
-On the host itself (it is checked first):
-
-```bash
 git lfs pull
-bash docker/host-gpu/build.sh              # tags tinynav:local
-bash docker/host-gpu/build.sh --no-app     # without the web app, smaller and faster
-bash docker/host-gpu/build.sh --host-gpu   # fail instead of building the complete image
-bash docker/host-gpu/build.sh --full       # the complete image, without checking
+bash docker/host-gpu/build.sh              # tag tinynav:local
+bash docker/host-gpu/build.sh --no-app     # omit the web app and Flutter
+bash docker/host-gpu/build.sh --host-gpu   # require host libraries
+bash docker/host-gpu/build.sh --full       # use the complete image
 ```
 
-For a Jetson, on an x86_64 machine through arm64 emulation (`qemu-user-static` /
-binfmt). Expect hours: gtsam and several other packages compile under emulation.
+For a direct build, use the CUDA version printed by
+`bash docker/host-gpu/host_check.sh --build-args`. For example, on CUDA 12.8 run
 
 ```bash
-bash docker/host-gpu/build.sh --cross
-```
-
-The image carries no TensorRT at all, so the same image runs on any matching host of
-its architecture and CUDA version, whatever its TensorRT 10 version.
-
-Or plain Docker, from the repository root (`host_check.sh --build-args` prints the
-last two arguments for this host):
-
-```bash
-docker build --build-arg HOST_GPU=1 --build-arg BASE=ros:jazzy-ros-core \
-  --build-arg HOST_ARCH=x86_64 --build-arg HOST_GPU_CUDA=12.8 -t tinynav:local .
+docker build --build-arg HOST_GPU=1 --build-arg HOST_GPU_CUDA=12.8 -t tinynav:local .
 ```
 
 ## Run
 
 ```bash
-bash docker/host-gpu/run.sh                       # a shell, this checkout at /tinynav
+bash docker/host-gpu/run.sh                       # mount this checkout at /tinynav
 bash docker/host-gpu/run.sh -- bash /tinynav/scripts/run_rosbag_examples.sh
-bash docker/host-gpu/run.sh --no-workspace        # the code baked into the image
+bash docker/host-gpu/run.sh --no-workspace        # use the code in the image
 ```
 
-`run.sh` starts either image. For a host-GPU image it checks the host and that its CUDA
-version is still the one the image was built for, then starts the container with the
-same arguments as `.devcontainer/devcontainer.json` (host network, `/dev`, X11,
-`~/.local/share/tinynav`), the GPU (`--runtime nvidia` on a Jetson, `--gpus all` on
-x86_64), and these read-only mounts from the host:
+For a host-GPU image, `run.sh` checks that the host CUDA version matches the
+image label. It passes `--gpus all` and mounts these paths read-only.
 
-- `/usr/local/cuda-12.x`;
-- every `libnvinfer*`, `libnvonnxparser*` and `libcudnn*` library in
-  `/usr/lib/<arch>-linux-gnu` (cuDNN 9 is split into several libraries, and TensorRT
-  loads its builder resource when building engines), file by file, so the container
-  keeps its own system libraries;
-- TensorRT's Python packages (`tensorrt`, `tensorrt_lean`, `tensorrt_dispatch`) in
-  `/usr/lib/python3.12/dist-packages`, and `/usr/src/tensorrt/bin` (`trtexec`), plus
-  `/usr/bin/trtexec` when it exists (TensorRT 10.14+ from the CUDA repository installs
-  the real `trtexec` there and only a link in `/usr/src/tensorrt/bin`);
-- on a Jetson, `/usr/lib/aarch64-linux-gnu/nvidia`, only when the NVIDIA runtime does
-  not provide it itself (newer runtimes do, and write into it).
+- The selected CUDA toolkit directory.
+- TensorRT, ONNX parser and available cuDNN libraries in
+  `/usr/lib/x86_64-linux-gnu`, mounted file by file.
+- TensorRT packages in `/usr/lib/python3.12/dist-packages`,
+  `/usr/src/tensorrt/bin` and, when present, `/usr/bin/trtexec`.
 
-To start it another way, mount the same paths: `host_check.sh --mounts` prints them as
-`host:container:ro`. Without them the container stops at start and says what is
-missing. `TINYNAV_SKIP_GPU_CHECK=1` starts it anyway, for CPU-only use and checks
-(TensorRT cannot load then).
+Use `bash docker/host-gpu/host_check.sh --mounts` to print the exact mounts.
+`TINYNAV_SKIP_GPU_CHECK=1` bypasses the entrypoint check for CPU-only tests.
 
-The VS Code dev container keeps using the root image: its run arguments cannot list
-the host's libraries file by file.
+## Verify
 
-## Verify on a host
-
-Inside the container:
+Run inside the container.
 
 ```bash
-python -c "import tensorrt; print(tensorrt.__version__)"   # the host's version
+python -c "import tensorrt; print(tensorrt.__version__)"
 trtexec --version
-make -C /tinynav/tinynav/models all                        # builds the TensorRT engines on this GPU
+make -C /tinynav/tinynav/models all
 ```
 
-TensorRT engines (`*.plan`) are specific to the GPU and TensorRT version that built
-them, exactly as with the root image.
+Rebuild the image after changing CUDA versions. Regenerate the TensorRT plans
+after changing the GPU or TensorRT version. Use a clean plan directory to avoid
+reusing older engines.
 
-## When the host changes
-
-Everything GPU-related comes from the host when the container starts, so upgrading
-TensorRT within 10.x or cuDNN within 9.x needs no rebuild: run `host_check.sh` again
-and rebuild the TensorRT engines. A different CUDA version needs a rebuild (`run.sh`
-says so). A different CUDA or cuDNN series, or Ubuntu release, is not covered until
-the `HOST_GPU` parts of the root Dockerfile and this directory are updated for it.
-
-## In the root Dockerfile
-
-`HOST_GPU=1` changes these steps, each marked there: the base (`BASE=ros:jazzy-ros-core`, set by
-`build.sh`), `ARCH` (from `HOST_ARCH`, since `ros:jazzy-ros-core` does not set it), TensorRT (not
-installed), ROS's apt key and source (already in `ros:jazzy-ros-core`), `colcon-override-check`
-(missing in `ros:jazzy-ros-core`), the entrypoint's mount check, and the final environment
-(`image-1`: CUDA paths for `HOST_GPU_CUDA`, `TINYNAV_HOST_GPU` and a label `run.sh`
-reads). `WITH_APP=0` leaves out the web app in either build.
-
-Tests for the scripts:
+Run the script tests from the repository root.
 
 ```bash
 python3 -m unittest discover -s docker/host-gpu -p 'test_*.py'
