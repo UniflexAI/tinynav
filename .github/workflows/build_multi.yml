@@ -9,17 +9,23 @@ env:
   IMAGE_NAME: uniflexai/tinynav
 
 jobs:
-  build-amd64:
-    runs-on: ubuntu-24.04
-
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
         with:
           lfs: true
+          persist-credentials: false
 
       - run: git lfs checkout
-
-      - run: echo "SHORT_SHA=${GITHUB_SHA::8}" >> $GITHUB_ENV
 
       - uses: docker/setup-buildx-action@v4
 
@@ -29,52 +35,31 @@ jobs:
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
       - uses: docker/build-push-action@v7
+        id: build
         with:
           context: .
-          platforms: linux/amd64
-          push: true
-          tags: |
-            ${{ env.IMAGE_NAME }}:${{ env.SHORT_SHA }}-amd64
-          cache-from: type=registry,ref=${{ env.IMAGE_NAME }}:buildcache-amd64
-          cache-to: type=registry,ref=${{ env.IMAGE_NAME }}:buildcache-amd64,mode=max
+          platforms: linux/${{ matrix.arch }}
+          outputs: type=image,name=${{ env.IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=registry,ref=${{ env.IMAGE_NAME }}:buildcache-${{ matrix.arch }}
+          cache-to: ${{ github.event_name == 'push' && format('type=registry,ref={0}:buildcache-{1},mode=max', env.IMAGE_NAME, matrix.arch) || '' }}
 
-  build-arm64:
-    runs-on: ubuntu-24.04-arm
+      - name: Save platform digest
+        run: echo "${{ steps.build.outputs.digest }}" > ${{ matrix.arch }}.digest
 
-    steps:
-      - uses: actions/checkout@v4
+      - uses: actions/upload-artifact@v4
         with:
-          lfs: true
-
-      - run: git lfs checkout
-
-      - run: echo "SHORT_SHA=${GITHUB_SHA::8}" >> $GITHUB_ENV
-
-      - uses: docker/setup-buildx-action@v4
-
-      - uses: docker/login-action@v4
-        with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
-
-      - uses: docker/build-push-action@v7
-        with:
-          context: .
-          platforms: linux/arm64
-          push: true
-          tags: |
-            ${{ env.IMAGE_NAME }}:${{ env.SHORT_SHA }}-arm64
-          cache-from: type=registry,ref=${{ env.IMAGE_NAME }}:buildcache-arm64
-          cache-to: type=registry,ref=${{ env.IMAGE_NAME }}:buildcache-arm64,mode=max
+          name: digest-${{ matrix.arch }}
+          path: "*.digest"
+          retention-days: 2
 
   merge-manifest:
     runs-on: ubuntu-24.04
-    needs:
-      - build-amd64
-      - build-arm64
-
+    needs: build
     steps:
-      - run: echo "SHORT_SHA=${GITHUB_SHA::8}" >> $GITHUB_ENV
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: digest-*
+          merge-multiple: true
 
       - uses: docker/setup-buildx-action@v4
 
@@ -83,10 +68,12 @@ jobs:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      - name: Create and push multi-arch manifest
+      - name: Publish multi-platform image
         run: |
-          docker buildx imagetools create \
-            --tag $IMAGE_NAME:${SHORT_SHA} \
-            --tag $IMAGE_NAME:latest \
-            $IMAGE_NAME:${SHORT_SHA}-amd64 \
-            $IMAGE_NAME:${SHORT_SHA}-arm64
+          # Manual builds are Jazzy previews. Only the docker branch releases latest.
+          tags=(--tag "$IMAGE_NAME:jazzy")
+          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/docker ]]; then
+            tags=(--tag "$IMAGE_NAME:${GITHUB_SHA::8}" --tag "$IMAGE_NAME:latest")
+          fi
+          docker buildx imagetools create "${tags[@]}" \
+            "$IMAGE_NAME@$(cat amd64.digest)" "$IMAGE_NAME@$(cat arm64.digest)"
