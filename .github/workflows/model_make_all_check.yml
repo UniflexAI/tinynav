@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
 
 env:
-  CI_IMAGE: tinynav:models-${{ github.sha }}
+  CI_IMAGE: uniflexai/tinynav:jazzy
 
 jobs:
   build:
@@ -22,14 +22,11 @@ jobs:
       - name: Perform Git LFS checkout
         run: git lfs checkout
 
-      - name: Build CI image
-        run: docker build --target navigation -t "$CI_IMAGE" .
-
       - name: Build all model plans
         shell: bash
         run: |
           set -euo pipefail
-          docker run --rm -i --gpus all \
+          docker run --rm --pull=always -i --gpus all \
             --entrypoint "" \
             -v "$GITHUB_WORKSPACE:/tinynav" \
             -w /tinynav/tinynav/models \

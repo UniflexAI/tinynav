@@ -203,6 +203,15 @@ Before you begin, make sure you have the following installed:
 - For x86_64 Ubuntu 24.04 hosts with CUDA 12 and TensorRT 10 bindings for Python 3.12, see the [host GPU build](docker/host-gpu/README.md).
 - The default arm64 CUDA packages target SBSA. For Orin with L4T R36, CUDA 12.6 and TensorRT 10.7, use the [Jetson build](docker/jetson/README.md). It builds the TensorRT Python 3.12 extension against the JetPack SDK.
 
+### Prebuilt development image
+
+The Dev Container pulls `uniflexai/tinynav:jazzy`. The [China configuration](.devcontainer/devcontainer_cn.json) uses `docker.1ms.run/uniflexai/tinynav:jazzy`. To refresh a cached image, pull its tag and recreate the container. The workspace mounts at `/tinynav`. Rebuild native bindings after editing C++ sources.
+
+```bash
+docker pull uniflexai/tinynav:jazzy
+docker run --rm -v "$PWD:/tinynav" -w /tinynav uniflexai/tinynav:jazzy python -c "from rclpy.experimental.events_executor import EventsExecutor"
+```
+
 ### Build from source
 
 TinyNav uses ROS 2 Jazzy, Ubuntu 24.04 and Python 3.12. Perception (including IMU propagation) and planning use rclpy's experimental EventsExecutor. Rebuild the container and Python environment when upgrading.

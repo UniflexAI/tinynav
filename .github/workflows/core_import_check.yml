@@ -19,12 +19,11 @@ jobs:
       - name: Perform Git LFS checkout
         run: git lfs checkout
 
-      - name: Build navigation image
-        run: docker build --target navigation -t tinynav:core-${{ github.sha }} .
-
       - name: Import navigation nodes
         run: |
-          docker run --rm tinynav:core-${{ github.sha }} python -c "
+          docker run --rm --pull=always \
+            -v "$GITHUB_WORKSPACE:/tinynav" -w /tinynav \
+            uniflexai/tinynav:jazzy python -c "
           from tinynav.core import build_map_node, map_node, planning_node, perception_node
           from rclpy.experimental.events_executor import EventsExecutor
           "

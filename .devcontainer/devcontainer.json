@@ -1,6 +1,6 @@
 {
   "name": "tinynav-dev",
-  "build": { "dockerfile": "../Dockerfile", "context": ".." },
+  "image": "uniflexai/tinynav:jazzy",
 
   "containerEnv": {
     "DISPLAY": "${localEnv:DISPLAY}",

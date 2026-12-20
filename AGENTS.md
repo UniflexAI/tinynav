@@ -18,7 +18,7 @@ This repo hosts **TinyNav**, a ROS 2 Jazzy–based stereo SLAM + mapping + plann
 
 ## Environment & Setup
 - Python 3.12.x, ROS 2 Jazzy. GPU strongly recommended; TRT engines expect NVIDIA runtime.
-- Open the Dev Container (`devcontainer up --workspace-folder .`). It uses the root Dockerfile and /opt/venv. After changing C++ sources, rebuild the image or run `uv sync --frozen --extra unitree` inside the container.
+- Open the Dev Container (`devcontainer up --workspace-folder .`). It uses the published `uniflexai/tinynav:jazzy` image and /opt/venv. After changing C++ sources, rebuild the image or run `uv sync --frozen --extra unitree` inside the container.
 - Quick sanity check (Docker, LFS, NVIDIA runtime patching): `bash scripts/check_env.sh`.
 - Optional extras in `pyproject.toml`: `lekiwi`, `unitree`, `3dgs` (LightGlue from GitHub, nerfstudio, etc).
 

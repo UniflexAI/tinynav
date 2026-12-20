@@ -21,14 +21,13 @@ jobs:
 
       - name: Benchmark mapping
         run: |
-            docker build --target navigation -t tinynav:bench-${{ github.sha }} .
-            docker run --rm -i --gpus all \
+            docker run --rm --pull=always -i --gpus all \
             --entrypoint "" \
             -v /tmp/benchmark_data_cache:/tmp/benchmark_data_cache \
             -v /tmp/benchmark_results:/tmp/benchmark_results \
             -v ${{ github.workspace }}:/tinynav \
             -w /tinynav \
-            tinynav:bench-${{ github.sha }} \
+            uniflexai/tinynav:jazzy \
             bash -c "
               set -e
               source /opt/ros/jazzy/setup.bash
