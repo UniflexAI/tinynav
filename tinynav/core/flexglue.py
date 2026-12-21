@@ -13,11 +13,13 @@ import numpy as np
 MODEL_DIR = Path(__file__).resolve().parents[1] / 'models'
 FEATURE_KEY = 'flexglue_v0_1'
 #: The same description stored compactly: the 256 channels of each of the 64x64 cells
-#: projected on a fixed PCA basis, then INT8 per component -- 131 KB a keyframe instead of
-#: FEATURE_KEY's 2.1 MB (FP16). The matcher still gets the full grid, rebuilt in ~15 ms.
-COMPACT_KEY = 'flexglue_v0_1_pca32'
-#: The basis COMPACT_KEY records are written against; a record names its basis by id.
-BASIS_FILE = MODEL_DIR / 'flexglue_v0_1_pca32.npz'
+#: projected on 128 components of a fixed PCA basis, then INT8 per component -- 524 KB a
+#: keyframe instead of FEATURE_KEY's 2.1 MB (FP16). The matcher still gets the full grid,
+#: rebuilt per match.
+COMPACT_KEY = 'flexglue_v0_1_pca128'
+#: The basis COMPACT_KEY records are written against (made by fit_flexglue_basis.py); a record
+#: names its basis by id. Maps are written with it: another basis is another file and key.
+BASIS_FILE = MODEL_DIR / f'{COMPACT_KEY}.npz'
 
 log = logging.getLogger(__name__)
 
@@ -29,9 +31,11 @@ class Basis(NamedTuple):
 
 
 def basis_path(model_dir=None) -> Path:
-    """TINYNAV_FLEXGLUE_BASIS, else the basis beside the engines' model_dir, else the package's."""
+    """TINYNAV_FLEXGLUE_BASIS, else the basis beside the engines in model_dir (by default
+    TINYNAV_FLEXGLUE_MODEL_DIR), else the package's."""
     if os.environ.get('TINYNAV_FLEXGLUE_BASIS'):
         return Path(os.environ['TINYNAV_FLEXGLUE_BASIS'])
+    model_dir = model_dir or os.environ.get('TINYNAV_FLEXGLUE_MODEL_DIR')
     beside = Path(model_dir) / BASIS_FILE.name if model_dir else None
     return beside if beside is not None and beside.is_file() else BASIS_FILE
 
@@ -138,15 +142,20 @@ class FlexGlueTRT:
         if FEATURE_KEY in features:
             value = features[FEATURE_KEY]
             return {**value, 'features': np.asarray(value['features'], dtype=np.float32)}
-        if COMPACT_KEY in features:
-            try:
-                return expand_description(features[COMPACT_KEY], self.basis)
-            except Exception as e:  # noqa: BLE001 -- no usable basis, or another basis than the record's
-                # Describe the image as a map with no stored description would: slower, and the
-                # exact description rather than the compact one.
-                if not self._warned_basis:
-                    log.warning('FlexGlue: stored compact description unusable (%s); describing images', e)
-                    self._warned_basis = True
+        from tinynav.core import flexglue_pca32  # the older maps' form, read only
+        unusable = None
+        for key, expand in ((COMPACT_KEY, lambda record: expand_description(record, self.basis)),
+                            (flexglue_pca32.KEY, flexglue_pca32.expand)):
+            if key in features:
+                try:
+                    return expand(features[key])
+                except Exception as e:  # noqa: BLE001 -- no usable basis, or another basis than the record's
+                    unusable = f'{key}: {e}'
+        if unusable and not self._warned_basis:
+            # Describe the image as a map with no stored description would: slower, and the
+            # exact description rather than the compact one.
+            log.warning('FlexGlue: stored compact description unusable (%s); describing images', unusable)
+            self._warned_basis = True
         return self.describe(image() if callable(image) else image)
 
     def match_keypoints(self, feats0, feats1, image0=None, image1=None):
