@@ -1236,7 +1236,7 @@ class PlanningNode(Node):
         self.ts.registerCallback(self.sync_callback)
         self.camerainfo_sub = self.create_subscription(CameraInfo, '/camera/camera/infra2/camera_info', self.info_callback, 10)
 
-        self.resolution = ROBOT_CONFIG.grid_resolution
+        self.resolution = 0.04   # 0.05 x 100 cells until 2026-12-21: the same 5 m
         # Ground-anchored span filter (walls/bumps vs stair risers): it applies everywhere
         # outside a climb region, so its default is the same single-voxel noise floor as
         # the floating-obstacle check, to avoid filtering out real low/thin obstacles.
@@ -1253,7 +1253,7 @@ class PlanningNode(Node):
         # Derive the grid's z extent and vertical offset from the obstacle band so
         # the grid covers exactly [robot_z_bottom, robot_z_top] relative to the camera.
         z_layers = int(round((self.obstacle_config.robot_z_top - self.obstacle_config.robot_z_bottom) / self.resolution))
-        self.grid_shape = (ROBOT_CONFIG.grid_cells, ROBOT_CONFIG.grid_cells, z_layers)
+        self.grid_shape = (125, 125, z_layers)
         self.z_grid_drop = -(self.obstacle_config.robot_z_top + self.obstacle_config.robot_z_bottom) / 2
 
         self.origin = np.array(self.grid_shape) * self.resolution / -2.
