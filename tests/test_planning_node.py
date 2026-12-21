@@ -1549,3 +1549,58 @@ def test_a_turn_in_place_does_not_count_as_no_progress_and_does_not_disarm():
     assert _drive(s, [(0.2, 0.0)] * 100, counting=False) == []
     assert _drive(s, [(0.2, 0.0)] * 100) != []
 
+
+
+# --- the ground the depth shows: a ramp joined to the feet is ground ---------------
+
+def _slope_grid(rise_per_cell, start=20, length=60, width=20, resolution=0.05):
+    """Floor rays crossed up to `start`, then a surface two voxels thick (as a ramp reads) rising
+    `rise_per_cell` metres per cell; the robot's centre at cell (0, width/2)."""
+    from tinynav.core.robot_specs import ObstacleConfig
+    config = ObstacleConfig()
+    z_layers = int(round((config.robot_z_top - config.robot_z_bottom) / resolution))
+    grid = np.zeros((length, width, z_layers))
+    grid[:, :, 1] = -0.1                      # rays crossed the band over the floor
+    for i in range(start, length):
+        k = int((i - start) * rise_per_cell / resolution)
+        if k < z_layers:
+            grid[i, :, :] = 0.0
+            grid[i, :, k:k + 2] = 0.2
+    origin = np.array([0.0, 0.0, config.robot_z_bottom])
+    center = origin[:2] + (np.array([0, width // 2]) + 0.5) * resolution
+    return grid, origin, center, config
+
+
+def test_a_ramp_joined_to_the_feet_is_ground_not_an_obstacle():
+    from planning_node import build_obstacle_map, ground_region
+    grid, origin, center, config = _slope_grid(0.05 * np.tan(np.radians(15)))
+    plain = build_obstacle_map(grid, origin, 0.05, robot_z=0.0, config=config)
+    assert plain[20:, :].any()                # the ramp reads as an obstacle on its own
+    for i in range(20, 60):                   # the ramp's side: a drop to the floor
+        grid[i, 0, :int((i - 20) * 0.05 * np.tan(np.radians(15)) / 0.05) + 2] = 0.2
+    region = ground_region(grid, origin, 0.05, 0.0, center, config)
+    assert region[20:, 1:].all()
+    mask = build_obstacle_map(grid, origin, 0.05, robot_z=0.0, config=config,
+                              climb_region=region)
+    assert not mask[20:, 1:].any() and mask[28:35, 0].all()
+
+
+def test_ground_steeper_than_the_slope_stops_and_a_wall_blocks():
+    from planning_node import ground_region
+    grid, origin, center, config = _slope_grid(0.05)        # 45 deg
+    region = ground_region(grid, origin, 0.05, 0.0, center, config)
+    assert region[20, 10] and not region[28, 10]
+    grid, origin, center, config = _slope_grid(0.0)
+    grid[30, :, :] = 0.2                                      # a wall across the floor
+    region = ground_region(grid, origin, 0.05, 0.0, center, config)
+    assert region[29, 10] and not region[30, 10] and not region[31:, :].any()
+
+
+def test_a_step_up_from_the_floor_is_not_ground():
+    """Even with its face unseen: its top is four voxels over the floor beside it."""
+    from planning_node import ground_region
+    grid, origin, center, config = _slope_grid(0.0)
+    grid[30:, :, :] = 0.0
+    grid[30:, :, 4:6] = 0.2
+    region = ground_region(grid, origin, 0.05, 0.0, center, config)
+    assert region[29, 10] and not region[30:, :].any()
