@@ -95,8 +95,6 @@ ENV CUDA_HOME=/usr/local/cuda-12.6 LD_LIBRARY_PATH=/usr/local/cuda-12.6/lib64:/u
 FROM gpu-${TARGETARCH} AS build
 ENV NVIDIA_VISIBLE_DEVICES=all NVIDIA_DRIVER_CAPABILITIES=all \
     RMW_IMPLEMENTATION=rmw_cyclonedds_cpp OPENBLAS_NUM_THREADS=1
-# Also discover Looper over USB when Cyclone selects Wi-Fi or Ethernet.
-ENV CYCLONEDDS_URI='<CycloneDDS><Domain><General><Interfaces><NetworkInterface address="169.254.10.0" presence_required="false"/><NetworkInterface autodetermine="true"/></Interfaces></General></Domain></CycloneDDS>'
 ENV PATH=/opt/venv/bin:/usr/src/tensorrt/bin:${PATH}
 # TinyNav's fork supplies InputAligner in addition to the standard filters.
 ARG FILTERS_REV=61a415176de3ab157ccef771a1151720eaa53f18
@@ -120,8 +118,15 @@ COPY --from=native /usr/local/lib/ /usr/local/lib/
 COPY --from=native /3rdparty/gtsam/build/python /3rdparty/gtsam/build/python
 ENV PYTHONPATH=/tinynav:/3rdparty/gtsam/build/python
 RUN ldconfig && ln -sf /usr/bin/python3 /usr/bin/python \
-    && echo "source /opt/ros/jazzy/setup.bash" >> /root/.bashrc \
-    && echo "source /3rdparty/message_filters_ws/install/local_setup.bash" >> /root/.bashrc
+    && echo "source /usr/local/bin/tinynav-env.bash" >> /root/.bashrc
+RUN cat > /usr/local/bin/tinynav-env.bash <<'EOF'
+source /opt/ros/jazzy/setup.bash
+source /3rdparty/message_filters_ws/install/local_setup.bash
+# Discover Looper over USB even when Cyclone selects Wi-Fi or Ethernet.
+if [[ " $(hostname -I) " == *" 169.254.10."* ]]; then
+  export ROS_STATIC_PEERS=169.254.10.1
+fi
+EOF
 # PyPI publishes the decord wheel for x86_64 only.
 RUN --mount=type=bind,source=docker/decord-ffmpeg6.patch,target=/fix.patch \
     if [ "$(dpkg --print-architecture)" = arm64 ]; then \
@@ -155,8 +160,7 @@ RUN cat > /usr/local/bin/entrypoint.sh <<'EOF'
 #!/usr/bin/env bash
 set -e
 
-source /opt/ros/jazzy/setup.bash
-source /3rdparty/message_filters_ws/install/local_setup.bash
+source /usr/local/bin/tinynav-env.bash
 for overlay in ros2_ws plotjuggler_ws; do
   if [ -f "/3rdparty/$overlay/install/local_setup.bash" ]; then
     source "/3rdparty/$overlay/install/local_setup.bash"

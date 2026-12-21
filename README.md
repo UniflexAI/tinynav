@@ -211,7 +211,7 @@ docker pull uniflexai/tinynav:jazzy
 docker run --rm -v "$PWD:/tinynav" -w /tinynav uniflexai/tinynav:jazzy python -c "from rclpy.experimental.events_executor import EventsExecutor"
 ```
 
-The image uses Cyclone DDS. With `--network host`, it also discovers Looper on the USB network (`169.254.10.0/24`) when present. No interface name is required.
+The image uses Cyclone DDS. With `--network host`, it adds Looper (`169.254.10.1`) as a discovery peer when the USB network (`169.254.10.0/24`) is present. No interface name is required.
 
 ### Build from source
 
