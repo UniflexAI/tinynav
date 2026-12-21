@@ -1578,6 +1578,10 @@ def test_a_ramp_joined_to_the_feet_is_ground_not_an_obstacle():
     assert plain[20:, :].any()                # the ramp reads as an obstacle on its own
     for i in range(20, 60):                   # the ramp's side: a drop to the floor
         grid[i, 0, :int((i - 20) * 0.05 * np.tan(np.radians(15)) / 0.05) + 2] = 0.2
+    for i in range(30, 50, 4):                # rows the surface was missed, crossed above it
+        k = int((i - 20) * 0.05 * np.tan(np.radians(15)) / 0.05)
+        grid[i, 1:, :] = 0.0
+        grid[i, 1:, k + 2:] = -0.1
     region = ground_region(grid, origin, 0.05, 0.0, center, config)
     assert region[20:, 1:].all()
     mask = build_obstacle_map(grid, origin, 0.05, robot_z=0.0, config=config,

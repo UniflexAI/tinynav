@@ -198,7 +198,7 @@ def build_obstacle_map(occupancy_grid, origin, resolution, robot_z, config=None,
 #: The ground the depth shows, beside the map's climb region: a ramp is ground the
 #: robot walks up, not a low obstacle ahead. A cell is ground when its band holds a
 #: surface at most a voxel thick, or rays crossed it with nothing in the band (the
-#: ground is then at the band's bottom or below). Its top may rise over the band's
+#: ground is then under the lowest voxel they crossed). Its top may rise over the band's
 #: bottom by two voxels (its own, and the first rise's, which quantizes into one cell)
 #: plus GROUND_MAX_SLOPE times its distance to the nearest ground that does not: stair's
 #: max_slope, the steepest staircase it bridges (0.75, ~37 deg). It is the robot's
@@ -226,12 +226,13 @@ def ground_region(occupancy_grid, origin, resolution, robot_z, center_xy, config
     z_idx = np.arange(n_z)
     has = occ.any(axis=2)
     low = np.where(occ, z_idx, n_z).min(axis=2)
-    top = np.where(has, np.where(occ, z_idx, -1).max(axis=2), 0).astype(np.int64)
+    crossed = ~has & (band < 0).any(axis=2)
+    under_free = np.maximum(np.argmax(band < 0, axis=2) - 1, 0)
+    top = np.where(has, np.where(occ, z_idx, -1).max(axis=2), np.where(crossed, under_free, 0))
     cells = np.stack(np.meshgrid(np.arange(h), np.arange(w), indexing='ij'), axis=-1)
     r = np.linalg.norm(origin[:2] + (cells + 0.5) * resolution - center_xy, axis=-1)
     camera_m = FLOOR_CLEARANCE_M - config.robot_z_bottom
     blind = r <= BLIND_RADIUS_M * np.clip(camera_m / BLIND_REF_CAMERA_M, 1.0, BLIND_MAX_SCALE)
-    crossed = ~has & (band < 0).any(axis=2)
     passable = (has & (top - low <= 1)) | crossed | (~has & blind)
     level = passable & (top <= 1)
     passable &= top <= 2 + max_slope * distance_transform_edt(~level)
