@@ -32,8 +32,7 @@ class ObstacleConfig:
     #: 0.2 from 2026-11-13).
     robot_z_top: float = 0.08
     occ_threshold: float = 0.05
-    #: Two layers of the 0.04 m grid (0.05 and two of 0.05 until 2026-12-21).
-    min_wall_span_m: float = 0.04
+    min_wall_span_m: float = 0.05
     #: Only cells whose lowest occupied voxel sits within this of robot_z_bottom are
     #: span-filtered: walls span, stair risers and ground bumps do not. Cells starting
     #: above the band are floating obstacles and keep a single-voxel noise floor.
