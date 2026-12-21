@@ -32,7 +32,7 @@ RUN apt-get -o Acquire::Retries=4 update && apt-get -o Acquire::Retries=4 instal
     build-essential cmake git curl python3-dev python3-venv python3-gdbm pybind11-dev libceres-dev \
     libboost-serialization1.83.0 libboost-filesystem1.83.0 libboost-timer1.83.0 libboost-regex1.83.0 \
     libboost-program-options1.83.0 libboost-thread1.83.0 libtbb12 libgl1 libegl1 libglib2.0-0t64 \
-    ros-jazzy-cv-bridge ros-jazzy-tf2-ros-py ros-jazzy-message-filters ros-jazzy-sensor-msgs-py \
+    ros-jazzy-rmw-cyclonedds-cpp ros-jazzy-cv-bridge ros-jazzy-tf2-ros-py ros-jazzy-message-filters ros-jazzy-sensor-msgs-py \
     ros-jazzy-rosbag2 ros-jazzy-rosbag2-storage-default-plugins ros-jazzy-visualization-msgs \
     tmux unzip zip python3-colcon-common-extensions && rm -rf /var/lib/apt/lists/*
 
@@ -94,8 +94,9 @@ ENV CUDA_HOME=/usr/local/cuda-12.6 LD_LIBRARY_PATH=/usr/local/cuda-12.6/lib64:/u
 
 FROM gpu-${TARGETARCH} AS build
 ENV NVIDIA_VISIBLE_DEVICES=all NVIDIA_DRIVER_CAPABILITIES=all \
-    RMW_FASTRTPS_PUBLICATION_MODE=ASYNCHRONOUS \
-    OPENBLAS_NUM_THREADS=1 CYCLONEDDS_URI=/tinynav/scripts/cyclone_dds_localhost.xml
+    RMW_IMPLEMENTATION=rmw_cyclonedds_cpp OPENBLAS_NUM_THREADS=1
+# Also discover Looper over USB when Cyclone selects Wi-Fi or Ethernet.
+ENV CYCLONEDDS_URI='<CycloneDDS><Domain><General><Interfaces><NetworkInterface address="169.254.10.0" presence_required="false"/><NetworkInterface autodetermine="true"/></Interfaces></General></Domain></CycloneDDS>'
 ENV PATH=/opt/venv/bin:/usr/src/tensorrt/bin:${PATH}
 # TinyNav's fork supplies InputAligner in addition to the standard filters.
 ARG FILTERS_REV=61a415176de3ab157ccef771a1151720eaa53f18
