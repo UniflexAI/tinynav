@@ -127,6 +127,9 @@ class RobotConfig:
     #: 4.2 deg short (pilot 67be911e) -- ends around the heading this way; one that turns
     #: its residual steadily lands on whatever it aims at, so it aims at the heading.
     face_turn_overshoot_deg: float = 5.0
+    #: The planner's local grid: cell size (m) and cells a side (planning_node).
+    grid_resolution: float = 0.05
+    grid_cells: int = 100
     #: The reverse gate (planning_node.reverse_armed): the reverse family is armed once
     #: the way forward is this short (m), and stays armed until it opens past the exit.
     reverse_enter_m: float = 0.10
@@ -299,7 +302,11 @@ B2_CONFIG = RobotConfig(
     # (ObstacleConfig, 0.08): the operator's 0.6 (2026-09-03) took the charging
     # station's roof for an obstacle on 122 and became 0.2 on 2026-11-13; the body's
     # highest point plus 0.05 is lower still.
-    obstacle=ObstacleConfig(robot_z_bottom=-0.64),
+    # The operator's call, 2026-12-21: its turn to a heading aims at it, and a finer grid over
+    # the same 5 m now the planner has the time (0.04 m needs two layers for a wall, as before).
+    face_turn_overshoot_deg=0.0,
+    grid_resolution=0.04, grid_cells=125,
+    obstacle=ObstacleConfig(robot_z_bottom=-0.64, min_wall_span_m=0.04),
 )
 
 B2W_CONFIG = replace(
@@ -313,6 +320,8 @@ B2W_CONFIG = replace(
     # + [CAD] 0.158 = 0.828 m camera height -> -0.76. The same pose gives b2 0.589 m
     # against its documented 0.55, so the real stand may be a few cm lower -- which
     # only puts the bottom under the floor, where the span filter drops the floor.
+    # b2's turn aim and grid were chosen on 122 only.
+    face_turn_overshoot_deg=5.0, grid_resolution=0.05, grid_cells=100,
     obstacle=ObstacleConfig(robot_z_bottom=-0.76),
 )
 
