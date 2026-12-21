@@ -1,5 +1,7 @@
 import array
 import rclpy
+from rclpy.executors import ExternalShutdownException
+from rclpy.experimental.events_executor import EventsExecutor
 from rclpy.node import Node
 from sensor_msgs.msg import Image, CameraInfo, PointField
 from nav_msgs.msg import Path, Odometry, OccupancyGrid
@@ -649,12 +651,16 @@ def main(args=None):
     rclpy.init(args=args)
     node = PlanningNode()
 
+    executor = EventsExecutor()
+    executor.add_node(node)
     try:
-        rclpy.spin(node)
-        node.destroy_node()
-        rclpy.shutdown()
-    except KeyboardInterrupt:
+        executor.spin()
+    except (KeyboardInterrupt, ExternalShutdownException):
         pass
+    finally:
+        executor.shutdown()
+        node.destroy_node()
+        rclpy.try_shutdown()
 
 if __name__ == '__main__':
     main()

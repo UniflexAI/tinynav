@@ -55,7 +55,7 @@ fi
 ARCH="$(uname -m)"
 if [[ "$ARCH" == "aarch64" || "$ARCH" == "arm64" || "$ARCH" == arm* ]]; then
     if [[ -f .devcontainer/devcontainer.json ]]; then
-        sed -i '12s/.*/    "--runtime", "nvidia",/' .devcontainer/devcontainer.json
+        sed -i 's/"--gpus", "all",/"--runtime", "nvidia",/' .devcontainer/devcontainer.json
         echo "✅ devcontainer.json patched for your ARM platform."
     else
         echo "⚠️  ARM platform detected but devcontainer.json not found in current directory."
