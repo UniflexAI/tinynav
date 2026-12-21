@@ -202,7 +202,30 @@ Before you begin, make sure you have the following installed:
 
 **Platform-specific requirements:**
 - For **x86_64** (PC): [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html) (for GPU support)
-- For **Jetson Orin**: [JetPack SDK](https://developer.nvidia.com/embedded/jetpack) version 6.2 or higher
+- For **Jetson Orin** (arm64), use JetPack 6 (L4T R36.4) with the NVIDIA container runtime. The same image tag selects CUDA 12.6 and TensorRT 10.7 on Jetson. The arm64 image targets Jetson only.
+
+### Prebuilt development image
+
+The Dev Container pulls `uniflexai/tinynav:jazzy`. The [China configuration](.devcontainer/devcontainer_cn.json) uses `docker.1ms.run/uniflexai/tinynav:jazzy`. To refresh a cached image, pull its tag and recreate the container. The workspace mounts at `/tinynav`. Rebuild native bindings after editing C++ sources.
+
+```bash
+docker pull uniflexai/tinynav:jazzy
+docker run --rm -v "$PWD:/tinynav" -w /tinynav uniflexai/tinynav:jazzy python -c "from rclpy.experimental.events_executor import EventsExecutor"
+```
+
+The image uses Cyclone DDS. With `--network host`, it adds Looper (`169.254.10.1`) as a discovery peer when the USB network (`169.254.10.0/24`) is present. No interface name is required.
+
+### Build from source
+
+TinyNav uses ROS 2 Jazzy, Ubuntu 24.04 and Python 3.12. Perception (including IMU propagation) and planning use rclpy's experimental EventsExecutor. Rebuild the container and Python environment when upgrading.
+
+```bash
+git lfs pull
+docker build --target navigation -t tinynav:jazzy .
+docker run --rm --gpus all tinynav:jazzy python -c "from tinynav.core import perception_node, planning_node, map_node, build_map_node"
+```
+
+The navigation target includes the native extensions and rosbag tools. Build without `--target` for the development environment with RViz, Gazebo, RealSense, Unitree and the web app. Generate TensorRT plans on the target GPU with `make -C tinynav/models all` inside the container. Plans are excluded from the Docker build context.
 
 ## 🚀 Quick Start
 
