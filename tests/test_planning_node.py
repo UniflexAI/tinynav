@@ -761,7 +761,6 @@ class _Grid:
         self._traj_dt, self.route_terminal_band = 0.1, 0.5
         self._collision_fp = planning_node.ROBOT_CONFIG.collision_footprint()
         self._safety_radius = planning_node.ROBOT_CONFIG.safety_radius
-        self._vx_min, self._t_react_s = 0.2, 0.2
 
 
 _SHAPE, _RES, _ORIGIN = (160, 160), 0.05, np.array([-3.0, -3.0])
@@ -819,20 +818,6 @@ def test_but_a_blocked_rear_still_refuses_the_reverse_row():
     standing, reverse = _score_rows(behind, back_step=_RES)
     assert standing < float('inf'), 'nothing is touching the robot where it stands'
     assert reverse == float('inf'), 'reverse drove into the obstacle behind it'
-
-
-def test_a_faster_row_needs_a_wider_margin():
-    """Two rows on the same path, an obstacle just beyond safety_radius off the
-    body's side: the creeping row is clear, the fast one pays for passing that close."""
-    _, hw = ROBOT_CONFIG.collision_footprint()[1:]
-    ESDF = _esdf_of_cell(_cell((0.0, hw + ROBOT_CONFIG.safety_radius + 0.1)))
-    q = matrix_to_quat(np.array([[0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]))
-    row = [[0.0, 0.0, 0.0, *q] for _ in range(4)]
-    slow, fast = _Grid(_ORIGIN, _RES).score_trajectories(
-        np.array([row, row]), np.array([[0.2, 0.0], [0.6, 0.0]]),
-        ESDF, *_flat_fields(_SHAPE), np.zeros(3), False)[0]
-    assert slow == 0.0
-    assert fast > 0.0
 
 
 def _steps_to(metres, res):

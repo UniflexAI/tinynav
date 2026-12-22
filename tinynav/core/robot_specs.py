@@ -77,9 +77,6 @@ class RobotConfig:
     #: would use it is defined relative to camera height (ObstacleConfig).
     camera_fwd: float
     camera_left: float
-    #: The obstacle margin of a row at the creep speed (planner vx_min) and below; a
-    #: faster row's grows by its reaction and braking distance at max_linear_acc
-    #: (planning_node.speed_margin).
     safety_radius: float = 0.1
     #: The spacing of the footprint samples collision is checked at: every point of the
     #: footprint lies within this of one. 0 is safety_radius's; a wider margin sets it

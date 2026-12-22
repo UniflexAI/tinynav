@@ -615,7 +615,7 @@ def score_trajectories_by_ESDF(trajectories, ESDF_map, path_dist_map, remaining_
                                 front_len=0.35, rear_len=0.35, half_w=0.15,
                                 target_x=0.0, target_y=0.0, cam_x=0.0, cam_y=0.0, cam_z=0.0,
                                 arrive_m=0.0, arrive_ticks=2, tick_steps=5, band=0.5,
-                                has_route=True, dt=0.1, sample_radius=0.0, row_radius=None):
+                                has_route=True, dt=0.1, sample_radius=0.0):
     """
     Score trajectories by ESDF clearance over the footprint, sampled on a lattice fine
     enough that no obstacle can hide between the samples (see below), plus two lookups
@@ -631,8 +631,6 @@ def score_trajectories_by_ESDF(trajectories, ESDF_map, path_dist_map, remaining_
              `arrive_m` of the camera (`cam_*`, the body offset of
              camera_to_robot_center) or of the control centre, where the route has run
              out, for `arrive_ticks` samples `tick_steps` apart.
-    `row_radius`, one per trajectory, replaces `safety_radius` as that row's margin
-    (see speed_margin); the lattice pitch stays at sample_radius/safety_radius.
     """
     scores = []
     occ_points = []
@@ -651,7 +649,6 @@ def score_trajectories_by_ESDF(trajectories, ESDF_map, path_dist_map, remaining_
 
     for t in range(len(trajectories)):
         traj = trajectories[t]
-        margin = safety_radius if row_radius is None else row_radius[t]
         min_dist_for_traj = float('inf')
         closest_step_for_traj = -1
         path_cost_max = 0.0
@@ -763,35 +760,22 @@ def score_trajectories_by_ESDF(trajectories, ESDF_map, path_dist_map, remaining_
         if min_dist_for_traj < 1e-3:  # collision
             scores.append(float('inf'))
         elif min_dist_for_traj != float('inf'):
-            if min_dist_for_traj > margin:
+            if min_dist_for_traj > safety_radius:
                 scores.append(0.0)
             else:
                 max_steps = len(traj)
                 decay_factor = (max_steps - closest_step_for_traj) / max_steps
-                # Zeroed at the margin so the term is CONTINUOUS across it.
-                # A bare 1/d steps from 0 to ~1/margin there, and that step outweighs
+                # Zeroed at safety_radius so the term is CONTINUOUS across the margin.
+                # A bare 1/d steps from 0 to ~1/safety_radius there, and that step outweighs
                 # every other term -- a cell flickering at the margin decides the pick.
                 base_score = (1.0 / (min_dist_for_traj + 1e-3)
-                              - 1.0 / (margin + 1e-3))
+                              - 1.0 / (safety_radius + 1e-3))
                 scores.append(decay_factor * base_score)
         else:
             scores.append(0.0)
         occ_points.append(closest_step_for_traj)
     return (scores, occ_points, path_costs, end_remainings, end_heading_errs,
             arrive_ts, end_devs, end_goal_errs, end_goal_dxys)
-
-
-def speed_margin(vx, safety_radius, vx_min, t_react_s, max_linear_acc):
-    """Each row's obstacle margin (m) from its own forward speed `vx` (m/s, an array):
-    safety_radius at vx_min and below, plus the extra distance a faster row covers in
-    the reaction time and while braking at max_linear_acc, s(v) = v*t_react + v^2/2a.
-    So a row keeps its speed by passing wider, and slows only where no row is wide
-    enough. Reverse and turn-in-place rows (vx <= vx_min) keep safety_radius: an
-    escape must not need more room than the way in did."""
-    def s(v):
-        return v * t_react_s + v * v / (2.0 * max_linear_acc)
-    v = np.maximum(np.asarray(vx, dtype=float), vx_min)
-    return safety_radius + s(v) - s(vx_min)
 
 
 def roll_occupancy_grid(occupancy_grid, old_origin, new_origin, resolution):
@@ -1849,10 +1833,8 @@ class PlanningNode(Node):
         """score_trajectories_by_ESDF's columns, as arrays."""
         front_len, rear_len, half_w = self._collision_fp
         cam = ROBOT_CONFIG.cam_offset_3d
-        radius = speed_margin(params[:, 0], self._safety_radius, self._vx_min,
-                              self._t_react_s, ROBOT_CONFIG.max_linear_acc)
 
-        def score(trajs, radius):
+        def score(trajs):
             return score_trajectories_by_ESDF(
                 np.ascontiguousarray(trajs), ESDF_map, path_dist_map, remaining_map,
                 route_heading_map, self.origin, self.resolution, self._safety_radius,
@@ -1860,10 +1842,9 @@ class PlanningNode(Node):
                 float(cam[0]), float(cam[1]), float(cam[2]), ARRIVE_M, ARRIVE_TICKS,
                 int(round(ARRIVE_TICK_S / self._traj_dt)), self.route_terminal_band,
                 bool(has_route), self._traj_dt, ROBOT_CONFIG.sample_radius,
-                np.ascontiguousarray(radius),
             )
 
-        cols = [np.array(c, dtype=float) for c in score(trajectories, radius)]
+        cols = [np.array(c, dtype=float) for c in score(trajectories)]
         # **The pose every candidate starts from is not a choice any of them made.** One
         # footprint sample on an obstacle cell there makes every row inf, reverse included,
         # so the scores stop saying which way is out exactly when that is the question. The
@@ -1871,7 +1852,7 @@ class PlanningNode(Node):
         # checked as ever, so a rear that really is blocked is still inf and still refused.
         back = np.flatnonzero(params[:, 0] < 0.0)
         if len(back) and trajectories.shape[1] > 1:
-            for col, moved in zip(cols, score(trajectories[back][:, 1:], radius[back])):
+            for col, moved in zip(cols, score(trajectories[back][:, 1:])):
                 col[back] = moved
         return cols
 
