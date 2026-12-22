@@ -25,7 +25,8 @@ from planning_node import (run_raycasting_loopy, build_route_fields, score_traje
                            generate_trajectory_library_3d, heading_of_pose7, angle_between,
                            route_left_at, around_obstacles, route_blocked_ahead,
                            build_obstacle_map, fit_floor, floor_pose,
-                           Stall, STALL_S, STALL_M, STALL_BACK, STALL_PUSH, PUSH_S, along_poses)
+                           Stall, STALL_S, STALL_M, STALL_BACK, STALL_PUSH, PUSH_S, along_poses,
+                           narrow_time)
 from robot_specs import FLOOR_CLEARANCE_M
 from tinynav.tinynav_cpp_bind import run_raycasting_cpp
 
@@ -1587,3 +1588,36 @@ def test_a_turn_in_place_does_not_count_as_no_progress_and_does_not_disarm():
     assert _drive(s, [(0.2, 0.0)] * 100, counting=False) == {}
     assert _drive(s, [(0.2, 0.0)] * 100) != {}
 
+
+
+def _narrow(vx, clearance):
+    """narrow_time's extra seconds on 3 s rows, as 122 runs it (safety 0.1, vx_min 0.2)."""
+    t_end, arrive = narrow_time(np.array(vx, dtype=float), np.array(clearance, dtype=float),
+                                np.full(len(vx), 3.0), np.full(len(vx), np.inf), 0.1, 0.2, 0.2, 0.6)
+    assert np.all(np.isinf(arrive))
+    return t_end - 3.0
+
+
+def test_a_fast_row_in_the_open_is_not_charged_and_one_in_a_narrow_place_is():
+    open_, narrow = _narrow([0.8, 0.8], [0.5, 0.12])
+    assert open_ == 0.0
+    assert narrow > 0.5
+
+
+def test_a_row_at_the_safety_radius_is_timed_at_the_floor_speed():
+    extra, = _narrow([0.6], [0.1])
+    assert abs(extra - (1.8 / 0.2 - 3.0)) < 1e-9
+
+
+def test_a_slow_row_a_reverse_row_and_an_off_grid_row_are_not_charged():
+    assert np.all(_narrow([0.2, -0.3, 0.8], [0.0, 0.0, np.inf]) == 0.0)
+
+
+def test_the_scorer_returns_each_rows_minimum_clearance():
+    traj = np.array([[_pose_facing(x, 2.5, 0.0) for x in np.linspace(1.0, 3.0, 11)]])
+    esdf = np.full((50, 50), 5.0, dtype=np.float32)
+    esdf[:, 25:] = 0.4                       # y >= 2.5 m: the left half of the body
+    zeros = np.zeros((50, 50))
+    cols = score_trajectories_by_ESDF(traj, esdf, zeros, zeros, zeros, np.array([0.0, 0.0]),
+                                      0.1, 0.1, *ROBOT_CONFIG.collision_footprint())
+    assert abs(cols[-1][0] - 0.4) < 1e-6

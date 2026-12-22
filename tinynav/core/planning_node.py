@@ -720,13 +720,16 @@ def score_trajectories_by_ESDF(trajectories, ESDF_map, path_dist_map, remaining_
              cell, and how far its end heading is from the route's own direction there;
              then for the time cost: when map_node's arrival would fire (inf if it does
              not), and at the end the distance from the route, the heading off the bearing
-             to the target, and the xy distance to it. Arrival is the target inside
+             to the target, and the xy distance to it; last, its minimum clearance (m,
+             the footprint's nearest ESDF; inf when no sample was on the grid). Arrival is
+             the target inside
              `arrive_m` of the camera (`cam_*`, the body offset of
              camera_to_robot_center) or of the control centre, where the route has run
              out, for `arrive_ticks` samples `tick_steps` apart.
     """
     scores = []
     occ_points = []
+    min_clears = []
     path_costs = []
     end_heading_errs = []
     end_remainings = []
@@ -867,8 +870,9 @@ def score_trajectories_by_ESDF(trajectories, ESDF_map, path_dist_map, remaining_
         else:
             scores.append(0.0)
         occ_points.append(closest_step_for_traj)
+        min_clears.append(min_dist_for_traj)
     return (scores, occ_points, path_costs, end_remainings, end_heading_errs,
-            arrive_ts, end_devs, end_goal_errs, end_goal_dxys)
+            arrive_ts, end_devs, end_goal_errs, end_goal_dxys, min_clears)
 
 
 def roll_occupancy_grid(occupancy_grid, old_origin, new_origin, resolution):
@@ -932,6 +936,28 @@ ARRIVE_TICK_S = 0.1
 CLEARANCE_M = 2.0
 #: Rows this close to the fastest count as equally fast; the least motion among them wins.
 TIE_S = 0.15
+#: The share of a row's reaction and braking distance (beyond vx_min's) it must have as
+#: clearance over the safety radius to be charged nothing for its speed (narrow_time).
+NARROW_K = 0.1
+
+
+def narrow_time(vx, clearance, t_end, arrive_t, safety_radius, v_min, t_react, acc, k=NARROW_K):
+    """`(t_end, arrive_t)` with the time each forward row loses if it may only drive at
+    the speed its own minimum clearance allows: L/v_allowed - L/vx, L the row's length.
+    v_allowed is the speed whose reaction and braking distance beyond vx_min's, times
+    `k`, fits in the clearance over `safety_radius`; at or under the safety radius it is
+    `v_min`. A row at or under its allowed speed, a reverse row and a row with no
+    clearance on the grid (inf) are not charged. Arrays are per row."""
+    vx = np.asarray(vx, dtype=float)
+    free = np.maximum(np.asarray(clearance, dtype=float) - safety_radius, 0.0)
+    s = free / k + v_min * t_react + v_min * v_min / (2.0 * acc)
+    with np.errstate(invalid='ignore'):
+        v_ok = np.maximum(acc * (-t_react + np.sqrt(t_react * t_react + 2.0 * s / acc)), v_min)
+    length = np.abs(vx) * t_end
+    charged = (vx > v_min) & (vx > v_ok)
+    extra = np.where(charged, length / np.where(charged, v_ok, 1.0)
+                     - length / np.maximum(np.abs(vx), 1e-6), 0.0)
+    return t_end + extra, arrive_t + extra
 
 
 def select_by_time(vx, yaw, scores, arrive_t, end_rem, end_dev, end_rerr, end_gerr,
@@ -2091,7 +2117,7 @@ class PlanningNode(Node):
 
         with self._timed('traj score'):
             (scores, occ_points, path_costs, end_remainings, end_heading_errs, arrive_ts,
-             end_devs, end_goal_errs, end_goal_dxys) = self.score_trajectories(
+             end_devs, end_goal_errs, end_goal_dxys, min_clears) = self.score_trajectories(
                 trajectories, params, ESDF_map, path_dist_map, remaining_map, route_heading_map,
                 target, has_route)
 
@@ -2164,13 +2190,19 @@ class PlanningNode(Node):
                 trajectories[:, -1, :2], [heading_of_pose7(t[-1]) for t in trajectories],
                 end_goal_dxys, end_goal_errs, scores, target, ESDF_map >= band, self.origin,
                 self.resolution, band)
+            # Fast where both sides are open, slow where they are not: a row is timed at
+            # the speed its own clearance allows.
+            t_rows, arrive_rows = narrow_time(
+                params[:, 0], min_clears, durations.astype(float), arrive_ts,
+                self._safety_radius, self._vx_min, self._t_react_s,
+                float(ROBOT_CONFIG.max_linear_acc))
             # A blocked route publishes the standstill row rather than nothing, so
             # cmd_vel_control stops at once instead of waiting out a stale path.
             sel = select_by_time(
-                params[:, 0], yaws, scores, arrive_ts, end_remainings, end_devs,
+                params[:, 0], yaws, scores, arrive_rows, end_remainings, end_devs,
                 end_heading_errs, end_goal_errs, end_goal_dxys, here_arrived, has_route,
                 should_reverse, v_nom, float(ROBOT_CONFIG.max_angular_vel),
-                carrot_rem, durations, carry, self._last_yaw, stand_still=route_blocked)
+                carrot_rem, t_rows, carry, self._last_yaw, stand_still=route_blocked)
             self.last_param = params[sel]
             self._last_yaw = float(yaws[sel])
             self._turn_heading = float(heading_of_pose7(trajectories[sel][-1])) if is_turn[sel] else None
