@@ -10,6 +10,7 @@ import os
 import re
 import subprocess
 import sys
+import sysconfig
 import threading
 import time
 
@@ -32,7 +33,7 @@ from std_msgs.msg import Bool, Float32, String
 from tool.ros2_node_manager import Ros2NodeManager
 
 _REALSENSE_SCRIPT = '/tinynav/scripts/run_realsense_sensor.sh'
-_VENV_SITE = '/tinynav/.venv/lib/python3.10/site-packages'
+_VENV_SITE = sysconfig.get_path("purelib")
 _MAP_BUILD_DOMAIN_LOOPER = '231'  # isolated domain to avoid live looper topic collision during map build
 
 # build_map_node.py emits "MAPPING_PERCENT:<float>" lines on stdout so the
