@@ -1,14 +1,10 @@
-"""The FlexGlue description a map stores, and tool/convert_flexglue.py. describe() is stubbed: no engines."""
-import shelve
-
+"""The FlexGlue description a map stores. describe() is stubbed: no engines."""
 import numpy as np
 import pytest
 
 from tinynav.core import flexglue
 from tinynav.core.flexglue import (LIVE_KEY, MAP_KEY, FlexGlueTRT, check_map_features, compress_description,
                                    expand_description, load_basis)
-from tool import convert_flexglue
-from tool.video_db import VideoDB
 
 MEAN, COMPONENTS = load_basis()
 # A record as maps hold it, of a 2x2 grid, and the description it stands for.
@@ -57,6 +53,7 @@ def test_which_description_a_match_uses():
     np.testing.assert_array_equal(glue._description({MAP_KEY: RECORD}, None)['features'],
                                   expand_description(RECORD)['features'])
     assert (glue._description({'kpts': 0}, lambda: image)['features'] == 7).all()  # a map built with LightGlue
+    assert set(glue.add_map_features({'kpts': 0}, image)) == {'kpts', MAP_KEY}
     with pytest.raises(ValueError, match='basis other'):
         glue._description({MAP_KEY: {**RECORD, 'basis': 'other'}}, image)
 
@@ -65,7 +62,7 @@ def test_a_map_with_another_form_is_refused():
     check_map_features({'kpts': 0})
     check_map_features({'kpts': 0, MAP_KEY: RECORD})
     for other in ('flexglue_v0_1', 'flexglue_v0_1_pca32'):
-        with pytest.raises(ValueError, match=f'{other}, .*tool.convert_flexglue'):
+        with pytest.raises(ValueError, match=f'{other}, .*rebuild the map'):
             check_map_features({'kpts': 0, other: {}})
 
 
@@ -75,51 +72,3 @@ def test_the_matcher_does_not_start_on_another_basis(tmp_path, monkeypatch):
     monkeypatch.setattr(flexglue, 'load_basis', load_basis.__wrapped__)
     with pytest.raises(ValueError, match='is not basis'):
         FlexGlueTRT()
-
-
-@pytest.fixture
-def source(tmp_path):
-    """Keyframes with no description, the full one, today's, and an earlier compact one."""
-    source = tmp_path / 'map'
-    video = VideoDB(str(source / 'infra1_images_db'), 'write')
-    with shelve.open(str(source / 'features')) as store:
-        for key, more in {9: {}, 20: {'flexglue_v0_1': VALUE}, 30: {MAP_KEY: RECORD}, 100: {'flexglue_v0_1_pca32': {}}}.items():
-            video.write(key, np.full((48, 64), key, np.uint8))
-            store[str(key)] = {'kpts': key, **more}
-    video.close()
-    (source / 'plugin').mkdir()
-    (source / 'plugin' / 'features.json').write_text('kept')
-    return source
-
-
-def _files(folder):
-    return {str(p.relative_to(folder)): p.read_bytes() for p in folder.rglob('*') if p.is_file()}
-
-
-def test_convert(source, tmp_path, monkeypatch):
-    monkeypatch.setattr(convert_flexglue, 'FlexGlueTRT', Glue)
-    before = _files(source)
-    convert_flexglue.convert(source, tmp_path / 'converted')
-    with shelve.open(str(tmp_path / 'converted' / 'features'), 'r') as store:
-        records = {int(key): store[key] for key in store}
-    assert all(set(record) == {'kpts', MAP_KEY} and record['kpts'] == key for key, record in records.items())
-    for key in (20, 30):
-        np.testing.assert_array_equal(records[key][MAP_KEY]['q'], Q)
-    for key in (9, 100):
-        expected = compress_description(Glue().describe(np.full((48, 64), key, np.uint8)))
-        restored = expand_description(records[key][MAP_KEY])['features']
-        np.testing.assert_allclose(restored, expand_description(expected)['features'], atol=0.2 * key)
-    assert _files(source) == before
-    assert _files(tmp_path / 'converted')['plugin/features.json'] == b'kept'
-    for bad in (tmp_path / 'converted', source / 'nested'):
-        with pytest.raises(ValueError, match='output'):
-            convert_flexglue.convert(source, bad)
-
-
-def test_a_failed_conversion_publishes_nothing(source, tmp_path, monkeypatch):
-    def no_engines():
-        raise FileNotFoundError('no engines')
-    monkeypatch.setattr(convert_flexglue, 'FlexGlueTRT', no_engines)
-    with pytest.raises(FileNotFoundError):
-        convert_flexglue.convert(source, tmp_path / 'converted')
-    assert [p.name for p in tmp_path.iterdir()] == ['map']

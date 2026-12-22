@@ -53,9 +53,9 @@ def expand_description(record) -> dict:
 
 
 def check_map_features(features):
-    """Refuse a map keyframe with another form of the description; one with none is described from its image."""
+    """Refuse a map keyframe with another form; one with none is described from its image."""
     if other := [key for key in features if key.startswith('flexglue') and key != MAP_KEY]:
-        raise ValueError(f'The map stores {other[0]}, not {MAP_KEY}; run python -m tool.convert_flexglue')
+        raise ValueError(f'The map stores {other[0]}, not {MAP_KEY}; rebuild the map')
 
 
 class FlexGlueTRT:

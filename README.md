@@ -56,15 +56,6 @@ Jetson Orin Nano Super 8GB, 15W · TensorRT 10.3 · 64 real-corridor requests.
 Pose consistency uses the optimized map reference (position error <0.75 m and
 rotation error <10°). Timing covers matching only.
 
-A map built with FlexGlue stores each keyframe's description (0.52 MB). A map built with
-LightGlue stores none: its images are described while navigating. To add the descriptions,
-or to replace those of an earlier version, stop navigation and write a converted copy from
-the repository root; it needs space for a second map, and the source is only read:
-
-```bash
-python -m tool.convert_flexglue /maps/original /maps/converted
-```
-
 # Stereo Cameras
 
 we’re excited to add [Looper](https://looper-robotics.com/?utm_source=blogger&utm_medium=social&utm_campaign=booking&promo=uIwjGxmJ) as a first-class supported camera, alongside RealSense.
