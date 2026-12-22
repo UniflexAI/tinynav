@@ -14,6 +14,8 @@ import viser
 from plyfile import PlyData
 from scipy.ndimage import distance_transform_edt
 
+from tinynav.core.atomic_write import atomic_write
+
 
 PathPoint = npt.NDArray[np.floating]
 
@@ -69,8 +71,8 @@ def _save_json(path: Path, paths: dict[int, dict[str, Any]]) -> None:
             "points": [np.asarray(p).tolist() for p in item["points"]],
             "color": list(item["color"]),
         }
-    with path.open("w") as f:
-        json.dump(serializable, f, indent=2)
+    with atomic_write(path) as f:
+        f.write(json.dumps(serializable, indent=2).encode())
 
 
 def _random_color() -> tuple[int, int, int]:
@@ -198,7 +200,8 @@ class PathEditor:
             return
         if self.current_sdf_map is None:
             return
-        np.save(self.default_sdf_map_path, self.current_sdf_map)
+        with atomic_write(self.default_sdf_map_path) as f:
+            np.save(f, self.current_sdf_map)
         self.default_sdf_map = self.current_sdf_map.copy()
         print(f"Saved default SDF backup to {self.default_sdf_map_path}")
 
@@ -434,7 +437,8 @@ class PathEditor:
                     shutil.copy2(self.sdf_map_path, backup_path)
                     print(f"Backed up active SDF map to {backup_path}")
                 self.current_sdf_map = self._edited_sdf_map()
-                np.save(self.sdf_map_path, self.current_sdf_map)
+                with atomic_write(self.sdf_map_path) as f:
+                    np.save(f, self.current_sdf_map)
                 self._refresh_sdf_preview()
                 self._set_status(f"Replaced active SDF map with edited path map; saved {self.paths_json_path.name}")
 
@@ -447,7 +451,8 @@ class PathEditor:
                     backup_path = self.sdf_map_path.with_suffix(f".bak-{time.strftime('%Y%m%d-%H%M%S')}.npy")
                     shutil.copy2(self.sdf_map_path, backup_path)
                     print(f"Backed up active SDF map to {backup_path}")
-                np.save(self.sdf_map_path, self.default_sdf_map)
+                with atomic_write(self.sdf_map_path) as f:
+                    np.save(f, self.default_sdf_map)
                 self.current_sdf_map = self.default_sdf_map.copy()
                 self._refresh_sdf_preview()
                 self._set_status("Restored default SDF map to active sdf_map.npy")
