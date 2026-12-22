@@ -814,7 +814,7 @@ class BuildMapNode(Node):
         with self.stage_timer.timed("super_point_extractor"):
             features = asyncio.run(self.super_point_extractor.infer(infra1_image))
             if self.flex_glue_matcher is not None:
-                features = self.flex_glue_matcher.add_features(features, infra1_image)
+                features = self.flex_glue_matcher.add_map_features(features, infra1_image)
             self.db.set_entry(keyframe_image_timestamp, features = features)
 
         new_factors = gtsam.NonlinearFactorGraph()

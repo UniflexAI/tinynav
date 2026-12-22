@@ -3,17 +3,63 @@ import hashlib
 import os
 import platform
 from collections import OrderedDict
+from functools import cache
 from pathlib import Path
 
 import cv2
 import numpy as np
 
 MODEL_DIR = Path(__file__).resolve().parents[1] / 'models'
-FEATURE_KEY = 'flexglue_v0_1'
+#: The engine's own description, for this run only: the live keyframe and nav_temp.
+LIVE_KEY = 'flexglue'
+#: What a map stores: each of the 64x64 cells as 128 PCA components in INT8, 0.52 MB a keyframe
+#: instead of 2.1. Written against one basis (MODEL_DIR/<key>.npz): another basis is another key.
+MAP_KEY = 'flexglue_v0_1_pca128'
+BASIS_ID = '330cbb0cb78c'
+
+
+@cache
+def load_basis():
+    """MAP_KEY's PCA basis: mean (256,) and components (128, 256)."""
+    path = MODEL_DIR / f'{MAP_KEY}.npz'
+    with np.load(path) as z:
+        mean, components = z['mean'], z['components']
+    if hashlib.sha256(mean.tobytes() + components.tobytes()).hexdigest()[:12] != BASIS_ID:
+        raise ValueError(f'{path} is not basis {BASIS_ID}')
+    return mean, components
+
+
+def compress_description(value) -> dict:
+    """A describe() value as a map's record."""
+    mean, components = load_basis()
+    features = np.asarray(value['features'], dtype=np.float32)
+    cells = features[0].reshape(features.shape[1], -1).T
+    coords = (cells - mean) @ components.T
+    exact = np.maximum(np.abs(coords).max(axis=0) / 127, 1e-6).astype(np.float32)
+    scale = exact.astype(np.float16)
+    # FP16 rounding down would push the largest coordinate past 127: round those up instead.
+    scale = np.where(scale.astype(np.float32) < exact, np.nextafter(scale, np.float16(np.inf)), scale)
+    q = np.clip(np.rint(coords / scale.astype(np.float32)), -127, 127).astype(np.int8)
+    return {'q': q, 'scale': scale, 'shape': features.shape, 'image_size': value['image_size'], 'basis': BASIS_ID}
+
+
+def expand_description(record) -> dict:
+    """The describe() value a map's record stands for."""
+    mean, components = load_basis()
+    cells = (record['q'].astype(np.float32) * record['scale'].astype(np.float32)) @ components + mean
+    return {'features': cells.T.reshape(record['shape']), 'image_size': record['image_size']}
+
+
+def check_map_features(features):
+    """Refuse a map keyframe with another form or basis; one with none is described from its image."""
+    stored = [key for key in features if key.startswith('flexglue')]
+    if stored and features.get(MAP_KEY, {}).get('basis') != BASIS_ID:
+        raise ValueError(f'The map stores {stored[0]}, not {MAP_KEY} of basis {BASIS_ID}; rebuild the map')
 
 
 class FlexGlueTRT:
     def __init__(self, model_dir=None):
+        load_basis()  # a bad file stops the node here
         from tinynav.core.flexglue_trt import Session
         root = Path(model_dir or os.environ.get('TINYNAV_FLEXGLUE_MODEL_DIR', MODEL_DIR))
         arch = platform.machine()
@@ -48,17 +94,22 @@ class FlexGlueTRT:
 
     def add_features(self, features, image):
         # Persist with scratch keyframes: their video encoder cannot be read yet.
-        # FP16 engine output is usually exact in FP16, which halves the map size; keep FP32 otherwise.
+        # FP16 engine output is usually exact in FP16, which halves nav_temp; keep FP32 otherwise.
         value = self.describe(image)
         half = value['features'].astype(np.float16)
         if np.array_equal(half.astype(np.float32), value['features']):
             value = {**value, 'features': half}
-        return {**features, FEATURE_KEY: value}
+        return {**features, LIVE_KEY: value}
+
+    def add_map_features(self, features, image):
+        return {**features, MAP_KEY: compress_description(self.describe(image))}
 
     def _description(self, features, image):
-        if FEATURE_KEY in features:
-            value = features[FEATURE_KEY]
+        if LIVE_KEY in features:
+            value = features[LIVE_KEY]
             return {**value, 'features': np.asarray(value['features'], dtype=np.float32)}
+        if MAP_KEY in features:
+            return expand_description(features[MAP_KEY])
         return self.describe(image() if callable(image) else image)
 
     def match_keypoints(self, feats0, feats1, image0=None, image1=None):
