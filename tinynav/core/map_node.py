@@ -290,7 +290,7 @@ class MapNode(Node):
         self.relocalization_loop_top_k = 3
 
         os.makedirs(f"{tinynav_db_path}/nav_temp", exist_ok=True)
-        self.nav_temp_db = TinyNavDB(f"{tinynav_db_path}/nav_temp", is_scratch=True)
+        self.nav_temp_db = TinyNavDB(f"{tinynav_db_path}/nav_temp", is_scratch=True, depth_compression=None)
         self.load_map(tinynav_map_path)
         self.reset_map_state()
 
