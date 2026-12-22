@@ -3,6 +3,7 @@ import hashlib
 import os
 import platform
 from collections import OrderedDict
+from functools import cache
 from pathlib import Path
 
 import cv2
@@ -17,6 +18,7 @@ MAP_KEY = 'flexglue_v0_1_pca128'
 BASIS_ID = '330cbb0cb78c'
 
 
+@cache
 def load_basis():
     """MAP_KEY's PCA basis: mean (256,) and components (128, 256)."""
     path = MODEL_DIR / f'{MAP_KEY}.npz'
@@ -27,9 +29,9 @@ def load_basis():
     return mean, components
 
 
-def compress_description(value, basis) -> dict:
+def compress_description(value) -> dict:
     """A describe() value as a map's record."""
-    mean, components = basis
+    mean, components = load_basis()
     features = np.asarray(value['features'], dtype=np.float32)
     cells = features[0].reshape(features.shape[1], -1).T
     coords = (cells - mean) @ components.T
@@ -41,18 +43,24 @@ def compress_description(value, basis) -> dict:
     return {'q': q, 'scale': scale, 'shape': features.shape, 'image_size': value['image_size'], 'basis': BASIS_ID}
 
 
-def expand_description(record, basis) -> dict:
+def expand_description(record) -> dict:
     """The describe() value a map's record stands for."""
     if record['basis'] != BASIS_ID:
         raise ValueError(f"FlexGlue record of basis {record['basis']}, not {BASIS_ID}")
-    mean, components = basis
+    mean, components = load_basis()
     cells = (record['q'].astype(np.float32) * record['scale'].astype(np.float32)) @ components + mean
-    return {'features': np.ascontiguousarray(cells.T.reshape(record['shape'])), 'image_size': record['image_size']}
+    return {'features': cells.T.reshape(record['shape']), 'image_size': record['image_size']}
+
+
+def check_map_features(features):
+    """Refuse a map keyframe with another form of the description; one with none is described from its image."""
+    if other := [key for key in features if key.startswith('flexglue') and key != MAP_KEY]:
+        raise ValueError(f'The map stores {other[0]}, not {MAP_KEY}; run python -m tool.convert_flexglue')
 
 
 class FlexGlueTRT:
     def __init__(self, model_dir=None):
-        self.basis = load_basis()
+        load_basis()  # a bad file stops the node here
         from tinynav.core.flexglue_trt import Session
         root = Path(model_dir or os.environ.get('TINYNAV_FLEXGLUE_MODEL_DIR', MODEL_DIR))
         arch = platform.machine()
@@ -95,16 +103,14 @@ class FlexGlueTRT:
         return {**features, LIVE_KEY: value}
 
     def add_map_features(self, features, image):
-        return {**features, MAP_KEY: compress_description(self.describe(image), self.basis)}
+        return {**features, MAP_KEY: compress_description(self.describe(image))}
 
     def _description(self, features, image):
         if LIVE_KEY in features:
             value = features[LIVE_KEY]
             return {**value, 'features': np.asarray(value['features'], dtype=np.float32)}
         if MAP_KEY in features:
-            return expand_description(features[MAP_KEY], self.basis)
-        if other := [key for key in features if key.startswith('flexglue')]:
-            raise ValueError(f'The map stores {other[0]}, not {MAP_KEY}; run python -m tool.convert_flexglue')
+            return expand_description(features[MAP_KEY])
         return self.describe(image() if callable(image) else image)
 
     def match_keypoints(self, feats0, feats1, image0=None, image1=None):

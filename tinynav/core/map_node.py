@@ -28,7 +28,7 @@ from tinynav.core.build_map_node import (
     find_loop,
     pose_graph_estimate,
 )
-from tinynav.core.flexglue import FlexGlueTRT
+from tinynav.core.flexglue import FlexGlueTRT, check_map_features
 from tinynav.core.math_utils import (
     estimate_pose,
     matrix_to_quat,
@@ -313,6 +313,8 @@ class MapNode(Node):
         self.map_K = np.load(f"{tinynav_map_path}/intrinsics.npy")
         self.db = TinyNavDB(tinynav_map_path, is_scratch=False)
         self.vlad_timestamps = list(self.map_poses.keys())
+        if self.flex_glue_matcher is not None:
+            check_map_features(self.db.features[self.vlad_timestamps[0]])
         try:
             self.vlad_centres = self.db.metadata["vlad_centres"]
             self.map_vlad_descriptors = np.stack([

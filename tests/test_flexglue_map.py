@@ -5,12 +5,12 @@ import numpy as np
 import pytest
 
 from tinynav.core import flexglue
-from tinynav.core.flexglue import (LIVE_KEY, MAP_KEY, FlexGlueTRT, compress_description,
+from tinynav.core.flexglue import (LIVE_KEY, MAP_KEY, FlexGlueTRT, check_map_features, compress_description,
                                    expand_description, load_basis)
 from tool import convert_flexglue
 from tool.video_db import VideoDB
 
-BASIS = MEAN, COMPONENTS = load_basis()
+MEAN, COMPONENTS = load_basis()
 # A record as maps hold it, of a 2x2 grid, and the description it stands for.
 Q = (np.arange(4 * 128).reshape(4, 128) * 37 % 255 - 127).astype(np.int8)
 Q[0] = 127
@@ -21,20 +21,20 @@ VALUE = {'features': (MEAN + (Q * SCALE.astype(np.float32)) @ COMPONENTS).T.resh
 
 class Glue(FlexGlueTRT):
     def __init__(self):
-        self.basis = BASIS
+        pass
 
     def describe(self, image):
         return {'features': np.full((1, 256, 2, 2), np.mean(image), np.float32), 'image_size': image.shape[1::-1]}
 
 
 def test_the_record_maps_hold_is_written_and_read():
-    record = compress_description(VALUE, BASIS)
+    record = compress_description(VALUE)
     assert list(record) == list(RECORD)
     np.testing.assert_array_equal(record['q'], Q, strict=True)
     np.testing.assert_allclose(record['scale'], SCALE, rtol=2e-3)  # FP16, rounded up
     assert record['scale'].dtype == np.float16
     assert [record[k] for k in ('shape', 'image_size', 'basis')] == [RECORD[k] for k in ('shape', 'image_size', 'basis')]
-    restored = expand_description(RECORD, BASIS)
+    restored = expand_description(RECORD)
     np.testing.assert_allclose(restored['features'], VALUE['features'], atol=1e-6)
     assert restored['features'].dtype == np.float32 and restored['image_size'] == (544, 640)
 
@@ -42,9 +42,9 @@ def test_the_record_maps_hold_is_written_and_read():
 def test_a_full_grid_loses_only_the_int8_rounding_and_what_the_basis_leaves_out():
     coords = np.random.default_rng(1).normal(size=(4096, 128)).astype(np.float32)
     features = (MEAN + coords @ COMPONENTS).T.reshape(1, 256, 64, 64)
-    record = compress_description({'features': features, 'image_size': (544, 640)}, BASIS)
+    record = compress_description({'features': features, 'image_size': (544, 640)})
     assert record['q'].nbytes + record['scale'].nbytes == 4096 * 128 + 256
-    restored = expand_description(record, BASIS)['features'][0].reshape(256, -1).T
+    restored = expand_description(record)['features'][0].reshape(256, -1).T
     error = np.abs((restored - MEAN) @ COMPONENTS.T - coords)
     assert (error <= record['scale'].astype(np.float32) / 2 + 1e-5).all()
 
@@ -55,18 +55,24 @@ def test_which_description_a_match_uses():
     assert set(live) == {'kpts', LIVE_KEY}
     assert (glue._description(live, None)['features'] == 7).all()
     np.testing.assert_array_equal(glue._description({MAP_KEY: RECORD}, None)['features'],
-                                  expand_description(RECORD, BASIS)['features'])
+                                  expand_description(RECORD)['features'])
     assert (glue._description({'kpts': 0}, lambda: image)['features'] == 7).all()  # a map built with LightGlue
-    for other in ('flexglue_v0_1', 'flexglue_v0_1_pca32'):
-        with pytest.raises(ValueError, match=f'{other}, .*tool.convert_flexglue'):
-            glue._description({other: {}}, image)
     with pytest.raises(ValueError, match='basis other'):
         glue._description({MAP_KEY: {**RECORD, 'basis': 'other'}}, image)
+
+
+def test_a_map_with_another_form_is_refused():
+    check_map_features({'kpts': 0})
+    check_map_features({'kpts': 0, MAP_KEY: RECORD})
+    for other in ('flexglue_v0_1', 'flexglue_v0_1_pca32'):
+        with pytest.raises(ValueError, match=f'{other}, .*tool.convert_flexglue'):
+            check_map_features({'kpts': 0, other: {}})
 
 
 def test_the_matcher_does_not_start_on_another_basis(tmp_path, monkeypatch):
     np.savez(tmp_path / f'{MAP_KEY}.npz', mean=MEAN, components=COMPONENTS[::-1])
     monkeypatch.setattr(flexglue, 'MODEL_DIR', tmp_path)
+    monkeypatch.setattr(flexglue, 'load_basis', load_basis.__wrapped__)
     with pytest.raises(ValueError, match='is not basis'):
         FlexGlueTRT()
 
@@ -100,9 +106,9 @@ def test_convert(source, tmp_path, monkeypatch):
     for key in (20, 30):
         np.testing.assert_array_equal(records[key][MAP_KEY]['q'], Q)
     for key in (9, 100):
-        expected = compress_description(Glue().describe(np.full((48, 64), key, np.uint8)), BASIS)
-        restored = expand_description(records[key][MAP_KEY], BASIS)['features']
-        np.testing.assert_allclose(restored, expand_description(expected, BASIS)['features'], atol=0.2 * key)
+        expected = compress_description(Glue().describe(np.full((48, 64), key, np.uint8)))
+        restored = expand_description(records[key][MAP_KEY])['features']
+        np.testing.assert_allclose(restored, expand_description(expected)['features'], atol=0.2 * key)
     assert _files(source) == before
     assert _files(tmp_path / 'converted')['plugin/features.json'] == b'kept'
     for bad in (tmp_path / 'converted', source / 'nested'):

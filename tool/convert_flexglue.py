@@ -12,7 +12,7 @@ from pathlib import Path
 
 from tqdm import tqdm
 
-from tinynav.core.flexglue import MAP_KEY, FlexGlueTRT, compress_description, expand_description, load_basis
+from tinynav.core.flexglue import MAP_KEY, FlexGlueTRT, compress_description, expand_description
 from tool.video_db import VideoDB
 
 FULL_KEY = 'flexglue_v0_1'
@@ -23,7 +23,7 @@ def convert(source: Path, output: Path):
     output = output.resolve()
     if output.exists() or output.is_relative_to(source):
         raise ValueError('Choose a new output directory outside the source map')
-    basis, glue = load_basis(), None
+    glue = None
     video = VideoDB(str(source / 'infra1_images_db'), 'read')
     with (tempfile.TemporaryDirectory(dir=output.parent) as tmp,
           shelve.open(str(source / 'features'), 'r') as original):
@@ -38,7 +38,7 @@ def convert(source: Path, output: Path):
                 if MAP_KEY in stored:
                     record[MAP_KEY] = stored[MAP_KEY]
                 elif FULL_KEY in stored:
-                    record[MAP_KEY] = compress_description(stored[FULL_KEY], basis)
+                    record[MAP_KEY] = compress_description(stored[FULL_KEY])
                 else:
                     glue = glue or FlexGlueTRT()
                     record = glue.add_map_features(record, video.read(int(key)))
@@ -47,7 +47,7 @@ def convert(source: Path, output: Path):
             if not check or set(check) != set(original):
                 raise ValueError('Feature key mismatch')
             for key in check:
-                expand_description(check[key][MAP_KEY], basis)
+                expand_description(check[key][MAP_KEY])
         os.sync()  # a power cut after the rename finds the copy whole
         staged.rename(output)
 
