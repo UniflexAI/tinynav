@@ -3,6 +3,7 @@ import json
 import os
 import shutil
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -37,6 +38,15 @@ def test_the_file_is_replaced_once_the_new_one_is_on_the_disk(tmp_path, disk):
             f.write(b'cut')
             raise OSError('disk full')
     assert np.load(path).all()
+
+
+def test_two_writers_at_once_take_turns(tmp_path):
+    def write(value):
+        with atomic_write(tmp_path / 'sdf_map.npy') as f:
+            np.save(f, np.full(200_000, value))
+    with ThreadPoolExecutor(8) as pool:
+        list(pool.map(write, range(40)))
+    assert len(np.unique(np.load(tmp_path / 'sdf_map.npy'))) == 1
 
 
 def test_paths_json_is_replaced_whole(tmp_path, disk):
