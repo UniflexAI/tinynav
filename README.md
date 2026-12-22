@@ -38,11 +38,7 @@ We’ve launched our bounty program! Check the [list](https://docs.google.com/sp
 
 Mapping and relocalization use LightGlue by default. To use FlexGlue, build both
 TensorRT engines on the target GPU, then pass `--feature_matcher flexglue` to
-`build_map_node` or `map_node`. `build_map_node` then stores each keyframe's FlexGlue
-description in the map (~2.1 MB); add `--flexglue_compact` to store it compactly
-(PCA to 128 components + INT8, ~0.52 MB), which matching expands back. To get a compact
-map from one already built, `tool/convert_flexglue.py MAP NEW_MAP` writes a converted
-copy and only reads the original.
+`build_map_node` or `map_node`.
 
 ```bash
 git lfs pull --include="tinynav/models/flexglue*"
@@ -59,6 +55,15 @@ Jetson Orin Nano Super 8GB, 15W · TensorRT 10.3 · 64 real-corridor requests.
 
 Pose consistency uses the optimized map reference (position error <0.75 m and
 rotation error <10°). Timing covers matching only.
+
+A map built with FlexGlue stores each keyframe's description (0.52 MB). A map built with
+LightGlue stores none: its images are described while navigating. To add the descriptions,
+or to replace those of an earlier version, stop navigation and write a converted copy from
+the repository root; it needs space for a second map, and the source is only read:
+
+```bash
+python -m tool.convert_flexglue /maps/original /maps/converted
+```
 
 # Stereo Cameras
 
