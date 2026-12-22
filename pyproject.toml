@@ -35,6 +35,7 @@ dependencies = [
     "httpx>=0.27.0",
     "tokenizers>=0.15.0",
     "onnx", # tinynav/models/patch_flexglue_matcher.py (make flexglue)
+    "lz4", # build_map_node: map depths stored lz4-compressed
 ]
 
 [tool.scikit-build]
