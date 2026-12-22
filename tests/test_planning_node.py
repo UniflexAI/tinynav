@@ -25,7 +25,7 @@ from planning_node import (run_raycasting_loopy, build_route_fields, score_traje
                            generate_trajectory_library_3d, heading_of_pose7, angle_between,
                            route_left_at, around_obstacles, route_blocked_ahead,
                            build_obstacle_map, fit_floor, floor_pose,
-                           Stall, STALL_S, STALL_M)
+                           Stall, STALL_S, STALL_M, STALL_BACK, STALL_PUSH, PUSH_S, along_poses)
 from robot_specs import FLOOR_CLEARANCE_M
 from tinynav.tinynav_cpp_bind import run_raycasting_cpp
 
@@ -1506,46 +1506,84 @@ def test_a_g1_turns_to_a_heading_led_by_its_own_carry_and_no_bursts():
     assert turn(G1_CONFIG) == (7.0, False, 0.0)
 
 
-def _drive(stall, track, live=True, counting=None, dt=0.1):
-    """Feed `track` (xy per frame, dt apart); the frames that back off."""
+#: Camera forward (body +Z) along world +X, as this stack's odometry has it.
+_Q_X = matrix_to_quat(np.array([[0.0, 0.0, 1.0], [-1.0, 0.0, 0.0], [0.0, -1.0, 0.0]]))
+
+
+def _drive(stall, track, live=True, counting=None, dt=0.1, t0=0.0):
+    """Feed `track` (xy per frame, dt apart, facing +X); {frame: what it did} for the
+    frames that back off or push."""
     counting = live if counting is None else counting
-    return [i for i, xy in enumerate(track)
-            if stall.update(i * dt, xy, live, counting)]
+    out = {}
+    for i, xy in enumerate(track):
+        kind = stall.update(t0 + i * dt, (xy[0], xy[1], 0.0), _Q_X, live, counting)
+        if kind:
+            out[i] = kind
+    return out
 
 
-def test_no_progress_after_moving_backs_off_until_it_has_backed_the_careful_length():
+def test_no_progress_after_moving_backs_off_the_way_it_came():
     s = Stall()
-    moving = [(0.05 * i, 0.0) for i in range(5)]                 # 0.2 m: armed
+    moving = [(0.05 * i, 0.0) for i in range(5)] + [(0.2 + 0.05 * i, 0.05 * i) for i in range(1, 5)]
     stuck = [moving[-1]] * int(STALL_S / 0.1 + 3)
     fired = _drive(s, moving + stuck)
-    assert fired and fired[0] == len(moving) - 1 + int(round(STALL_S / 0.1))
-    # Backing: it keeps backing until REVERSE_CAREFUL_M, then plans again.
+    first = len(moving) - 1 + int(round(STALL_S / 0.1))
+    assert min(fired) == first and fired[first] == STALL_BACK
+    # The way back is the track it drove, up the diagonal and on along the x axis.
+    xy, _ = s.way_back((0.4, 0.2, 0.0))
+    assert len(xy) and np.allclose(xy[:, 1], np.clip(xy[:, 0] - 0.2, 0.0, None), atol=1e-6)
+    assert xy[-1, 0] < 0.2 + 1e-6                 # past the bend: more than one straight
     t0 = len(moving + stuck) * 0.1
-    assert s.update(t0, (0.2 - REVERSE_CAREFUL_M / 2, 0.0), True, True)
-    assert not s.update(t0 + 0.1, (0.2 - REVERSE_CAREFUL_M, 0.0), True, True)
+    assert s.update(t0, (0.3, 0.1, 0.0), _Q_X, True, True) == STALL_BACK
+    assert s.update(t0 + 0.1, (xy[-1, 0], xy[-1, 1], 0.0), _Q_X, True, True) == ''
+
+
+def test_a_second_stall_at_the_same_spot_pushes_then_they_alternate():
+    approach = [(0.05 * i, 0.0) for i in range(10)]
+    spot = approach[-1]
+    back = [(spot[0] - 0.05 * i, 0.0) for i in range(1, 8)]      # past REVERSE_CAREFUL_M
+    track = (approach + [spot] * int(STALL_S / 0.1 + 1) + back + back[::-1]
+             + [spot] * int((2 * STALL_S + PUSH_S) / 0.1 + 5))
+    got = _drive(Stall(), track)
+    runs = [got[i] for i in sorted(got) if got.get(i - 1) != got[i]]
+    assert runs == [STALL_BACK, STALL_PUSH, STALL_BACK]
+
+
+def test_a_stall_somewhere_else_backs_off_first():
+    s = Stall()
+    _drive(s, [(0.05 * i, 0.0) for i in range(10)] + [(0.45, 0.0)] * 60)
+    got = _drive(s, [(0.45 + 0.05 * i, 0.0) for i in range(1, 30)] + [(1.9, 0.0)] * 60, t0=20.0)
+    assert set(got.values()) == {STALL_BACK}
+
+
+def test_along_poses_follows_the_points_at_the_speed_and_holds_at_the_end():
+    traj = along_poses(np.zeros(3), _Q_X, [(-0.1, 0.0), (-0.1, 0.2)], [_Q_X, _Q_X], 0.3, 0.1, 20)
+    assert np.allclose(traj[0, :2], (-0.03, 0.0))
+    assert np.allclose(traj[-1, :2], (-0.1, 0.2))
+    assert np.allclose(np.hypot(*np.diff(traj[:3, :2], axis=0).T), 0.03)   # before the bend
 
 
 def test_steady_progress_never_backs_off():
-    assert _drive(Stall(), [(0.03 * i, 0.0) for i in range(200)]) == []
+    assert _drive(Stall(), [(0.03 * i, 0.0) for i in range(200)]) == {}
 
 
 def test_standing_still_from_the_start_is_the_chassis_starting_not_a_stall():
-    assert _drive(Stall(), [(0.0, 0.0)] * 100) == []
+    assert _drive(Stall(), [(0.0, 0.0)] * 100) == {}
 
 
 def test_not_live_strict_stop_paused_or_arrived_never_backs_off_and_restarts_the_count():
     s = Stall()
     track = [(0.05 * i, 0.0) for i in range(5)] + [(0.2, 0.0)] * 100
-    assert _drive(s, track, live=False) == []
+    assert _drive(s, track, live=False) == {}
     s = Stall()
     _drive(s, [(0.05 * i, 0.0) for i in range(5)])
-    s.update(10.0, (0.2, 0.0), False, True)        # a strict stop: armed state gone
-    assert _drive(s, [(0.2, 0.0)] * 100) == []
+    s.update(10.0, (0.2, 0.0, 0.0), _Q_X, False, True)   # a strict stop: armed state gone
+    assert _drive(s, [(0.2, 0.0)] * 100) == {}
 
 
 def test_a_turn_in_place_does_not_count_as_no_progress_and_does_not_disarm():
     s = Stall()
     _drive(s, [(0.05 * i, 0.0) for i in range(5)])
-    assert _drive(s, [(0.2, 0.0)] * 100, counting=False) == []
-    assert _drive(s, [(0.2, 0.0)] * 100) != []
+    assert _drive(s, [(0.2, 0.0)] * 100, counting=False) == {}
+    assert _drive(s, [(0.2, 0.0)] * 100) != {}
 

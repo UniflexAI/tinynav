@@ -242,11 +242,12 @@ class CmdVelControlNode(Node):
         out = Twist()
         out.linear.y = 0.0
 
-        # Reverse is a predefined planner vocabulary: straight back at fixed speed.
-        # Do not smooth or re-lock it here; just pass it through while stale/paused guards still work.
+        # Reverse is passed through unsmoothed while the stale/paused guards still work:
+        # straight back, or the planner's no-progress back-off the way the robot came,
+        # which turns as it goes.
         if target_cmd.linear.x < 0.0:
             out.linear.x = target_cmd.linear.x
-            out.angular.z = 0.0
+            out.angular.z = float(np.clip(target_cmd.angular.z, -self.max_angular_speed, self.max_angular_speed))
             self.cmd_pub.publish(out)
             self.prev_cmd = out
             return
@@ -328,8 +329,6 @@ class CmdVelControlNode(Node):
             vx = float(np.clip(raw_vx, 0.0, self.max_forward_speed))
         vy = 0.0
         vyaw = np.clip(angular_velocity_vec[2], -self.max_angular_speed, self.max_angular_speed)
-        if is_backward_segment:
-            vyaw = 0.0
 
         # A turn-in-place rollout does not translate, so its heading_err is the bearing
         # of float noise; steering by it overrides the planner's turn with a full-rate

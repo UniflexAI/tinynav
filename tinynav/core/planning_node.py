@@ -9,6 +9,7 @@ and a reverse gate. With no route available it falls back to distance-to-goal.
 
 
 import heapq
+from collections import deque
 import json
 import time
 import array
@@ -514,60 +515,150 @@ def reverse_armed(front_clearance, resolution, engaged=False):
     return front_clearance <= threshold + resolution / 2
 
 
-#: No progress: driving to a goal and moved less than STALL_M in STALL_S arms the
-#: careful reverse for one back-off (REVERSE_CAREFUL_M, or STALL_S if it cannot get
-#: that far), then plans as before. It catches what the reverse gate cannot: a leg on
-#: an obstacle the grid has decayed out of the blind spot under the camera, a foot
-#: slipping, every row blocked by cells under the body while the front reads clear.
-STALL_S = 3.0
+#: No progress: driving to a goal and moved less than STALL_M in STALL_S. The first
+#: time at a spot it backs off REVERSE_CAREFUL_M the way it came (or STALL_S if it
+#: cannot get that far); the next stall within REVERSE_CAREFUL_M of that spot pushes
+#: straight on at PUSH_SPEED for PUSH_S instead, then the two alternate there. It
+#: catches what the reverse gate cannot: a leg on an obstacle the grid has decayed out
+#: of the blind spot under the camera, a foot slipping, every row blocked by cells
+#: under the body while the front reads clear. A back-off alone does not get a slipping
+#: B2 up a slope: it walks back into the same slip, where an operator's push does.
+STALL_S = 5.0
 STALL_M = 0.10
+PUSH_SPEED = 0.5
+PUSH_S = 1.5
+#: The way back keeps a recorded pose only if it is this much farther from where the
+#: back-off starts than the last one kept: slip jitter and the way the robot folded
+#: back on itself are not retraced.
+TRACK_STEP_M = 0.02
+#: Frames of the robot's own poses kept for the way back.
+TRACK_N = 300
+
+STALL_BACK, STALL_PUSH = 'back', 'push'
+
+
+def along_poses(init_p, init_q, xy, quats, speed, dt, num_steps):
+    """A row through `xy` (k, 2) from `init_p` at `speed`, holding the last point; each
+    pose takes the orientation of the nearest of `init_q` and `quats`."""
+    pts = np.vstack([np.asarray(init_p, dtype=float)[:2], np.asarray(xy, dtype=float).reshape(-1, 2)])
+    qs = np.vstack([np.asarray(init_q, dtype=float), np.asarray(quats, dtype=float).reshape(-1, 4)])
+    cum = np.concatenate([[0.0], np.cumsum(np.hypot(*np.diff(pts, axis=0).T))])
+    s = np.minimum(speed * dt * np.arange(1, num_steps + 1), cum[-1])
+    traj = np.empty((num_steps, 7), dtype=np.float64)
+    traj[:, 0] = np.interp(s, cum, pts[:, 0])
+    traj[:, 1] = np.interp(s, cum, pts[:, 1])
+    traj[:, 2] = init_p[2]
+    traj[:, 3:] = qs[np.abs(cum[None, :] - s[:, None]).argmin(axis=1)]
+    return traj
+
+
+def straight_ahead(init_p, init_q, speed, length_m, dt, num_steps):
+    """Straight forward at `speed` for `length_m`, then holding."""
+    q = quat_to_matrix(init_q)
+    gone = np.minimum(speed * dt * np.arange(1, num_steps + 1), length_m)
+    traj = np.empty((num_steps, 7), dtype=np.float64)
+    traj[:, :3] = init_p + gone[:, None] * (q @ np.array([0.0, 0.0, 1.0]))
+    traj[:, 2] = init_p[2]
+    traj[:, 3:] = matrix_to_quat(q)
+    return traj
 
 
 class Stall:
-    """The no-progress back-off's state. `update` once a planning frame."""
+    """The no-progress state. `update` once a planning frame, every frame."""
 
     def __init__(self):
         self._start = None    # xy where the goal went live, until it has moved STALL_M
         self._armed = False
         self._anchor = None   # (t, xy): where progress was last measured from
         self._backing = None  # (t, xy): where the back-off started
+        self._pushing = None  # t the push started
+        self._last = None     # (xy, kind): the last stall here and what it did
+        self._way = None      # (xy (k, 2), quats (k, 4)): the way back, farthest last
+        self._track = deque(maxlen=TRACK_N)  # (xy, quat) of the robot centre, newest last
 
-    def update(self, t, xy, live, counting):
-        """Whether this frame backs off. `t` in seconds, `xy` the robot centre in the
-        odometry frame (a relocalization does not move it).
+    def update(self, t, p, q, live, counting):
+        """'' to plan as usual, STALL_BACK or STALL_PUSH. `t` in seconds, `p` the robot
+        centre and `q` the camera orientation in the odometry frame (a relocalization
+        does not move it).
 
         `live`: the plan is being driven to a goal -- nav on, not paused, not arrived,
-        not strict follow's stop. Off ends a back-off, and on again the robot has to
-        move STALL_M before a stall counts: the chassis takes seconds to start walking.
-        `counting`: live and not turning in place, which does not move `xy`."""
-        xy = np.asarray(xy, dtype=float)
+        not strict follow's stop. Off ends a back-off or a push, and on again the robot
+        has to move STALL_M before a stall counts: the chassis takes seconds to start
+        walking. `counting`: live and not turning in place, which does not move `p`."""
+        xy = np.asarray(p, dtype=float)[:2]
+        self._track.append((xy, np.asarray(q, dtype=float)))
+        if self._last is not None and np.hypot(*(xy - self._last[0])) > 2 * REVERSE_CAREFUL_M:
+            self._last = None                 # moved on: a stall from here is a new spot
         if not live:
-            self._start = self._anchor = self._backing = None
+            self._start = self._anchor = self._backing = self._pushing = None
             self._armed = False
-            return False
+            return ''
         if self._backing is not None:
             t0, xy0 = self._backing
-            if counting and np.hypot(*(xy - xy0)) < REVERSE_CAREFUL_M and t - t0 < STALL_S:
-                return True
+            far = np.hypot(*(self._way[0][-1] - xy0))
+            if counting and np.hypot(*(xy - xy0)) < far - TRACK_STEP_M and t - t0 < STALL_S:
+                return STALL_BACK
             self._backing = None
+            self._anchor = (t, xy)
+        if self._pushing is not None:
+            if counting and t - self._pushing < PUSH_S:
+                return STALL_PUSH
+            self._pushing = None
             self._anchor = (t, xy)
         if not self._armed:
             if self._start is None:
                 self._start = xy
             if np.hypot(*(xy - self._start)) < STALL_M:
-                return False
+                return ''
             self._armed, self._start = True, None
         if not counting:
             self._anchor = None
-            return False
+            return ''
         if self._anchor is None or np.hypot(*(xy - self._anchor[1])) >= STALL_M:
             self._anchor = (t, xy)
-            return False
-        if t - self._anchor[0] >= STALL_S:
+            return ''
+        if t - self._anchor[0] < STALL_S:
+            return ''
+        self._anchor = None
+        again = (self._last is not None and self._last[1] == STALL_BACK
+                 and np.hypot(*(xy - self._last[0])) < REVERSE_CAREFUL_M)
+        kind = STALL_PUSH if again else STALL_BACK
+        self._last = (xy, kind)
+        if kind == STALL_PUSH:
+            self._pushing = t
+        else:
             self._backing = (t, xy)
-            self._anchor = None
-            return True
-        return False
+            self._way = self._way_back(xy, q)
+        return kind
+
+    def _way_back(self, xy0, q):
+        """The recorded poses back from `xy0`, REVERSE_CAREFUL_M of them at most, each
+        farther out than the last; straight back when there is no such track."""
+        pts, quats, far, arc, prev = [], [], 0.0, 0.0, xy0
+        for xy, qq in reversed(self._track):
+            d = np.hypot(*(xy - xy0))
+            if d < far + TRACK_STEP_M:
+                continue
+            arc += np.hypot(*(xy - prev))
+            if arc > REVERSE_CAREFUL_M:
+                break
+            pts.append(xy)
+            quats.append(qq)
+            far, prev = d, xy
+        if not pts:
+            back = (quat_to_matrix(q) @ np.array([0.0, 0.0, -1.0]))[:2]
+            back = back / max(np.hypot(*back), 1e-9)
+            pts, quats = [xy0 + REVERSE_CAREFUL_M * back], [np.asarray(q, dtype=float)]
+        return np.array(pts), np.array(quats)
+
+    def way_back(self, p):
+        """What is left of the way back from `p`: (xy, quats), possibly empty."""
+        if self._backing is None:
+            return np.zeros((0, 2)), np.zeros((0, 4))
+        xy0 = self._backing[1]
+        here = np.hypot(*(np.asarray(p, dtype=float)[:2] - xy0))
+        keep = np.hypot(*(self._way[0] - xy0).T) > here
+        return self._way[0][keep], self._way[1][keep]
 
 
 @njit(cache=True)
@@ -1920,7 +2011,7 @@ class PlanningNode(Node):
             # one there is nothing to generate or score. The occupancy grid, the ESDF
             # and the speed cap above are maintained either way.
             if self.target_pose is None:
-                self._stall.update(stamp, init_p[:2], False, False)
+                self._stall.update(stamp, init_p, init_q, False, False)
                 return
             # Last frame's choice is offered again, rebuilt from here: a turn in place by
             # what is left of it (the 15 deg grid has no row for a half-done turn), a
@@ -1973,6 +2064,31 @@ class PlanningNode(Node):
             # 2 standing.
             follow = 2 if route_blocked else int(aim_stop)
 
+        # map_node's arrival circles, from the camera pose; the route at the
+        # control centre is where scoring reads it. No progress is decided before
+        # scoring: a back-off the way the robot came, or a push, is one more row,
+        # checked like the rest.
+        here_arrived = (ROBOT_CONFIG.arrival_distance(T, target) < ARRIVE_M
+                        and (not has_route or rem_here <= self.route_terminal_band))
+        live = (self._nav_active and not self._nav_paused and follow != 2
+                and not here_arrived)
+        stall = self._stall.update(stamp, init_p, init_q, live, live and not self._last_turn)
+        extra = None
+        if stall == STALL_BACK:
+            way_xy, way_q = self._stall.way_back(init_p)
+            if len(way_xy):
+                extra = (along_poses(init_p, init_q, way_xy, way_q, REVERSE_SPEED,
+                                     self._traj_dt, trajectories.shape[1]), -REVERSE_SPEED)
+        elif stall == STALL_PUSH:
+            speed = min(PUSH_SPEED, ROBOT_CONFIG.max_linear_vel)
+            extra = (straight_ahead(init_p, init_q, speed, speed * PUSH_S, self._traj_dt,
+                                    trajectories.shape[1]), speed)
+        if extra is not None:
+            trajectories = np.concatenate([trajectories, extra[0][None]])
+            params = np.vstack([params, [extra[1], 0.0]])
+            durations = np.append(durations, durations[-1])
+            is_turn, is_steer = np.append(is_turn, False), np.append(is_steer, False)
+
         with self._timed('traj score'):
             (scores, occ_points, path_costs, end_remainings, end_heading_errs, arrive_ts,
              end_devs, end_goal_errs, end_goal_dxys) = self.score_trajectories(
@@ -1984,17 +2100,22 @@ class PlanningNode(Node):
                            if params[i][0] > 1e-3 and scores[i] != float('inf'))
             armed = reverse_armed(front_clearance, self.resolution, self.reverse_engaged)
             self.reverse_engaged = armed
-            # map_node's arrival circles, from the camera pose; the route at the
-            # control centre is where scoring reads it.
-            here_arrived = (ROBOT_CONFIG.arrival_distance(T, target) < ARRIVE_M
-                            and (not has_route or rem_here <= self.route_terminal_band))
-            live = (self._nav_active and not self._nav_paused and follow != 2
-                    and not here_arrived)
-            stalled = self._stall.update(stamp, init_p[:2], live, live and not self._last_turn)
-            if stalled and not armed:
-                self.get_logger().warn('No progress: backing off')
-            should_reverse = armed or stalled
-            scores = admit_reverse(scores, params, should_reverse, checked=not armed)
+            # The stall's own row when it is clear and the reverse gate is not armed:
+            # then it is the only row. Not clear, a push backs off straight instead and a
+            # back-off takes the straight reverse rows, its rear still checked.
+            n0 = len(scores) - (extra is not None)
+            own = extra is not None and not armed and np.isfinite(scores[-1])
+            if own:
+                scores = np.where(np.arange(len(scores)) == n0, scores, np.inf)
+            if stall and not armed:
+                self.get_logger().warn(
+                    'No progress: pushing straight on' if stall == STALL_PUSH and own
+                    else 'No progress: backing off' + (' the way it came' if own else ''))
+            should_reverse = armed or (bool(stall) and not (own and stall == STALL_PUSH))
+            if not own:
+                scores = np.append(admit_reverse(scores[:n0], params[:n0], should_reverse,
+                                                 checked=not armed),
+                                   [np.inf] * (len(scores) - n0))
 
             _world_heading = heading_of_pose7
 
@@ -2088,7 +2209,8 @@ class PlanningNode(Node):
             _finite = [i for i in range(len(trajectories)) if scores[i] != float('inf')]
             self.gate_pub.publish(String(data=json.dumps({
                 'should_reverse': bool(should_reverse),
-                'stalled': bool(stalled),
+                'stalled': bool(stall),
+                'stall': stall,
                 'front_clr': round(float(front_clearance), 3),
                 'front_pred': round(float(front_pred), 3),
                 'v_allow': round(v_allow, 3),
