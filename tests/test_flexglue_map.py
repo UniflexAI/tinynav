@@ -54,16 +54,14 @@ def test_which_description_a_match_uses():
                                   expand_description(RECORD)['features'])
     assert (glue._description({'kpts': 0}, lambda: image)['features'] == 7).all()  # a map built with LightGlue
     assert set(glue.add_map_features({'kpts': 0}, image)) == {'kpts', MAP_KEY}
-    with pytest.raises(ValueError, match='basis other'):
-        glue._description({MAP_KEY: {**RECORD, 'basis': 'other'}}, image)
 
 
-def test_a_map_with_another_form_is_refused():
+def test_a_map_with_another_form_or_basis_is_refused():
     check_map_features({'kpts': 0})
     check_map_features({'kpts': 0, MAP_KEY: RECORD})
-    for other in ('flexglue_v0_1', 'flexglue_v0_1_pca32'):
-        with pytest.raises(ValueError, match=f'{other}, .*rebuild the map'):
-            check_map_features({'kpts': 0, other: {}})
+    for other in ({'flexglue_v0_1': {}}, {'flexglue_v0_1_pca32': RECORD}, {MAP_KEY: {**RECORD, 'basis': 'other'}}):
+        with pytest.raises(ValueError, match='rebuild the map'):
+            check_map_features({'kpts': 0, **other})
 
 
 def test_the_matcher_does_not_start_on_another_basis(tmp_path, monkeypatch):

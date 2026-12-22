@@ -45,17 +45,16 @@ def compress_description(value) -> dict:
 
 def expand_description(record) -> dict:
     """The describe() value a map's record stands for."""
-    if record['basis'] != BASIS_ID:
-        raise ValueError(f"FlexGlue record of basis {record['basis']}, not {BASIS_ID}")
     mean, components = load_basis()
     cells = (record['q'].astype(np.float32) * record['scale'].astype(np.float32)) @ components + mean
     return {'features': cells.T.reshape(record['shape']), 'image_size': record['image_size']}
 
 
 def check_map_features(features):
-    """Refuse a map keyframe with another form; one with none is described from its image."""
-    if other := [key for key in features if key.startswith('flexglue') and key != MAP_KEY]:
-        raise ValueError(f'The map stores {other[0]}, not {MAP_KEY}; rebuild the map')
+    """Refuse a map keyframe with another form or basis; one with none is described from its image."""
+    stored = [key for key in features if key.startswith('flexglue')]
+    if stored and features.get(MAP_KEY, {}).get('basis') != BASIS_ID:
+        raise ValueError(f'The map stores {stored[0]}, not {MAP_KEY} of basis {BASIS_ID}; rebuild the map')
 
 
 class FlexGlueTRT:
