@@ -13,6 +13,8 @@ from cv_bridge import CvBridge
 from queue import Empty, Full, Queue
 from tinynav.core.models_trt import LightGlueTRT, SuperPointTRT, StereoEngineTRT
 from nav_msgs.msg import Odometry
+from rclpy.executors import ExternalShutdownException
+from rclpy.experimental.events_executor import EventsExecutor
 from rclpy.node import Node
 from sensor_msgs.msg import Image, Imu, CameraInfo
 from std_msgs.msg import String
@@ -636,13 +638,18 @@ def main(args=None):
     perception_node = PerceptionNode(verbose_timer=parsed_args.verbose_timer)
     imu_propagator_node = ImuPropagatorNode()
 
-    executor = rclpy.executors.MultiThreadedExecutor()
+    executor = EventsExecutor()
     executor.add_node(perception_node)
     executor.add_node(imu_propagator_node)
-    executor.spin()
-    perception_node.destroy_node()
-    imu_propagator_node.destroy_node()
-    rclpy.shutdown()
+    try:
+        executor.spin()
+    except (KeyboardInterrupt, ExternalShutdownException):
+        pass
+    finally:
+        executor.shutdown()
+        perception_node.destroy_node()
+        imu_propagator_node.destroy_node()
+        rclpy.try_shutdown()
 
 if __name__ == '__main__':
     logging.basicConfig(level=logging.INFO)

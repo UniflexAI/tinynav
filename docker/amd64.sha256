@@ -1,0 +1,12 @@
+2649df5457dcf9a741f979b5c71e09aba563a11ef1c84a0725c3fe7a37625e6e  cuda-cudart-12-9_12.9.79-1_amd64.deb
+104c080ac71be2167dafa288ae8fbfb563a3bc455f1ea0cba4b95162e12b714a  cuda-toolkit-12-9-config-common_12.9.79-1_all.deb
+ff767f224df30dc19faaf5b8b8f0393aadfa1ae9623aaeef7cdcbcc15b2f4271  cuda-toolkit-12-config-common_12.9.79-1_all.deb
+8278d4bac22bb19a9562694284f76f9a9acb87b4e4042cf472f72f5924f44168  cuda-toolkit-config-common_12.9.79-1_all.deb
+0a9aab0c44285f0eb1dc586736a7cfa63ceeabff9ba2597545c6b0259e5f6c3f  libnvinfer-bin_10.13.0.35-1+cuda12.9_amd64.deb
+4996f38512c138061ca6b21791e86192703df075ce16e7a74f4ff19e204f5fe5  libnvinfer-dispatch10_10.13.0.35-1+cuda12.9_amd64.deb
+80a919fe50556f65d06716a87665811c7e72fe89467a75edfc3fa0f3c3c5d91e  libnvinfer-lean10_10.13.0.35-1+cuda12.9_amd64.deb
+b2d74398bd9f93ee237496496a6f9e26c126f95ef856baaa621fc2a9a364f3dc  libnvinfer-plugin10_10.13.0.35-1+cuda12.9_amd64.deb
+261cc81a5b07c165912630895bd76babc03d8b2530bf719df2f6dcd9cf6171cf  libnvinfer-vc-plugin10_10.13.0.35-1+cuda12.9_amd64.deb
+7808f9c1031532687a50f1e9ebf78805b32e4d886b9e3e2ca230961e3cd1d884  libnvinfer10_10.13.0.35-1+cuda12.9_amd64.deb
+eaf384e6a1f4f7f271e2391fecdfffdd8f46a419090818794db1ac508cdf2a47  libnvonnxparsers10_10.13.0.35-1+cuda12.9_amd64.deb
+9ddf78cf285210cada0e0f6478d0fcb09539ad489355a50159ba182898e43af2  python3-libnvinfer_10.13.0.35-1+cuda12.9_amd64.deb

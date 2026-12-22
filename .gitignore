@@ -143,3 +143,4 @@ log/
 # Output result
 tinynav_db/
 tinynav_temp/
+.jetson-inputs/
