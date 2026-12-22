@@ -22,7 +22,7 @@ from sensor_msgs.msg import Image, CameraInfo
 from nav_msgs.msg import Path, Odometry, OccupancyGrid
 from cv_bridge import CvBridge
 import numpy as np
-from scipy.ndimage import distance_transform_edt, binary_dilation, label
+from scipy.ndimage import distance_transform_edt, binary_dilation
 from dataclasses import replace
 from numba import njit
 import rclpy
@@ -195,53 +195,6 @@ def build_obstacle_map(occupancy_grid, origin, resolution, robot_z, config=None,
     if config.dilation_cells > 0 and np.any(obstacle):
         obstacle = binary_dilation(obstacle, iterations=config.dilation_cells)
     return obstacle
-
-
-#: The ground the depth shows, beside the map's climb region: a ramp is ground the
-#: robot walks up, not a low obstacle ahead. A cell is ground when its band holds a
-#: surface at most a voxel thick, or rays crossed it with nothing in the band (the
-#: ground is then under the lowest voxel they crossed). Its top may rise over the band's
-#: bottom by two voxels (its own, and the first rise's, which quantizes into one cell)
-#: plus GROUND_MAX_SLOPE times its distance to the nearest ground that does not: stair's
-#: max_slope, the steepest staircase it bridges (0.75, ~37 deg). It is the robot's
-#: ground when it joins the feet.
-GROUND_MAX_SLOPE = 0.75
-#: The camera cannot see the ground under and just ahead of the body: unseen cells this
-#: close are taken as ground. stair's blind_radius, 0.8 m at a 0.45 m camera height and
-#: grown with it, at most 1.5x.
-BLIND_RADIUS_M, BLIND_REF_CAMERA_M, BLIND_MAX_SCALE = 0.8, 0.45, 1.5
-
-
-def ground_region(occupancy_grid, origin, resolution, robot_z, center_xy, config,
-                  max_slope=GROUND_MAX_SLOPE):
-    """(h,w) bool of the cells on the robot's own ground (GROUND_MAX_SLOPE), for
-    build_obstacle_map's climb_region; None when the band holds no layer. `center_xy` is
-    the robot's control centre in the grid's frame; a voxel is as tall as a cell is wide."""
-    h, w, z_dim = occupancy_grid.shape
-    z_rel = origin[2] + (np.arange(z_dim) + 0.5) * resolution - robot_z
-    z_mask = (z_rel >= config.robot_z_bottom) & (z_rel <= config.robot_z_top)
-    if not np.any(z_mask):
-        return None
-    band = occupancy_grid[:, :, z_mask]
-    occ = band > config.occ_threshold
-    n_z = occ.shape[2]
-    z_idx = np.arange(n_z)
-    has = occ.any(axis=2)
-    low = np.where(occ, z_idx, n_z).min(axis=2)
-    crossed = ~has & (band < 0).any(axis=2)
-    under_free = np.maximum(np.argmax(band < 0, axis=2) - 1, 0)
-    top = np.where(has, np.where(occ, z_idx, -1).max(axis=2), np.where(crossed, under_free, 0))
-    cells = np.stack(np.meshgrid(np.arange(h), np.arange(w), indexing='ij'), axis=-1)
-    r = np.linalg.norm(origin[:2] + (cells + 0.5) * resolution - center_xy, axis=-1)
-    camera_m = FLOOR_CLEARANCE_M - config.robot_z_bottom
-    blind = r <= BLIND_RADIUS_M * np.clip(camera_m / BLIND_REF_CAMERA_M, 1.0, BLIND_MAX_SCALE)
-    passable = (has & (top - low <= 1)) | crossed | (~has & blind)
-    level = passable & (top <= 1)
-    passable &= top <= 2 + max_slope * distance_transform_edt(~level)
-    parts, _ = label(passable, structure=np.ones((3, 3)))
-    ids = np.unique(parts[level & blind & passable])
-    ids = ids[ids > 0]
-    return np.isin(parts, ids) if len(ids) else None
 
 
 def mask_self(depth, config):
@@ -1393,9 +1346,6 @@ class PlanningNode(Node):
         # step the robot climbs reads above its height.
         self.declare_parameter('climb_step_m', 0.3)
         self._climb_step_m = float(self.get_parameter('climb_step_m').value)
-        # The ground the depth shows joins the region (ground_region); 0 turns it off.
-        self.declare_parameter('ground_max_slope', GROUND_MAX_SLOPE)
-        self._ground_max_slope = float(self.get_parameter('ground_max_slope').value)
         self._climb_points = np.empty((0, 2))
         self._climb_stamp_ns = None
         self.create_subscription(PointCloud, '/planning/climb_region',
@@ -1834,12 +1784,6 @@ class PlanningNode(Node):
     def build_obstacle_and_esdf(self, T):
         climb_region = self._climb_region(self.origin, self.resolution,
                                           self.occupancy_grid.shape[:2])
-        if self._ground_max_slope > 0:
-            ground = ground_region(self.occupancy_grid, self.origin, self.resolution,
-                                   T[2, 3], self.camera_to_robot_center(T)[:2],
-                                   self.obstacle_config, self._ground_max_slope)
-            if ground is not None:
-                climb_region = ground if climb_region is None else climb_region | ground
         obstacle_mask = build_obstacle_map(
             self.occupancy_grid, self.origin, self.resolution,
             robot_z=T[2, 3], config=self.obstacle_config, climb_region=climb_region,
