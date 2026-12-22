@@ -29,6 +29,7 @@ from tinynav.core.build_map_node import (
     pose_graph_estimate,
 )
 from tinynav.core.flexglue import FlexGlueTRT
+from tinynav.core.log_time import log_config
 from tinynav.core.math_utils import (
     estimate_pose,
     matrix_to_quat,
@@ -861,11 +862,7 @@ class MapNode(Node):
         return None
 
 def main(args=None):
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s - %(filename)s:%(lineno)s - %(message)s",
-        datefmt="%Y-%m-%d %H:%M:%S"
-    )
+    log_config()
     rclpy.init(args=args)
     parser = argparse.ArgumentParser()
     parser.add_argument("--tinynav_db_path", type=str, default="tinynav_temp")
