@@ -126,27 +126,18 @@ def test_stored_bytes_are_those_of_the_robots_maps():
     assert np.array_equal(decode_depth(_TINY_BY_273, 'tiny'), expected)
 
 
-def test_without_lz4_plain_uint16_reads_and_writers_and_packed_reads_name_lz4(monkeypatch):
-    """Plain uint16 mm, as main + #272 stored it, reads with or without lz4."""
+def test_plain_uint16_depth_reads_in_both_readers():
+    """Plain uint16 mm, as #272 stored it."""
     depth = _looper_depth(np.random.default_rng(4))
     with tempfile.TemporaryDirectory() as directory:
         db = TinyNavDB(directory, save_rgb=False)
-        db.set_entry(1, depth=depth, embedding=np.ones(1), features={})
-        db.depths[2] = np.rint(depth.astype(np.float64) * 1000).astype(np.uint16)
-        db.set_entry(2, embedding=np.ones(1), features={})
-        db.close()
-        monkeypatch.setitem(sys.modules, 'lz4', None)
-        monkeypatch.setitem(sys.modules, 'lz4.frame', None)
-        with tempfile.TemporaryDirectory() as empty, pytest.raises(ImportError, match='lz4'):
-            TinyNavDB(empty, save_rgb=False)
-        db = TinyNavDB(directory, is_scratch=False)
         try:
-            assert np.array_equal(db.get_depth_embedding_features_images(2)[0], depth)
-            with pytest.raises(ImportError, match='lz4'):
-                db.get_depth_embedding_features_images(1)
+            db.depths[1] = np.rint(depth.astype(np.float64) * 1000).astype(np.uint16)
+            db.set_entry(1, embedding=np.ones(1), features={})
+            assert np.array_equal(db.get_depth_embedding_features_images(1)[0], depth)
         finally:
             db.close()
-        assert np.array_equal(_colmap_depth(directory, 2), depth)
+        assert np.array_equal(_colmap_depth(directory, 1), depth)
 
 
 def test_float32_depth_of_an_older_map_is_refused():

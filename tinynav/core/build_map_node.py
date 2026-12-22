@@ -14,6 +14,7 @@ from typing import Literal
 import cv2
 import einops
 import gtsam
+import lz4.frame
 import numpy as np
 import rclpy
 import tyro
@@ -62,22 +63,12 @@ _DEPTH_MAX_MM = np.iinfo(np.uint16).max
 DEPTH_LZ4 = 'u16mm-lz4'
 
 
-def _lz4_frame():
-    """Imported where depth is packed or unpacked, so plain uint16 depth reads without lz4."""
-    try:
-        import lz4.frame
-    except ImportError as e:
-        raise ImportError(f"map depth is stored lz4-compressed ({DEPTH_LZ4!r}) but the lz4 module is "
-                          "missing: install tinynav's dependencies (pip install lz4)") from e
-    return lz4.frame
-
-
 def decode_depth(stored, map_path) -> np.ndarray:
     """A stored depth, lz4-packed or plain uint16 mm, as float32 metres."""
     if isinstance(stored, dict):
         if stored.get('codec') != DEPTH_LZ4:
             raise ValueError(f"{map_path}: depth codec {stored.get('codec')!r} is not {DEPTH_LZ4!r}")
-        stored = np.frombuffer(_lz4_frame().decompress(stored['data']), np.uint16).reshape(stored['shape'])
+        stored = np.frombuffer(lz4.frame.decompress(stored['data']), np.uint16).reshape(stored['shape'])
     elif stored.dtype != np.uint16:
         raise ValueError(f"{map_path}: depth is {stored.dtype}, not uint16 mm; rebuild the map")
     return stored.astype(np.float32) / DEPTH_SCALE
@@ -399,8 +390,6 @@ class TinyNavDB:
     A reader (is_scratch=False) does not open patch_tokens: only the build uses them."""
 
     def __init__(self, map_save_path:str, is_scratch:bool = True, save_rgb:bool = True):
-        if is_scratch:
-            _lz4_frame()  # a writer packs every depth: fail at open, not at the first keyframe
         self.map_save_path = map_save_path
         self.is_scratch = is_scratch
         mode = "write" if is_scratch else "read"
@@ -439,7 +428,7 @@ class TinyNavDB:
             # <= 0 and beyond 65.535 m would wrap in the uint16 cast (NaN and inf fail the range too).
             mm = np.rint(np.asarray(depth, dtype=np.float64) * float(DEPTH_SCALE))
             mm = np.where((mm > 0) & (mm <= _DEPTH_MAX_MM), mm, 0).astype(np.uint16)
-            self.depths[key] = {'codec': DEPTH_LZ4, 'shape': mm.shape, 'data': _lz4_frame().compress(np.ascontiguousarray(mm))}
+            self.depths[key] = {'codec': DEPTH_LZ4, 'shape': mm.shape, 'data': lz4.frame.compress(np.ascontiguousarray(mm))}
         if embedding is not None:
             self.embeddings[key] = embedding
         if semantic_embedding is not None:
