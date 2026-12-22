@@ -21,6 +21,7 @@ import shelve
 from tqdm import tqdm
 from convert_to_nerf_format import convert_nerf_format
 from tinynav.core.build_map_node import DEPTH_SCALE
+from tinynav.core.compressed_shelf import open_shelf
 
 
 
@@ -44,7 +45,7 @@ class TinynavToColmapConverter:
         self.infra1_intrinsics = np.load(self.input_dir / "intrinsics.npy")
         self.baseline = np.load(self.input_dir / "baseline.npy")
         # Check for database files
-        self.depths = shelve.open(f"{self.input_dir}/depths")
+        self.depths = open_shelf(f"{self.input_dir}/depths", flag='r')
 
         self.rgb_camera_K = np.load(self.input_dir / "rgb_camera_intrinsics.npy", allow_pickle=True)
         self.rgb_images = shelve.open(f"{self.input_dir}/rgb_images")
@@ -218,7 +219,10 @@ class TinynavToColmapConverter:
         K = self.infra1_intrinsics
             
         for image_id, timestamp, image_name, rgb_pose_in_world, infra1_pose_in_world in tqdm(images, desc="Generating 3D points from depth"):
-            depth = self.depths[str(timestamp)].astype(np.float32) / DEPTH_SCALE
+            mm = self.depths[str(timestamp)]
+            if not isinstance(mm, np.ndarray) or mm.dtype != np.uint16:
+                raise ValueError(f'{self.input_dir}: expected uint16 mm at {timestamp}; convert or rebuild the map')
+            depth = mm.astype(np.float32) / DEPTH_SCALE
             # Convert depth to 3D points
             points_3d = self._depth_to_points3d(
                 depth, K, infra1_pose_in_world, 

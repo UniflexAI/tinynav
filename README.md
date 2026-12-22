@@ -277,6 +277,25 @@ The script automates the entire demo workflow:
 ✨ With these steps, you’ll have the full TinyNav system up and running in minutes.
 # Developer Guide
 
+## Map depth storage and migration
+
+Depths are 2D uint16 millimetre arrays (zero means no depth). Persistent maps
+use LZ4 frames around pickles when smaller; `nav_temp` writes plain pickles.
+Read either with `tinynav.core.compressed_shelf.open_shelf(path, 'r')`, not
+`shelve.open`. Existing plain uint16 maps work without conversion.
+
+For a trusted, stopped map with legacy `u16mm-lz4` dictionary records, run
+from the repository root before navigation or COLMAP export:
+
+```bash
+python -m tool.convert_map_depths /maps/original /maps/converted
+```
+
+Choose a new sibling directory with space for a full copy and expanded depths.
+The converter checks every key and millimetre array before publishing the copy;
+it does not rebuild poses or change the source. Use the same command to export
+new compressed maps for older plain-uint16 readers. Float32 maps are unsupported.
+
 ## Using Dev Containers
 
 TinyNav supports [Dev Containers](https://containers.dev/) for a consistent and reproducible development experience.

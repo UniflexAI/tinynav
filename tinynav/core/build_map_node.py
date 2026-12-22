@@ -37,6 +37,7 @@ from tf2_ros import TransformBroadcaster
 from tqdm import tqdm
 from visualization_msgs.msg import Marker, MarkerArray
 
+from tinynav.core.compressed_shelf import open_shelf
 from tinynav.core.flexglue import FlexGlueTRT
 from tinynav.core.math_utils import (
     depth_to_cloud,
@@ -294,8 +295,8 @@ def generate_occupancy_map(poses, db, K, baseline, resolution = 0.1, step = 100,
     return grid_type, global_origin, x_y_plane_image, sdf_map
 
 class IntKeyShelf:
-    def __init__(self, filename):
-        self.db = shelve.open(filename)  # noqa: SIM115 - owned until close()
+    def __init__(self, filename, *, compression=None):
+        self.db = open_shelf(filename, compression=compression)
 
     def __getitem__(self, key: int):
         return self.db[str(key)]
@@ -373,7 +374,7 @@ class TinyNavDB:
     descriptors as FP16. Maps built before either are not read; rebuild them.
     A reader (is_scratch=False) does not open patch_tokens: only the build uses them."""
 
-    def __init__(self, map_save_path:str, is_scratch:bool = True, save_rgb:bool = True):
+    def __init__(self, map_save_path:str, is_scratch:bool = True, save_rgb:bool = True, *, depth_compression='lz4'):
         self.map_save_path = map_save_path
         self.is_scratch = is_scratch
         mode = "write" if is_scratch else "read"
@@ -400,7 +401,7 @@ class TinyNavDB:
         self.semantic_embeddings = IntKeyShelf(f"{map_save_path}/semantic_embeddings")
         self.vlad_descriptors = IntKeyShelf(f"{map_save_path}/vlad_descriptors")
         self.patch_tokens = IntKeyShelf(f"{map_save_path}/patch_tokens") if is_scratch else None
-        self.depths = IntKeyShelf(f"{map_save_path}/depths")
+        self.depths = IntKeyShelf(f"{map_save_path}/depths", compression=depth_compression)
         self.metadata = shelve.open(f"{map_save_path}/metadata")  # noqa: SIM115 - owned until close()
 
     def set_entry(self, key:int,   depth:np.ndarray = None, embedding:np.ndarray = None, semantic_embedding:np.ndarray = None, features:dict | None = None, vlad_descriptor:np.ndarray = None, patch_tokens:np.ndarray = None, infra1_image:np.ndarray = None, rgb_image:np.ndarray = None):
@@ -438,6 +439,8 @@ class TinyNavDB:
             return self.infra1_video_db.read(key_int)
 
         depth = self.depths[key]
+        if not isinstance(depth, np.ndarray):
+            raise ValueError(f"{self.map_save_path}: expected a depth array; run python -m tool.convert_map_depths")
         if depth.dtype != np.uint16:
             raise ValueError(f"{self.map_save_path}: depth is {depth.dtype}, not uint16 mm; rebuild the map")
         return depth.astype(np.float32) / DEPTH_SCALE, self.embeddings[key], self.features[key], rgb_loader, infra1_loader
