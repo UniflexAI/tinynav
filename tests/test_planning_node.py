@@ -19,7 +19,7 @@ from planning_node import (run_raycasting_loopy, build_route_fields, score_traje
                            REVERSE_CAREFUL_SPEED, REVERSE_CAREFUL_M,
                            ARRIVE_M, ARRIVE_TICKS, ARRIVE_TICK_S,
                            generate_rotate_then_go, ROTATE_DEG, ROTATE_THEN_GO_M,
-                           generate_steer_then_straight, STEER_DEG,
+                           generate_route_rows, route_ahead, on_route_only, camera_of, Travel,
                            footprint_lattice, footprint_cells, PlanningNode, ROBOT_CONFIG,
                            reverse_armed, REVERSE_ENTER_M, REVERSE_EXIT_M,
                            generate_trajectory_library_3d, heading_of_pose7, angle_between,
@@ -457,7 +457,7 @@ def _straight_traj(n, dx=0.1):
     return np.array([traj])
 
 
-def test_published_path_keeps_every_tenth_pose():
+def test_published_path_keeps_every_fifth_pose():
     # cmd_vel_control derives speed and turn rate from this Path as
     # planner_dt * path_pose_stride * step_idx; publishing at another stride scales
     # both by that ratio, so the number is part of the interface, not a display choice.
@@ -466,10 +466,9 @@ def test_published_path_keeps_every_tenth_pose():
     trajs = _straight_traj(31)
     node.publish_selected_path(trajs, [0], Header())
     assert len(sent) == 1
-    assert PlanningNode.PATH_POSE_STRIDE == 10
-    assert len(sent[0].poses) == 4  # 0, 10, 20, 30
+    assert PlanningNode.PATH_POSE_STRIDE == 5
     xs = [p.pose.position.x for p in sent[0].poses]
-    assert np.allclose(xs, [0.0, 1.0, 2.0, 3.0])
+    assert np.allclose(xs, np.arange(7) * 0.5)
 
 
 def test_published_path_preserves_direction_of_travel():
@@ -759,6 +758,7 @@ class _Grid:
         import planning_node
         self.origin, self.resolution = origin, resolution
         self._traj_dt, self.route_terminal_band = 0.1, 0.5
+        self._travel = types.SimpleNamespace(angle=0.0)
         self._collision_fp = planning_node.ROBOT_CONFIG.collision_footprint()
         self._safety_radius = planning_node.ROBOT_CONFIG.safety_radius
 
@@ -916,16 +916,111 @@ def test_the_lattice_turns_only_at_rates_the_chassis_executes():
         assert all(w == 0.0 or abs(w) >= 0.2 for _, w in params)
 
 
-def test_a_steer_turns_by_its_delta_and_then_drives_straight():
-    trajs, params = generate_steer_then_straight(
-        np.zeros(3), _LEVEL_Q, np.array([0.3, 0.6]), np.deg2rad(STEER_DEG), 0.2, 0.1, 31)
-    start = heading_of_pose7(np.concatenate([np.zeros(3), _LEVEL_Q]))
-    assert len(trajs) == 2 * len(STEER_DEG) * 2
-    for traj, (vx, w), deg in zip(trajs, params, np.repeat(np.tile(STEER_DEG, 2), 2)):
-        assert np.rad2deg(angle_between(heading_of_pose7(traj[-1]), start)) == pytest.approx(deg)
-        tail = np.diff(traj[-5:, :2], axis=0)
-        assert np.allclose(np.linalg.norm(tail, axis=1), vx * 0.1)
-        assert np.allclose(np.cross(tail[:-1], tail[1:]), 0.0, atol=1e-12)
+def _way(traj):
+    """The direction a trajectory drives in, from its first step to its last."""
+    d = traj[-1, :2] - traj[0, :2]
+    return np.arctan2(d[1], d[0])
+
+
+def test_a_straight_row_drives_the_way_the_body_travels():
+    for travel in (0.0, np.deg2rad(-4.0)):
+        trajs, params = generate_trajectory_library_3d(
+            init_q=_LEVEL_Q, max_linear_vel=0.6, travel=travel)
+        straight = trajs[np.flatnonzero((params[:, 0] > 0.0) & (params[:, 1] == 0.0))[-1]]
+        assert np.isclose(_way(straight), heading_of_pose7(straight[0]) + travel)
+
+
+def test_a_row_holds_once_it_has_driven_its_reach():
+    trajs, params = generate_trajectory_library_3d(init_q=_LEVEL_Q, max_linear_vel=1.0, reach=2.4)
+    fast = trajs[np.flatnonzero((params[:, 0] == 1.0) & (params[:, 1] == 0.0))[0]]
+    assert np.isclose(np.linalg.norm(fast[-1, :2]), 2.4)
+
+
+# --- the rows along the route ----------------------------------------------------
+
+def _along(offsets, y=0.05, travel=0.0, end=9.0):
+    """The rows at 0.5 m/s from the control centre at (0, y) facing +x, along a route on
+    y = 0. Returns (rows, params, the camera's xy at each row's end)."""
+    cam = ROBOT_CONFIG.cam_offset_3d.astype(float)
+    pose = np.array(_pose_facing(0.0, y, 0.0))
+    line, heads = route_ahead([(x, 0.0) for x in np.arange(-1.0, end, 0.1)],
+                              camera_of(pose, *cam), (3.0, 0.0), 4.0)
+    rows, params = generate_route_rows(pose[:3], pose[3:], line, heads, np.array(offsets),
+                                       np.array([0.5]), 0.5, 0.1, 61, travel, 2.4, *cam)
+    return rows, params, np.array([camera_of(r[-1], *cam) for r in rows])
+
+
+def test_a_route_row_brings_the_camera_beside_the_route_whatever_way_the_body_travels():
+    for travel in (0.0, np.deg2rad(-4.0)):
+        rows, _, ends = _along([-0.2, 0.0, 0.2], travel=travel)
+        assert np.allclose(ends[:, 1], [-0.2, 0.0, 0.2], atol=0.05), ends
+        assert np.isclose(heading_of_pose7(rows[1, -1]) + travel, 0.0, atol=0.05)
+
+
+def test_a_route_row_at_the_route_s_end_stands():
+    _, params, _ = _along([0.0], end=0.0)
+    assert params[0, 0] == 0.0
+    assert _along([0.0])[1][0, 0] == 0.5
+
+
+def test_a_route_that_comes_back_by_here_is_followed_on_the_pass_to_the_target():
+    out = [(x, 0.0) for x in np.arange(0.0, 5.0, 0.1)]
+    back = [(x, 0.3) for x in np.arange(5.0, 0.0, -0.1)]
+    for target, heading in (((3.0, 0.0), 0.0), ((1.0, 0.3), np.pi)):
+        line, heads = route_ahead(out + back, (2.0, 0.15), target, 1.0)
+        assert np.isclose(angle_between(heads[2], heading), 0.0, atol=0.1), target
+        assert abs(line[0, 1] - target[1]) < 0.01
+
+
+def test_strict_follow_leaves_the_route_only_where_no_row_along_it_is_open():
+    inf = np.inf                    # an arc, on the route, 0.3 m beside it, a turn in place
+    offsets, arcs = np.array([np.nan, 0.0, 0.3, np.nan]), np.array([True, False, False, False])
+    keep = lambda scores, stand=False: list(on_route_only(np.array(scores), offsets, arcs, stand))
+    assert keep([0.0, inf, 0.5, 0.0]) == [inf, inf, 0.5, 0.0]
+    assert keep([0.0, inf, inf, 0.0]) == [0.0, inf, inf, 0.0]
+    assert keep([0.0, 0.0, 0.5, 0.0], stand=True) == [inf, 0.0, inf, 0.0]
+
+
+def test_the_route_is_measured_from_the_camera():
+    """Turned 90 deg off the route, the control centre on it: the camera is off it."""
+    cam = ROBOT_CONFIG.cam_offset_3d.astype(float)
+    fields = build_route_fields([(0.5, 2.55), (4.5, 2.55)], (50, 50), np.zeros(2), 0.1)[:3]
+    for y, off in ((2.55, ROBOT_CONFIG.camera_fwd), (2.55 - ROBOT_CONFIG.camera_fwd, 0.0)):
+        traj = np.array([[_pose_facing(2.5, y, np.pi / 2)] * 2])
+        out = score_trajectories_by_ESDF(
+            traj, np.full((50, 50), 5.0, dtype=np.float32), *fields, np.zeros(2), 0.1, 0.1,
+            *ROBOT_CONFIG.collision_footprint(), 0.0, 0.0, *cam)
+        assert abs(out[6][0] - off) <= 0.1, (y, out[6][0])
+
+
+# --- the way the body travels, learned -------------------------------------------
+
+def _odometry(travel, way, metres, turn=0.0, speed=0.5, dt=0.1):
+    """Feed `travel` a robot that drives `metres` at `way` rad off its heading."""
+    xy, heading, t = np.zeros(2), 0.3, 100.0
+    for _ in range(int(metres / (speed * dt))):
+        heading += turn * dt
+        xy = xy + speed * dt * np.array([np.cos(heading + way), np.sin(heading + way)])
+        t += dt
+        travel.update(t, xy, heading, True)
+
+
+def test_the_way_the_body_travels_is_learned_from_driving_straight(tmp_path):
+    path = str(tmp_path / 'calib' / 'travel_angle.json')
+    travel = Travel(path)
+    _odometry(travel, np.deg2rad(-4.0), 25.0)
+    assert np.isclose(np.rad2deg(travel.angle), -4.0, atol=0.1)
+    assert np.isclose(Travel(path).angle, travel.angle, atol=2e-3)     # the next goal's process
+
+
+def test_a_turn_a_reverse_and_a_jump_do_not_teach_it(tmp_path):
+    travel = Travel(str(tmp_path / 'travel_angle.json'))
+    _odometry(travel, np.deg2rad(-4.0), 5.0, turn=0.3)
+    _odometry(travel, np.pi, 5.0)
+    assert travel.angle == 0.0
+    travel.update(0.0, np.zeros(2), 0.0, True)
+    travel.update(0.5, np.array([0.3, 0.3]), 0.0, True)
+    assert abs(travel.angle) < np.deg2rad(1.0)
 
 
 def test_every_turn_in_place_drives_on_after_it():
