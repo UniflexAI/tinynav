@@ -11,7 +11,6 @@ and a reverse gate. With no route available it falls back to distance-to-goal.
 import heapq
 from collections import deque
 import json
-import os
 import time
 import array
 from functools import partial
@@ -37,6 +36,7 @@ from geometry_msgs.msg import PoseStamped
 from std_msgs.msg import Bool, Header, Float32, String
 from cv_bridge import CvBridge
 from codetiming import Timer
+from tinynav.core.learned import read_number, write_number
 from tinynav.core.math_utils import quat_to_matrix, matrix_to_quat, msg2np, wrap_angle
 from tinynav.core.robot_specs import (ROBOT_CONFIG, ObstacleConfig, FLOOR_CLEARANCE_M,
                                       footprint_scale_label, footprint_scale_valid,
@@ -436,8 +436,7 @@ def generate_route_rows(init_p, init_q, line, heads, offsets, speeds, turn_max, 
                     dy = line[j, 1] + np.cos(heads[j]) * off - y
                     away, w = (dx * dx + dy * dy) ** 0.5, 0.0
                     if away > 0.1:                      # nearer, its bearing is noise
-                        err = np.arctan2(dy, dx) - heading_of_pose7(pose) - travel
-                        err = np.arctan2(np.sin(err), np.cos(err))
+                        err = wrapped(np.arctan2(dy, dx) - heading_of_pose7(pose) - travel)
                         w = (2.0 * v * np.sin(min(max(err, -np.pi / 2), np.pi / 2))
                              / max(away, aim))
                         w = min(max(w, -turn_max), turn_max)
@@ -446,7 +445,7 @@ def generate_route_rows(init_p, init_q, line, heads, offsets, speeds, turn_max, 
                 trajectories[r, i] = pose
             turned = heading_of_pose7(trajectories[r, half]) - heading_of_pose7(trajectories[r, 0])
             params[r, 0] = v if moves else 0.0
-            params[r, 1] = -np.arctan2(np.sin(turned), np.cos(turned)) / (half * dt)
+            params[r, 1] = -wrapped(turned) / (half * dt)
             r += 1
     return trajectories, params
 
@@ -529,10 +528,15 @@ def heading_of_pose7(pose7):
 
 
 @njit(cache=True)
+def wrapped(a):
+    """`math_utils.wrap_angle` in njit form."""
+    return np.arctan2(np.sin(a), np.cos(a))
+
+
+@njit(cache=True)
 def angle_between(a, b):
-    """|a - b| folded into [0, pi]. `math_utils.wrap_angle` in njit form."""
-    d = a - b
-    return abs(np.arctan2(np.sin(d), np.cos(d)))
+    """|a - b| folded into [0, pi]."""
+    return abs(wrapped(a - b))
 
 
 #: How short the way forward has to be for the reverse family to be armed, and how
@@ -603,21 +607,12 @@ class Travel:
 
     def __init__(self, path=TRAVEL_PATH):
         self._path = path
-        self.angle = self._read(path)
-        self._driven = 0.0 if self.angle is None else self.METRES    # what `angle` averages
-        self.angle = self.angle or 0.0
+        saved = read_number(path, 'rad')
+        known = saved is not None and abs(saved) <= self.MAX_RAD
+        self.angle = saved if known else 0.0
+        self._driven = self.METRES if known else 0.0    # what `angle` averages
         self._from = None     # (t, xy, heading) the next sample is measured from
         self._saved = (0.0, self.angle)
-
-    @staticmethod
-    def _read(path):
-        """The angle the last process saved, None without one."""
-        try:
-            with open(path) as f:
-                angle = float(json.load(f)['rad'])
-        except (OSError, KeyError, TypeError, ValueError):
-            return None
-        return angle if abs(angle) <= Travel.MAX_RAD else None
 
     def update(self, t, xy, heading, forward):
         """One planning frame: the control centre's `xy` and the camera's `heading` in the
@@ -645,16 +640,7 @@ class Travel:
         self.angle += float(off - self.angle) * min(1.0, far / self._driven)
         if t - self._saved[0] >= self.SAVE_S and abs(self.angle - self._saved[1]) > 1e-3:
             self._saved = (t, self.angle)
-            self._write()
-
-    def _write(self):
-        try:
-            os.makedirs(os.path.dirname(self._path), exist_ok=True)
-            with open(self._path + '.tmp', 'w') as f:
-                json.dump({'rad': self.angle}, f)
-            os.replace(self._path + '.tmp', self._path)
-        except OSError:
-            pass                                      # learned again by the next process
+            write_number(self._path, 'rad', self.angle)
 
 
 def along_poses(init_p, init_q, xy, quats, speed, dt, num_steps):
@@ -834,8 +820,8 @@ def camera_of(pose7, cam_x, cam_y, cam_z):
 
 
 #: Where a row runs d m from an obstacle it is driven at d / ROOM_S: the faster, the
-#: farther. The way a b2 drives on before it answers what it sees (0.47 s, at 0.78 of the
-#: speed it is asked; pilot's docs/planner-dwa.md).
+#: farther. The way a b2 drives on before it answers what it sees (just under 0.5 s, at
+#: 0.78 of the speed it is asked; pilot's docs/planner-dwa.md).
 ROOM_S = 0.37
 #: The spacing of what follows a row (m).
 ON_STEP_M = 0.1
@@ -857,8 +843,7 @@ def run_on(ends, metres, line, heads, travel, cam_x, cam_y, cam_z):
         for i in range(n):
             if 0 < i <= metres[r] / ON_STEP_M + 1e-9 and k + every < len(line):
                 k += every
-                turn = heads[k] - travel - heading_of_pose7(pose)
-                advance(pose, np.arctan2(np.sin(turn), np.cos(turn)), 0.0, travel)
+                advance(pose, wrapped(heads[k] - travel - heading_of_pose7(pose)), 0.0, travel)
                 x, y = camera_of(pose, cam_x, cam_y, cam_z)
                 pose[0] += line[k, 0] - np.sin(heads[k]) * off - x
                 pose[1] += line[k, 1] + np.cos(heads[k]) * off - y
@@ -2127,7 +2112,7 @@ class PlanningNode(Node):
         cam = ROBOT_CONFIG.cam_offset_3d.astype(float)
         along, along_params = generate_route_rows(
             init_p, init_q, line, heads, ROUTE_OFFSETS, speeds, w, dt, lattice.shape[1],
-            travel, self._reach_m, cam[0], cam[1], cam[2])
+            travel, self._reach_m, *cam)
         longest = np.pi / w + ROTATE_THEN_GO_M / self._vx_min
         turns, turn_params, turn_durations = generate_rotate_then_go(
             init_p, init_q, np.append(np.deg2rad(ROTATE_DEG), [] if extra_turn is None else [extra_turn]), w, self._vx_min, ROTATE_THEN_GO_M, dt,
@@ -2153,14 +2138,14 @@ class PlanningNode(Node):
                            route_heading_map, target, has_route):
         """score_trajectories_by_ESDF's columns, as arrays."""
         front_len, rear_len, half_w = self._collision_fp
-        cam = ROBOT_CONFIG.cam_offset_3d
+        cam = ROBOT_CONFIG.cam_offset_3d.astype(float)
 
         def score(trajs):
             return score_trajectories_by_ESDF(
                 np.ascontiguousarray(trajs), ESDF_map, path_dist_map, remaining_map,
                 route_heading_map, self.origin, self.resolution, self._safety_radius,
                 front_len, rear_len, half_w, float(target[0]), float(target[1]),
-                float(cam[0]), float(cam[1]), float(cam[2]), ARRIVE_M, ARRIVE_TICKS,
+                *cam, ARRIVE_M, ARRIVE_TICKS,
                 int(round(ARRIVE_TICK_S / self._traj_dt)), self.route_terminal_band,
                 bool(has_route), self._traj_dt, ROBOT_CONFIG.sample_radius, self._travel.angle,
             )
@@ -2333,8 +2318,9 @@ class PlanningNode(Node):
             gone = np.hypot(*np.diff(trajectories[:, :, :2], axis=1).T).sum(axis=0)
             cam = ROBOT_CONFIG.cam_offset_3d.astype(float)
             onward = run_on(trajectories[:, -1], np.where(
-                asked > 0.0, np.clip(self._reach_m - gone, 0.0, end_goal_dxys), 0.0),
-                line, heads, self._travel.angle, cam[0], cam[1], cam[2])
+                (asked > 0.0) & np.isfinite(scores),
+                np.clip(self._reach_m - gone, 0.0, end_goal_dxys), 0.0),
+                line, heads, self._travel.angle, *cam)
             onward_rooms = self.score_trajectories(
                 onward, params, ESDF_map, path_dist_map, remaining_map, route_heading_map,
                 target, has_route)[-1]
@@ -2412,7 +2398,7 @@ class PlanningNode(Node):
             band = half_w + self._safety_radius
             ends = trajectories[:, -1].T
             end_goal_dxys, end_goal_errs = around_obstacles(
-                np.stack(camera_of(ends, cam[0], cam[1], cam[2]), axis=1),
+                np.stack(camera_of(ends, *cam), axis=1),
                 heading_of_pose7(ends) + self._travel.angle,
                 end_goal_dxys, end_goal_errs, scores, target, ESDF_map >= band, self.origin,
                 self.resolution, band)

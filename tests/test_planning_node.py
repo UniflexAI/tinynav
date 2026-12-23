@@ -995,13 +995,12 @@ def test_a_row_driven_slower_is_the_same_way_later():
 def _along(offsets, y=0.05, travel=0.0, end=9.0):
     """The rows at 0.5 m/s from the control centre at (0, y) facing +x, along a route on
     y = 0. Returns (rows, params, the camera's xy at each row's end)."""
-    cam = ROBOT_CONFIG.cam_offset_3d.astype(float)
     pose = np.array(_pose_facing(0.0, y, 0.0))
     line, heads = route_ahead([(x, 0.0) for x in np.arange(-1.0, end, 0.1)],
-                              camera_of(pose, *cam), (3.0, 0.0), 4.0)
+                              camera_of(pose, *_CAM), (3.0, 0.0), 4.0)
     rows, params = generate_route_rows(pose[:3], pose[3:], line, heads, np.array(offsets),
-                                       np.array([0.5]), 0.5, 0.1, 61, travel, 2.4, *cam)
-    return rows, params, np.array([camera_of(r[-1], *cam) for r in rows])
+                                       np.array([0.5]), 0.5, 0.1, 61, travel, 2.4, *_CAM)
+    return rows, params, np.array([camera_of(r[-1], *_CAM) for r in rows])
 
 
 def test_a_route_row_brings_the_camera_beside_the_route_whatever_way_the_body_travels():
@@ -1037,13 +1036,12 @@ def test_strict_follow_leaves_the_route_only_where_no_row_along_it_is_open():
 
 def test_the_route_is_measured_from_the_camera():
     """Turned 90 deg off the route, the control centre on it: the camera is off it."""
-    cam = ROBOT_CONFIG.cam_offset_3d.astype(float)
     fields = build_route_fields([(0.5, 2.55), (4.5, 2.55)], (50, 50), np.zeros(2), 0.1)[:3]
     for y, off in ((2.55, ROBOT_CONFIG.camera_fwd), (2.55 - ROBOT_CONFIG.camera_fwd, 0.0)):
         traj = np.array([[_pose_facing(2.5, y, np.pi / 2)] * 2])
         out = score_trajectories_by_ESDF(
             traj, np.full((50, 50), 5.0, dtype=np.float32), *fields, np.zeros(2), 0.1, 0.1,
-            *ROBOT_CONFIG.collision_footprint(), 0.0, 0.0, *cam)
+            *ROBOT_CONFIG.collision_footprint(), 0.0, 0.0, *_CAM)
         assert abs(out[6][0] - off) <= 0.1, (y, out[6][0])
 
 
