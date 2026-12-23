@@ -19,7 +19,8 @@ from planning_node import (run_raycasting_loopy, build_route_fields, score_traje
                            REVERSE_CAREFUL_SPEED, REVERSE_CAREFUL_M,
                            ARRIVE_M, ARRIVE_TICKS, ARRIVE_TICK_S,
                            generate_rotate_then_go, ROTATE_DEG, ROTATE_THEN_GO_M,
-                           generate_route_rows, route_ahead, on_route_only, faces_route, camera_of, Travel,
+                           generate_route_rows, route_ahead, on_route_only, faces_route, within_route,
+                           camera_of, Travel,
                            footprint_lattice, footprint_cells, PlanningNode, ROBOT_CONFIG,
                            reverse_armed, REVERSE_ENTER_M, REVERSE_EXIT_M,
                            generate_trajectory_library_3d, heading_of_pose7, angle_between,
@@ -1050,6 +1051,28 @@ def test_strict_follow_does_not_face_away_from_the_route():
     assert open_from(0.0, True) == [80.0, 170.0]
     assert open_from(30.0, True) == [80.0, 15.0, 170.0]
     assert open_from(179.0, True) == [80.0, 15.0, -75.0, 120.0, 170.0]
+
+
+def test_strict_follow_turns_onto_the_route_without_swinging_wide():
+    """Facing square to the route: the fast row along it swings out past the outermost one."""
+    line = np.stack([np.arange(0.0, 3.0, 0.05), np.zeros(60)], axis=1)
+    pose, w = _pose_facing(0.0, 0.0, np.pi / 2), ROBOT_CONFIG.max_angular_vel
+    rows, _ = generate_route_rows(pose[:3], pose[3:], line, np.zeros(60), np.array([0.0]),
+                                  np.array([0.2, 1.0]), w, 0.1, 80, 0.0, 2.4, *_CAM)
+    turns, _, _ = generate_rotate_then_go(pose[:3], pose[3:], np.radians([90.0, -90.0]), w,
+                                          0.2, 0.5, 0.1, 80)
+    trajectories = np.concatenate([rows, turns])
+    ends = np.degrees([heading_of_pose7(t[-1]) for t in turns])
+    onto = 2 + int(np.argmin(np.abs(ends)))
+    def still_open(turn_clear):
+        scores = np.zeros(4)
+        scores[onto] = 0.0 if turn_clear else np.inf
+        out = within_route(scores, trajectories, np.array([0.0, 0.0, np.nan, np.nan]),
+                           np.zeros(4, bool), np.array([False, False, True, True]), line, 0.0,
+                           _CAM, 0.0)
+        return list(np.isfinite(out[:2]))
+    assert still_open(True) == [True, False]
+    assert still_open(False) == [True, True]
 
 
 def test_the_route_is_measured_from_the_camera():

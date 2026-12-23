@@ -336,6 +336,8 @@ def generate_trajectory_library_3d(
 
 #: Turns rotate-then-go offers: every 15 deg either way, 180 once.
 ROTATE_DEG = np.array([d for d in range(-165, 181, 15) if d != 0], dtype=np.float64)
+#: How far apart they are (rad).
+ROTATE_STEP = float(np.deg2rad(np.diff(ROTATE_DEG).min()))
 #: How far a turn in place has to be able to drive afterwards for it to be offered.
 ROTATE_THEN_GO_M = 0.5
 
@@ -1213,6 +1215,24 @@ def faces_route(scores, ends, start, offsets, arcs, is_turn, line, heads, travel
     if not np.isfinite(scores[along]).any():
         scores = np.where(is_turn & (off > here + 1e-3), np.inf, scores)
     return scores
+
+
+def within_route(scores, trajectories, offsets, arcs, is_turn, line, head, cam, travel):
+    """Strict follow: `scores` with the rows closed that swing further off the route than its
+    outermost row runs, or than the robot is already. A row along the route is named for where
+    it steers to: turning onto the route at speed it swings as wide as speed / turn rate.
+    The lattice's rows (`arcs`) go round what is on the route, so theirs are closed only while
+    the robot faces over 90 deg off it. Nothing is closed unless a turn in place that ends
+    along the route is clear: with no room for one, the wide way round is the way."""
+    ends = np.abs(wrap_angle(heading_of_pose7(trajectories[:, -1].T) + travel - head))
+    if not np.isfinite(scores[is_turn & (ends < ROTATE_STEP / 2 + 1e-3)]).any():
+        return scores
+    cx, cy = camera_of(np.moveaxis(trajectories, 2, 0), *cam)
+    off = np.hypot(cx[..., None] - line[:, 0], cy[..., None] - line[:, 1]).min(axis=2)
+    here = abs(wrap_angle(float(heading_of_pose7(trajectories[0, 0])) + travel - head))
+    rows = np.isfinite(offsets) | (arcs & (here > np.pi / 2))
+    wide = off.max(axis=1) > max(off[:, 0].min(), ROUTE_OFFSETS[-1]) + ROUTE_STEP_M
+    return np.where(rows & wide, np.inf, scores)
 
 
 def carried_row(params, not_constant, vx, omega):
@@ -2373,6 +2393,8 @@ class PlanningNode(Node):
                                    [np.inf] * (len(scores) - n0))
 
             if strict:
+                scores = within_route(scores, trajectories, offsets, arcs, is_turn, line,
+                                      heads[0], cam, self._travel.angle)
                 ends = trajectories[:, -1].T
                 scores = faces_route(
                     scores, np.stack([*camera_of(ends, *cam), heading_of_pose7(ends)], axis=1),
