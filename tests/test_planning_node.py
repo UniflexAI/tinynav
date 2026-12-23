@@ -13,7 +13,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'tinynav', 'cor
 from std_msgs.msg import Header
 from math_utils import matrix_to_quat
 from scipy.ndimage import distance_transform_edt
-from planning_node import (run_raycasting_loopy, build_route_fields, score_trajectories_by_ESDF,
+from planning_node import (run_raycasting_loopy, observe_voxels, build_route_fields, score_trajectories_by_ESDF,
                            select_by_time, carried_row, turn_remainder, admit_reverse,
                            generate_predefined_trajectory_vocabularies, REVERSE_SPEED,
                            REVERSE_CAREFUL_SPEED, REVERSE_CAREFUL_M,
@@ -166,10 +166,24 @@ def test_hits_on_the_frame_s_own_floor_are_not_occupied_and_a_box_on_it_is():
     floor_layers = y > 0.7 - FLOOR_CLEARANCE_M + res / 2
     box_layers = (y > 0.55) & (y < 0.7 - FLOOR_CLEARANCE_M)
     args = (depth, np.eye(4), shape, fx, fy, cx, cy, origin, 4, res)
-    plain, kept = run_raycasting_loopy(*args), run_raycasting_loopy(*args, False, plane)
+    plain, kept = observe_voxels(*args), observe_voxels(*args, plane)
     assert (plain[:, floor_layers] > 0).sum() > 100                  # the floor is hit without the plane
     assert (kept[:, floor_layers] > 0).sum() == 0
     assert (kept[:, box_layers] > 0).sum() == (plain[:, box_layers] > 0).sum() > 0
+
+
+def test_a_thin_post_keeps_its_voxels_however_many_rays_pass_beside_it():
+    fx = fy = 300.0; cx, cy = 272.0, 320.0
+    depth = np.full((640, 544), 4.0, np.float32)                     # a wall, and 1.3 cm of post before it
+    depth[:, 272:274] = 2.0
+    res, shape = 0.05, (40, 20, 100)
+    origin = np.array([-1.025, -0.5, 0.0])                           # the post in the middle of its voxels
+    args = (depth, np.eye(4), shape, fx, fy, cx, cy, origin, 4, res)
+    post, before, beside = (20, slice(None), 40), (20, slice(None), 30), (17, slice(None), 40)
+    seen = observe_voxels(*args)
+    assert (seen[post] > 0).all()
+    assert (seen[before] < 0).all() and (seen[beside] < 0).all()
+    assert (seen[:, :, 82:] == 0).all() and (seen[post[0], :, 42:78] == 0).any()   # behind both: not known
 
 
 def test_floor_pose_reads_a_floor_rising_ahead_as_positive_pitch():

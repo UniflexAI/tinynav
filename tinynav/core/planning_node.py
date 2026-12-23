@@ -47,17 +47,11 @@ from tinynav.core.robot_specs import (ROBOT_CONFIG, ObstacleConfig, FLOOR_CLEARA
 
 # === Helper functions ===
 @njit(cache=True)
-def run_raycasting_loopy(depth_image, T_cam_to_world, grid_shape, fx, fy, cx, cy, origin, step, resolution, filter_ground = False,
-                         ground_plane = None):
+def run_raycasting_loopy(depth_image, T_cam_to_world, grid_shape, fx, fy, cx, cy, origin, step, resolution, filter_ground = False):
     """
     A "C-style" version of run_raycasting that uses explicit loops instead of
     NumPy vector operations, designed for optimal Numba performance.
     Reference: https://numba.readthedocs.io/en/stable/user/performance-tips.html#loops
-
-    `ground_plane`: (nx, ny, nz, d, clearance), the frame's floor in camera axes with n
-    toward the camera, so n.p + d is a point's height over it. A hit within `clearance`
-    of it, above or below, still clears its ray but is not marked occupied: below it is
-    kept, for a low platform taken as the floor still has the foot of its face.
     """
     occupancy_grid = np.zeros(grid_shape)
     depth_height, depth_width = depth_image.shape
@@ -127,9 +121,6 @@ def run_raycasting_loopy(depth_image, T_cam_to_world, grid_shape, fx, fy, cx, cy
                 0 <= end_voxel_z < grid_shape_z):
                 if filter_ground and is_ground:
                     pass
-                elif ground_plane is not None and abs(ground_plane[0] * px + ground_plane[1] * py + ground_plane[2] * pz
-                                                      + ground_plane[3]) < ground_plane[4]:
-                    pass
                 else:
                     occupancy_grid[end_voxel_x, end_voxel_y, end_voxel_z] += 0.2
 
@@ -143,6 +134,88 @@ def run_raycasting_loopy(depth_image, T_cam_to_world, grid_shape, fx, fy, cx, cy
                     occupancy_grid[i, j, k] = 0.1
 
     return occupancy_grid
+
+
+#: What one frame adds to a voxel it finds a point in, and takes from one it sees through.
+FRAME_SAYS = 0.1
+
+
+@njit(cache=True)
+def _any_beyond(depth, v0, v1, u0, u1, d):
+    for v in range(v0, v1 + 1):
+        for u in range(u0, u1 + 1):
+            if depth[v, u] > d:
+                return True
+    return False
+
+
+@njit(cache=True)
+def observe_voxels(depth_image, T_cam_to_world, grid_shape, fx, fy, cx, cy, origin, step, resolution,
+                   ground_plane=None):
+    """What one depth image says of each voxel, read at every `step`-th pixel: FRAME_SAYS where
+    a point is, minus it where a ray through the voxel ends beyond it, else 0.
+
+    **A point wins over the rays beside it.** A rail does not fill its voxel, and most of the
+    rays through that voxel pass the rail (docs/planner-dwa.md in pilot).
+
+    It looks up the rays of each voxel, the pixels within half of it of its centre, where
+    `run_raycasting_loopy` walks each ray through the voxels: a third of the time.
+
+    `ground_plane`: (nx, ny, nz, d, clearance), the frame's floor in camera axes with n
+    toward the camera, so n.p + d is a point's height over it. A point within `clearance`
+    of it, above or below, is not marked: below too, for a low platform taken as the floor
+    still has the foot of its face.
+    """
+    grid = np.zeros(grid_shape)
+    n_x, n_y, n_z = grid_shape
+    origin_x, origin_y, origin_z = origin
+    r = T_cam_to_world[:3, :3]
+    cam_x, cam_y, cam_z = T_cam_to_world[0, 3], T_cam_to_world[1, 3], T_cam_to_world[2, 3]
+    depth = depth_image[::step, ::step].copy()
+    rows, cols = depth.shape
+    fx, fy, cx, cy = fx / step, fy / step, cx / step, cy / step
+
+    for v in range(rows):
+        for u in range(cols):
+            d = depth[v, u]
+            if not np.isfinite(d) or d <= 0:
+                depth[v, u] = 0.0
+                continue
+            px, py = (u - cx) * d / fx, (v - cy) * d / fy
+            if ground_plane is not None and abs(
+                    ground_plane[0] * px + ground_plane[1] * py + ground_plane[2] * d
+                    + ground_plane[3]) < ground_plane[4]:
+                continue
+            i = int(np.floor((r[0, 0] * px + r[0, 1] * py + r[0, 2] * d + cam_x - origin_x) / resolution))
+            j = int(np.floor((r[1, 0] * px + r[1, 1] * py + r[1, 2] * d + cam_y - origin_y) / resolution))
+            k = int(np.floor((r[2, 0] * px + r[2, 1] * py + r[2, 2] * d + cam_z - origin_z) / resolution))
+            if 0 <= i < n_x and 0 <= j < n_y and 0 <= k < n_z:
+                grid[i, j, k] = FRAME_SAYS
+
+    half = 0.5 * resolution
+    for i in range(n_x):
+        x = origin_x + (i + 0.5) * resolution - cam_x
+        for j in range(n_y):
+            y = origin_y + (j + 0.5) * resolution - cam_y
+            for k in range(n_z):
+                z = origin_z + (k + 0.5) * resolution - cam_z
+                pz = r[0, 2] * x + r[1, 2] * y + r[2, 2] * z
+                if pz <= half or grid[i, j, k] > 0.0:
+                    continue
+                # The voxel's half in samples: one half at least, so a far voxel still has the
+                # ray nearest its centre.
+                per_m = 1.0 / pz
+                u = fx * per_m * (r[0, 0] * x + r[1, 0] * y + r[2, 0] * z) + cx
+                wide = max(fx * per_m * half, 0.5)
+                u0, u1 = max(int(np.ceil(u - wide)), 0), min(int(np.floor(u + wide)), cols - 1)
+                if u0 > u1:
+                    continue
+                v = fy * per_m * (r[0, 1] * x + r[1, 1] * y + r[2, 1] * z) + cy
+                high = max(fy * per_m * half, 0.5)
+                v0, v1 = max(int(np.ceil(v - high)), 0), min(int(np.floor(v + high)), rows - 1)
+                if _any_beyond(depth, v0, v1, u0, u1, pz + half):
+                    grid[i, j, k] = -FRAME_SAYS
+    return grid
 
 
 def build_obstacle_map(occupancy_grid, origin, resolution, robot_z, config=None,
@@ -1573,7 +1646,7 @@ class PlanningNode(Node):
                                  lambda m: setattr(self, '_nav_paused', bool(m.data)), _latched)
         self.create_subscription(Bool, '/nav/active',
                                  lambda m: setattr(self, '_nav_active', bool(m.data)), _latched)
-        self._last_hits = None   # this frame's raycast, for the predicted clearance
+        self._last_hits = None   # what this frame said (observe_voxels), for the predicted clearance
         # One: planning takes the newest depth frame. It measured no shorter wait than two
         # (pilot's docs/obstacle-latency.md); kept by the operator's choice.
         latest_depth_only = QoSProfile(
@@ -2111,8 +2184,8 @@ class PlanningNode(Node):
         floor = fit_floor(depth, fx, fy, cx, cy, self._floor_rng)
         self._floor = floor_pose(floor, T[:3, :3])
         plane = None if floor is None else np.array([*floor[0], floor[1], FLOOR_CLEARANCE_M])
-        new_occ = run_raycasting_loopy(depth, T, self.grid_shape, fx, fy, cx, cy, self.origin, self.step, self.resolution,
-                                       False, plane)
+        new_occ = observe_voxels(depth, T, self.grid_shape, fx, fy, cx, cy, self.origin, self.step,
+                                 self.resolution, plane)
         self.occupancy_grid *= GRID_DECAY
         # The camera cannot see under the body, so no ray ever clears those cells;
         # decay them faster, but not to zero at once, so a real obstacle there still reads.
