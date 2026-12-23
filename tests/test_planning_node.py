@@ -25,7 +25,8 @@ from planning_node import (run_raycasting_loopy, build_route_fields, score_traje
                            generate_trajectory_library_3d, heading_of_pose7, angle_between,
                            route_left_at, around_obstacles, route_blocked_ahead,
                            build_obstacle_map, fit_floor, floor_pose,
-                           Stall, STALL_S, STALL_M, STALL_BACK, STALL_PUSH, PUSH_S, along_poses)
+                           Stall, STALL_S, STALL_M, STALL_BACK, STALL_PUSH, PUSH_S, along_poses,
+                           run_on, pose_times, at_times, ROOM_S)
 from robot_specs import FLOOR_CLEARANCE_M
 
 @njit
@@ -914,6 +915,79 @@ def test_a_row_holds_once_it_has_driven_its_reach():
     trajs, params = generate_trajectory_library_3d(init_q=_LEVEL_Q, max_linear_vel=1.0, reach=2.4)
     fast = trajs[np.flatnonzero((params[:, 0] == 1.0) & (params[:, 1] == 0.0))[0]]
     assert np.isclose(np.linalg.norm(fast[-1, :2]), 2.4)
+
+
+# --- the faster, the farther from obstacles --------------------------------------
+
+_CAM = ROBOT_CONFIG.cam_offset_3d.astype(float)
+
+
+def _straight(asked):
+    """A row straight on at `asked` m/s for 3 s or 2.4 m, then holding."""
+    x = np.minimum(asked * 0.1 * np.arange(1, 91), min(2.4, 3.0 * asked))
+    return np.array([_pose_facing(v, 0.0, 0.0) for v in x])
+
+
+def _rooms(rows, mask):
+    esdf = distance_transform_edt(~mask).astype(np.float32) * _RES
+    return _Grid(_ORIGIN, _RES).score_trajectories(
+        rows, np.array([[1.0, 0.0]] * len(rows)), esdf, *_flat_fields(_SHAPE), np.zeros(3), False)[-1]
+
+
+def _timed(rows, rooms, asked, onward_rooms=None):
+    """pose_times at a cap of 1.0 m/s, by default with nothing after the rows' ends."""
+    return pose_times(rows, rooms, np.array(asked), np.full((len(rows), 1), np.inf)
+                      if onward_rooms is None else onward_rooms, 0.1, ROOM_S, 0.2, 1.0, 0.6)
+
+
+def _speeds(row, times):
+    d = np.hypot(*np.diff(row[:, :2], axis=0).T)
+    return d[d > 0.0] / np.diff(times)[d > 0.0]
+
+
+def test_the_farther_a_row_runs_from_a_wall_the_faster_it_is_driven():
+    row, speeds = _straight(1.0), []
+    for gap in (0.01, 0.2, 0.3, 1.0):
+        mask = np.zeros(_SHAPE, dtype=bool)
+        mask[:, _cell((0.0, ROBOT_CONFIG.collision_footprint()[2] + gap))[1]:] = True
+        speeds.append(_speeds(row, _timed(row[None], _rooms(row[None], mask), [1.0])[0][0]).mean())
+    assert np.isclose(speeds[0], 0.2) and np.isclose(speeds[-1], 1.0)
+    assert np.allclose(np.array(speeds[1:3]) * ROOM_S, (0.2, 0.3), atol=_RES)
+
+
+def test_it_has_braked_by_where_it_is_narrow():
+    row = _straight(1.0)
+    v = _speeds(row, _timed(row[None], np.where(row[:, 0] < 1.5, 2.0, 0.0)[None], [1.0])[0][0])
+    assert np.isclose(v[0], 1.0) and np.isclose(v[-1], 0.2)
+    assert (np.diff(v ** 2) / (2 * 0.1) >= -0.6 - 1e-9).all()
+
+
+def test_a_row_that_ends_in_front_of_a_narrow_place_takes_as_long_as_the_one_that_goes_through():
+    whole, mask = _straight(1.0), np.ones(_SHAPE, dtype=bool)
+    rows, side = np.array([whole, whole[np.minimum(np.arange(90), 9)]]), ROBOT_CONFIG.collision_footprint()[2] + 2 * _RES
+    mask[:_cell((1.8, 0.0))[0]] = False
+    mask[:, _cell((0.0, -side))[1]:_cell((0.0, side))[1] + 1] = False
+    line = np.stack([0.05 * np.arange(99), np.zeros(99)], axis=1)
+    onward = run_on(rows[:, -1], 2.4 - rows[:, -1, 0], line, np.zeros(99), 0.0, *_CAM)
+    late = _timed(rows, _rooms(rows, mask), [1.0, 1.0], _rooms(onward, mask))[1]
+    assert late[0] > 1.0 and np.isclose(*late, atol=0.01)
+
+
+def test_what_follows_a_row_keeps_as_far_beside_the_route_round_a_bend():
+    heads = 0.05 / 1.5 * np.arange(99)
+    line = 1.5 * np.stack([np.sin(heads), 1.0 - np.cos(heads)], axis=1)
+    onward = run_on(np.array([_pose_facing(0.2, -0.3, 0.4)]), np.array([2.0]), line, heads, 0.07, *_CAM)[0]
+    beside = 1.5 - np.hypot(*(np.array([camera_of(p, *_CAM) for p in onward]) - (0.0, 1.5)).T)
+    assert len(onward) == 21 and np.allclose(beside, beside[0], atol=2e-3)
+    assert np.allclose(np.diff([heading_of_pose7(p) for p in onward[1:]]), 0.1 / 1.5)
+
+
+def test_a_row_driven_slower_is_the_same_way_later():
+    row = _along([0.2])[0][0]
+    late = at_times(row, 0.2 * np.arange(len(row)), 0.1)
+    assert np.allclose(late[::2], row[:len(late[::2])])
+    steps = np.hypot(*np.diff(late[:, :2], axis=0).T)
+    assert np.allclose(steps[::2], steps[1::2])
 
 
 # --- the rows along the route ----------------------------------------------------

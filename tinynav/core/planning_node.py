@@ -833,6 +833,85 @@ def camera_of(pose7, cam_x, cam_y, cam_z):
             + (1.0 - 2.0 * (qx * qx + qz * qz)) * cam_y + 2.0 * (qy * qz - qx * qw) * cam_z)
 
 
+#: Where a row runs d m from an obstacle it is driven at d / ROOM_S: the faster, the
+#: farther. The way a b2 drives on before it answers what it sees (0.47 s, at 0.78 of the
+#: speed it is asked; pilot's docs/planner-dwa.md).
+ROOM_S = 0.37
+#: The spacing of what follows a row (m).
+ON_STEP_M = 0.1
+
+
+@njit(cache=True)
+def run_on(ends, metres, line, heads, travel, cam_x, cam_y, cam_z):
+    """What follows each row: from its end `metres` on along `line` (route_ahead's), the
+    camera as far beside it as the row left it. A pose every ON_STEP_M, the end itself
+    first, then holding."""
+    every = int(round(ON_STEP_M / ROUTE_STEP_M))
+    n = int(np.ceil(metres.max() / ON_STEP_M)) + 1
+    out = np.empty((len(ends), n, 7))
+    for r in range(len(ends)):
+        pose = ends[r].copy()
+        x, y = camera_of(pose, cam_x, cam_y, cam_z)
+        k = int(np.argmin((line[:, 0] - x) ** 2 + (line[:, 1] - y) ** 2))
+        off = np.cos(heads[k]) * (y - line[k, 1]) - np.sin(heads[k]) * (x - line[k, 0])
+        for i in range(n):
+            if 0 < i <= metres[r] / ON_STEP_M + 1e-9 and k + every < len(line):
+                k += every
+                turn = heads[k] - travel - heading_of_pose7(pose)
+                advance(pose, np.arctan2(np.sin(turn), np.cos(turn)), 0.0, travel)
+                x, y = camera_of(pose, cam_x, cam_y, cam_z)
+                pose[0] += line[k, 0] - np.sin(heads[k]) * off - x
+                pose[1] += line[k, 1] + np.cos(heads[k]) * off - y
+            out[r, i] = pose
+    return out
+
+
+@njit(cache=True)
+def pose_times(trajectories, rooms, asked, onward_rooms, dt, room_s, v_min, v_max, brake):
+    """When the robot is at each pose of each row (s), and how much later than built each
+    row is done. One that asks for `asked` m/s forward is driven at its `rooms` (m to the
+    nearest obstacle at each pose) / `room_s` at most, braking in time for what comes, and
+    so is what follows it (run_on's, `onward_rooms`), up to `v_max`: a slow row that ends in
+    front of a narrow place is not through it."""
+    n_rows, n = rooms.shape
+    times = np.zeros((n_rows, n))
+    late = np.zeros(n_rows)
+    took = np.empty(n)
+    for r in range(n_rows):
+        took[:] = dt
+        after = np.inf
+        for i in range(onward_rooms.shape[1] - 1, 0, -1):
+            if onward_rooms[r, i] == np.inf:                    # held: not on its way
+                continue
+            room = min(onward_rooms[r, i - 1], onward_rooms[r, i])
+            v = min(max(room / room_s, v_min), v_max, after)
+            after = (v * v + 2.0 * brake * ON_STEP_M) ** 0.5
+            late[r] += ON_STEP_M / v - ON_STEP_M / v_max
+        for i in range(n - 1, 0, -1):
+            dx = trajectories[r, i, 0] - trajectories[r, i - 1, 0]
+            dy = trajectories[r, i, 1] - trajectories[r, i - 1, 1]
+            stride = (dx * dx + dy * dy) ** 0.5
+            if asked[r] <= 0.0 or stride == 0.0:
+                continue
+            v = min(max(min(rooms[r, i - 1], rooms[r, i]) / room_s, v_min), asked[r], after)
+            after = (v * v + 2.0 * brake * stride) ** 0.5
+            took[i] = max(stride / v, dt)
+        for i in range(1, n):
+            times[r, i] = times[r, i - 1] + took[i]
+        late[r] += times[r, n - 1] - (n - 1) * dt
+    return times, late
+
+
+def at_times(traj, times, dt):
+    """`traj` with a pose every `dt`, from one whose poses are at `times`."""
+    at = np.interp(np.arange(len(traj)) * dt, times, np.arange(len(traj)))
+    i = np.minimum(at.astype(int), len(traj) - 2)
+    f = (at - i)[:, None]
+    out = traj[i] * (1.0 - f) + traj[i + 1] * f
+    out[:, 3:] /= np.linalg.norm(out[:, 3:], axis=1, keepdims=True)
+    return out
+
+
 @njit(cache=True)
 def score_trajectories_by_ESDF(trajectories, ESDF_map, path_dist_map, remaining_map,
                                 route_heading_map, origin, resolution, safety_radius=0.1,
@@ -856,7 +935,8 @@ def score_trajectories_by_ESDF(trajectories, ESDF_map, path_dist_map, remaining_
              not), and at the end the distance from the route, the way it travels off the
              bearing to the target, and the xy distance to it. Arrival is the target inside
              `arrive_m` of the camera or of the control centre, where the route has run
-             out, for `arrive_ticks` samples `tick_steps` apart.
+             out, for `arrive_ticks` samples `tick_steps` apart. Last, the clearance at
+             each pose, (n_rows, n_poses), inf at one that is held.
     """
     scores = []
     occ_points = []
@@ -867,6 +947,7 @@ def score_trajectories_by_ESDF(trajectories, ESDF_map, path_dist_map, remaining_
     end_devs = []
     end_goal_errs = []
     end_goal_dxys = []
+    rooms = np.full(trajectories.shape[:2], np.inf)
     ESDF_rows, ESDF_cols = ESDF_map.shape
 
     off_fwd, off_lat = footprint_lattice(front_len, rear_len, half_w,
@@ -929,6 +1010,7 @@ def score_trajectories_by_ESDF(trajectories, ESDF_map, path_dist_map, remaining_
                 y_img = int((cy - origin[1]) / resolution)
                 if 0 <= x_img < ESDF_rows and 0 <= y_img < ESDF_cols:
                     dist = ESDF_map[x_img, y_img]
+                    rooms[t, i] = min(rooms[t, i], dist)
                     if dist < min_dist_for_traj:
                         min_dist_for_traj = dist
                         closest_step_for_traj = i
@@ -1001,7 +1083,7 @@ def score_trajectories_by_ESDF(trajectories, ESDF_map, path_dist_map, remaining_
             scores.append(0.0)
         occ_points.append(closest_step_for_traj)
     return (scores, occ_points, path_costs, end_remainings, end_heading_errs,
-            arrive_ts, end_devs, end_goal_errs, end_goal_dxys)
+            arrive_ts, end_devs, end_goal_errs, end_goal_dxys, rooms)
 
 
 def roll_occupancy_grid(occupancy_grid, old_origin, new_origin, resolution):
@@ -1545,6 +1627,7 @@ class PlanningNode(Node):
         self.K = None
         self.baseline = None
         self.last_param = (0.0, 0.0)  # (vx, omega) of the last selected trajectory
+        self._last_vx = 0.0           # and the speed it was driven at
         self._last_yaw = 0.0  # its first step's world yaw rate
         self._turn_heading = None  # world heading the last choice turns to, if a turn row
         self._last_offset = None  # how far beside the route, if it was a row along it
@@ -2090,7 +2173,7 @@ class PlanningNode(Node):
         # checked as ever, so a rear that really is blocked is still inf and still refused.
         back = np.flatnonzero(params[:, 0] < 0.0)
         if len(back) and trajectories.shape[1] > 1:
-            for col, moved in zip(cols, score(trajectories[back][:, 1:])):
+            for col, moved in zip(cols[:-1], score(trajectories[back][:, 1:])):
                 col[back] = moved
         return cols
 
@@ -2153,7 +2236,7 @@ class PlanningNode(Node):
             # way it drives. What only the prediction sees yet slows them all.
             v_seen = self._open_target_speed()
             v_allow = (v_seen if front_pred >= front_clearance else
-                       self._speed_from_clearance(front_pred, abs(float(self.last_param[0])), v_seen))
+                       self._speed_from_clearance(front_pred, abs(self._last_vx), v_seen))
             # The library exists only to pick a trajectory toward a goal, so without
             # one there is nothing to generate or score. The occupancy grid, the ESDF
             # and the speed cap above are maintained either way.
@@ -2241,9 +2324,26 @@ class PlanningNode(Node):
 
         with self._timed('traj score'):
             (scores, occ_points, path_costs, end_remainings, end_heading_errs, arrive_ts,
-             end_devs, end_goal_errs, end_goal_dxys) = self.score_trajectories(
+             end_devs, end_goal_errs, end_goal_dxys, rooms) = self.score_trajectories(
                 trajectories, params, ESDF_map, path_dist_map, remaining_map, route_heading_map,
                 target, has_route)
+            asked = params[:, 0].copy()
+            if extra is not None:
+                asked[-1] = 0.0                      # the stall's own row runs as built
+            gone = np.hypot(*np.diff(trajectories[:, :, :2], axis=1).T).sum(axis=0)
+            cam = ROBOT_CONFIG.cam_offset_3d.astype(float)
+            onward = run_on(trajectories[:, -1], np.where(
+                asked > 0.0, np.clip(self._reach_m - gone, 0.0, end_goal_dxys), 0.0),
+                line, heads, self._travel.angle, cam[0], cam[1], cam[2])
+            onward_rooms = self.score_trajectories(
+                onward, params, ESDF_map, path_dist_map, remaining_map, route_heading_map,
+                target, has_route)[-1]
+            times, late = pose_times(
+                trajectories, rooms, asked, onward_rooms, self._traj_dt, ROOM_S, self._vx_min,
+                max(float(v_allow), self._vx_min), ROBOT_CONFIG.max_linear_acc)
+            durations = durations + late
+            arrives = np.flatnonzero(np.isfinite(arrive_ts))
+            arrive_ts[arrives] = times[arrives, np.rint(arrive_ts[arrives] / self._traj_dt).astype(int)]
 
         with self._timed('pub'):
             n_fwd_ok = sum(1 for i in range(len(trajectories))
@@ -2310,7 +2410,7 @@ class PlanningNode(Node):
             # A row's way to the target, and the heading it is judged by, go around what
             # is in it: a target past a corner otherwise draws the rows into its inside.
             band = half_w + self._safety_radius
-            ends, cam = trajectories[:, -1].T, ROBOT_CONFIG.cam_offset_3d.astype(float)
+            ends = trajectories[:, -1].T
             end_goal_dxys, end_goal_errs = around_obstacles(
                 np.stack(camera_of(ends, cam[0], cam[1], cam[2]), axis=1),
                 heading_of_pose7(ends) + self._travel.angle,
@@ -2332,11 +2432,19 @@ class PlanningNode(Node):
             self._turn_heading = float(heading_of_pose7(trajectories[sel][-1])) if is_turn[sel] else None
             self._last_turn = bool(is_turn[sel])
             self._last_offset = float(offsets[sel]) if np.isfinite(offsets[sel]) else None
+            sel_vx, sel_omega = float(params[sel][0]), float(yaws[sel])
+            if times[sel, -1] > (len(times[sel]) - 1) * self._traj_dt + 1e-6:
+                # Driven slower than built: what cmd_vel_control reads off the path.
+                row = trajectories[sel] = at_times(trajectories[sel], times[sel], self._traj_dt)
+                sel_vx = float(np.hypot(*(row[n, :2] - row[0, :2]))) / (n * self._traj_dt)
+                sel_omega = float(wrap_angle(heading_of_pose7(row[n]) - heading_of_pose7(row[0]))
+                                  / (n * self._traj_dt))
+            self._last_vx = sel_vx
 
             # `fwd_ok` is what tells the two standstills apart: 0 means blocked,
             # anything else means stuck by cost with somewhere to go.
             self.get_logger().info(
-                f'sel vx={params[sel][0]:.2f} omega={params[sel][1]:.2f} '
+                f'sel vx={sel_vx:.2f} omega={sel_omega:.2f} '
                 f'fwd_ok={n_fwd_ok} carried={int(sel == carry)} '
                 f'goal_err={np.rad2deg(_end_heading_error(trajectories[sel][0], target)):.0f}deg '
                 f'route_err={np.rad2deg(end_heading_errs[sel]):.0f}deg '
@@ -2346,19 +2454,6 @@ class PlanningNode(Node):
                 f'travel={np.rad2deg(self._travel.angle):+.1f}deg '
                 f'climb_cells={0 if climb_region is None else int(climb_region.sum())}'
             )
-
-            # velocity feedforward for cmd_vel_control: (vx, omega) of the selected
-            # trajectory. vx is the commanded body-forward speed (lattice param; its
-            # sign flags the reverse vocabulary via angular.x). omega is
-            # NOT taken from the lattice param -- that omega is about the camera optical
-            # axis and would need a hand-maintained sign/frame correction. Instead we
-            # derive the yaw rate straight from the trajectory's own world poses, using
-            # the same body-+z-forward convention as score_trajectories_by_ESDF and the
-            # published Path: angular.z = d(world heading)/dt over the first step. This
-            # stays consistent with the path by construction and is correct even if the
-            # camera pitches (where -omega_y would be subtly wrong).
-            sel_vx = float(params[sel][0])
-            sel_omega = float(yaws[sel])
 
             # `turn_ok` is the one the log line could not answer: how many vx=0 rows
             # were collision-free when the gate banned every non-reverse row.
