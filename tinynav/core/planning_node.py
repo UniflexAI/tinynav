@@ -1372,21 +1372,31 @@ def distance_to_target(free, origin, resolution, target_xy, nearest, need_i, nee
                           float(resolution))
 
 
+@njit(cache=True)
 def sees_target(ends_xy, target_xy, free, origin, resolution, band):
     """Per row, whether the straight line from its end to the target stays on `free`
     cells but for its last `band` (a target beside an obstacle sits in that band).
     Off-grid stretches of the line count as clear."""
-    ends_xy = np.asarray(ends_xy, dtype=float)
-    target = np.asarray(target_xy[:2], dtype=float)
-    shape = np.array(free.shape)
-    org = np.asarray(origin[:2], dtype=float)
-    reach = np.max(np.linalg.norm(target - ends_xy, axis=1), initial=0.0)
+    H, W = free.shape
+    ox, oy, tx, ty = origin[0], origin[1], target_xy[0], target_xy[1]
+    reach = 0.0
+    for e in ends_xy:
+        reach = max(reach, np.sqrt((tx - e[0]) ** 2 + (ty - e[1]) ** 2))
     n = max(2, int(np.ceil(reach / (resolution / 2))) + 1)
-    pts = ends_xy[:, None, :] + np.linspace(0.0, 1.0, n)[None, :, None] * (target - ends_xy)[:, None, :]
-    on_grid = np.all((pts >= org) & (pts < org + shape * resolution), axis=2)
-    near_target = np.linalg.norm(pts - target, axis=2) <= band
-    c = np.clip(((pts - org) / resolution).astype(int), 0, shape - 1)
-    return ~(~free[c[..., 0], c[..., 1]] & on_grid & ~near_target).any(axis=1)
+    step = 1.0 / (n - 1)
+    sees = np.ones(len(ends_xy), dtype=np.bool_)
+    for r in range(len(ends_xy)):
+        ex, ey = ends_xy[r, 0], ends_xy[r, 1]
+        for k in range(n):
+            t = 1.0 if k == n - 1 else k * step
+            x, y = ex + t * (tx - ex), ey + t * (ty - ey)
+            if not (ox <= x < ox + H * resolution and oy <= y < oy + W * resolution):
+                continue
+            i, j = min(int((x - ox) / resolution), H - 1), min(int((y - oy) / resolution), W - 1)
+            if not free[i, j] and np.sqrt((x - tx) ** 2 + (y - ty) ** 2) > band:
+                sees[r] = False
+                break
+    return sees
 
 
 def around_obstacles(ends_xy, end_headings, straight, bearing_err, scores, target_xy, free,
@@ -1405,7 +1415,7 @@ def around_obstacles(ends_xy, end_headings, straight, bearing_err, scores, targe
     straight = np.asarray(straight, dtype=float)
     target = np.asarray(target_xy[:2], dtype=float)
     ok = np.isfinite(scores)
-    sight = sees_target(ends_xy, target, free, origin, resolution, band)
+    sight = sees_target(ends_xy, target, free, np.asarray(origin, dtype=float), resolution, band)
     blind = ok & ~sight
     if not blind.any():
         return straight, bearing_err
