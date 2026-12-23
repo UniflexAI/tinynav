@@ -1,10 +1,10 @@
+import bisect
 import json
 import os
 import time
 
 import av
 import numpy as np
-import decord
 
 
 class VideoDB:
@@ -25,7 +25,7 @@ class VideoDB:
         self.frame_count = 0
         self._stream = None
         self._container = None
-        self._video_reader = None
+        self._video = None
         self.is_gray = None
         self.write_count = 0
         self.write_total_s = 0.0
@@ -42,7 +42,7 @@ class VideoDB:
         else:
             self.ts_to_idx = self._load_meta()
             if os.path.exists(self.video_path):
-                self._video_reader = decord.VideoReader(self.video_path)
+                self._open_video()
 
     def _ensure_writer_stream(self, image: np.ndarray):
         h, w = image.shape[:2]
@@ -100,22 +100,39 @@ class VideoDB:
         ts_to_idx = data["ts_to_idx"]
         return {int(k): int(v) for k, v in ts_to_idx.items()}
 
+    def _open_video(self):
+        video = av.open(self.video_path)
+        # The file's own index; no packet is read. Its timestamps equal the frames' pts because
+        # the writer makes no B-frames.
+        index = video.streams.video[0].index_entries
+        self._pts = [entry.timestamp for entry in index]
+        self._keys = [i for i, entry in enumerate(index) if entry.is_keyframe]
+        self._at = -1  # index of the frame decoded last
+        self._video = video
+
     def _decode_frame_by_index(self, frame_idx: int):
+        """Return frame `frame_idx`, matched by its pts. Do not count frames from the seek target:
+        a seek can land on an earlier key frame (decord on FFmpeg 6 counted, and returned frames
+        that were too early)."""
         if frame_idx < 0 or not os.path.exists(self.video_path):
             return None
-        if self._video_reader is None:
+        if self._video is None:
             return None
-        if frame_idx >= len(self._video_reader):
+        if frame_idx >= len(self._pts):
             return None
-        frame = self._video_reader[frame_idx].asnumpy()
-        if self.is_gray:
-            if frame.ndim == 3:
-                frame = frame[..., 0]
-            return frame
-        # decord returns RGB; convert to BGR to keep OpenCV-style behavior.
-        if frame.ndim == 3:
-            return frame[..., ::-1]
-        return frame
+        stream = self._video.streams.video[0]
+        # Keep decoding from the last frame read if no key frame lies in between; otherwise seek.
+        key = self._keys[bisect.bisect_right(self._keys, frame_idx) - 1]
+        if not key <= self._at < frame_idx:
+            self._video.seek(self._pts[key], stream=stream)
+            self._frames = self._video.decode(stream)
+        self._at = -1  # until the frame is found
+        for frame in self._frames:
+            if frame.pts == self._pts[frame_idx]:
+                self._at = frame_idx
+                image = frame.to_ndarray(format="bgr24")
+                return image[..., 0] if self.is_gray else image
+        return None
 
     def read(self, timestamp: int):
         if self.mode != "read":
@@ -132,6 +149,9 @@ class VideoDB:
         return image
 
     def close(self):
+        if self._video is not None:
+            self._video.close()
+            self._video = None
         if self.mode == "write":
             if self._stream is not None:
                 for pkt in self._stream.encode(None):
