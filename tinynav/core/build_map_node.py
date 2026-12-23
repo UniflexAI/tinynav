@@ -19,7 +19,7 @@ import rclpy
 import tyro
 from cv_bridge import CvBridge
 from geometry_msgs.msg import Point, PoseStamped, TransformStamped
-from message_filters import ApproximateTimeSynchronizer, Subscriber
+from message_filters import ApproximateTimeSynchronizer, SimpleFilter, Subscriber
 from nav_msgs.msg import Odometry, Path
 from rclpy.executors import (ExternalShutdownException, ShutdownException,
                              SingleThreadedExecutor, TimeoutException)
@@ -664,7 +664,11 @@ class BuildMapNode(Node):
         self.depth_sub = Subscriber(self, Image, '/slam/keyframe_depth', qos_profile=100)
         self.keyframe_image_sub = Subscriber(self, Image, '/slam/keyframe_image', qos_profile=100)
         self.keyframe_odom_sub = Subscriber(self, Odometry, '/slam/keyframe_odom', qos_profile=100)
-        self.rgb_image_sub = Subscriber(self, Image, '/camera/camera/color/image_raw', qos_profile=100)
+        # Raw or compressed, whichever the bag has: only the frames paired with a keyframe are decoded (process).
+        self.rgb_image_sub = SimpleFilter()
+        for msg_type, topic in ((Image, '/camera/camera/color/image_raw'),
+                                (CompressedImage, '/camera/camera/color/image_rect_raw/compressed')):
+            self.create_subscription(msg_type, topic, self.rgb_image_sub.signalMessage, 100)
         self.continuous_odom_sub = self.create_subscription(Odometry, '/slam/odometry', self.continuous_odom_callback, 100)
 
         self.marker_pub = self.create_publisher(MarkerArray, '/mapping/pointcloud_markers', 10)
@@ -791,13 +795,13 @@ class BuildMapNode(Node):
                 save_finished_msg.data = False
                 self.mapping_save_finished_pub.publish(save_finished_msg)
 
-    def keyframe_callback(self, keyframe_image_msg:Image, keyframe_odom_msg:Odometry, depth_msg:Image, rgb_image_msg:Image):
+    def keyframe_callback(self, keyframe_image_msg:Image, keyframe_odom_msg:Odometry, depth_msg:Image, rgb_image_msg:Image | CompressedImage):
         with self.stage_timer.timed("mapping_loop"):
             if self.K is None:
                 return
             self.process(keyframe_image_msg, keyframe_odom_msg, depth_msg, rgb_image_msg)
 
-    def process(self, keyframe_image_msg:Image, keyframe_odom_msg:Odometry, depth_msg:Image, rgb_image_msg:Image):
+    def process(self, keyframe_image_msg:Image, keyframe_odom_msg:Odometry, depth_msg:Image, rgb_image_msg:Image | CompressedImage):
         with self.stage_timer.timed("msg_decode"):
             keyframe_image_timestamp = int(keyframe_image_msg.header.stamp.sec * 1e9) + int(keyframe_image_msg.header.stamp.nanosec)
             keyframe_odom_timestamp = int(keyframe_odom_msg.header.stamp.sec * 1e9) + int(keyframe_odom_msg.header.stamp.nanosec)
@@ -810,7 +814,9 @@ class BuildMapNode(Node):
             depth = self.bridge.imgmsg_to_cv2(depth_msg, desired_encoding="32FC1")
             odom, _ = msg2np(keyframe_odom_msg)
             infra1_image = self.bridge.imgmsg_to_cv2(keyframe_image_msg, desired_encoding="mono8")
-            rgb_image = self.bridge.imgmsg_to_cv2(rgb_image_msg, desired_encoding="bgr8")
+            decode = (self.bridge.compressed_imgmsg_to_cv2 if isinstance(rgb_image_msg, CompressedImage)
+                      else self.bridge.imgmsg_to_cv2)
+            rgb_image = decode(rgb_image_msg, desired_encoding="bgr8")
 
         with self.stage_timer.timed("save_image_and_depth"):
             self.db.set_entry(keyframe_image_timestamp, depth = depth, infra1_image = infra1_image, rgb_image = rgb_image)
@@ -1119,26 +1125,6 @@ class BuildMapNode(Node):
         except Exception:
             logger.debug("Node cleanup failed; resources may already be freed", exc_info=True)
 
-class ImageTransportsNode(Node):
-    def __init__(self):
-        super().__init__('image_transports_node')
-        # Simple compressed → raw image transport for color images.
-        self.image_sub = self.create_subscription(
-            CompressedImage,
-            '/camera/camera/color/image_rect_raw/compressed',
-            self.image_callback,
-            10,
-        )
-        self.image_pub = self.create_publisher(Image, '/camera/camera/color/image_raw', 10)
-        self.bridge = CvBridge()
-
-    def image_callback(self, msg: CompressedImage):
-        image = self.bridge.compressed_imgmsg_to_cv2(msg)
-        image_msg = self.bridge.cv2_to_imgmsg(image, encoding="bgr8")
-        image_msg.header.stamp = msg.header.stamp
-        image_msg.header.frame_id = msg.header.frame_id
-        self.image_pub.publish(image_msg)
-
 #: After the bag ends, the build keeps taking messages until none has come for this long.
 DRAIN_QUIET_S = 1.0
 
@@ -1179,10 +1165,8 @@ if __name__ == '__main__':
         flexglue_compact=parsed_args.flexglue_compact,
         save_rgb=parsed_args.save_rgb,
     )
-    image_transports_node = ImageTransportsNode()
     exec_.add_node(player_node)
     exec_.add_node(map_node)
-    exec_.add_node(image_transports_node)
     while rclpy.ok() and player_node.play_next():
         spin_ready(exec_, 0.001)
     # The bridge's last keyframes are still on their way when the bag ends.
