@@ -99,6 +99,11 @@ class _NodeCase(unittest.TestCase):
             n.cmd_timer_callback()
         return list(self.sent)
 
+    def _asking(self, vx, wz):
+        """The path of a planner asking for `vx` m/s and `wz` rad/s (left positive)."""
+        t = self.node.planner_dt * self.node.path_pose_stride
+        return _path((0, 0, 0), (0, 0, vx * t, wz * t))
+
     def _drive(self, path, ticks=1):
         """Feed one path, then tick. Returns the published Twists."""
         self.node.path_callback(path)
@@ -170,10 +175,10 @@ class _Chassis:
 
 class TurnRateTest(_NodeCase):
     """A forward turn the chassis executes short is raised until odometry turns at it.
-    The path asks 1 m ahead turning `wz` rad/s (left positive)."""
+    The path asks for `wz` rad/s (left positive)."""
 
     def _turn(self, wz, right, ticks=60):
-        self.node.path_callback(_path((0, 0, 0), (0, 0, 1.0, wz)))
+        self.node.path_callback(self._asking(1.0, wz))
         return self._tick(ticks, before=_Chassis(self, right))[-1]
 
     # 0.3: above every model's turn floor, so `_snap` leaves it as asked.
@@ -204,10 +209,10 @@ class YawBiasTest(_NodeCase):
         o = self.node.pose.pose.pose.orientation
         o.x, o.y, o.z, o.w = q
 
-    def _walk(self, ticks, yaw_per_m, say=False):
-        """Straight ahead on a chassis that yaws `yaw_per_m` (rad/m) more than it is told;
+    def _walk(self, ticks, yaw_per_m, say=False, path=STRAIGHT):
+        """Along `path` on a chassis that yaws `yaw_per_m` (rad/m) more than it is told;
         `say` makes every tick due to say (and save) the bias."""
-        self.node.path_callback(self.STRAIGHT)
+        self.node.path_callback(path)
         state = {'h': 0.0}
 
         def chassis(n):
@@ -222,6 +227,12 @@ class YawBiasTest(_NodeCase):
         bias = np.radians(3.0)
         out = self._walk(400, bias)[-1]           # 400 ticks at ~0.9 m/s: some 30 m
         self.assertAlmostEqual(out.angular.z, -bias * out.linear.x, places=3)
+
+    def test_it_is_learned_from_a_path_that_always_turns_a_little(self):
+        n = self.node
+        n.min_effective_angular_speed = 0.0       # a body that follows any turn
+        self._walk(400, np.radians(3.0), path=self._asking(1.0, 0.5 * n.angular_engage_threshold))
+        self.assertAlmostEqual(np.degrees(n._yaw_bias), 3.0, places=1)
 
     def test_the_next_goal_starts_from_the_bias_learned(self):
         self._walk(400, np.radians(3.0), say=True)
@@ -246,7 +257,7 @@ class TurnInPlaceTest(_NodeCase):
 
     def test_a_turn_in_place_turns_the_way_the_planner_asked(self):
         for yaw in (+0.4, -0.4):
-            out = self._drive(_path((0, 0, 0), (0, 0, self.NOISE, yaw)))[-1]
+            out = self._drive(self._asking(self.NOISE, yaw))[-1]
             self.assertEqual(out.linear.x, 0.0)
             self.assertAlmostEqual(out.angular.z, yaw, places=3, msg=f'asked {yaw:+}')
 
@@ -261,10 +272,10 @@ class TurnInPlaceTest(_NodeCase):
         n = self.node
         n.min_effective_angular_speed, n.min_effective_spin_speed = 0.2, 0.45
         for yaw in (+0.107, -0.107):
-            out = self._drive(_path((0, 0, 0), (0, 0, self.NOISE, yaw)))[-1]
+            out = self._drive(self._asking(self.NOISE, yaw))[-1]
             self.assertAlmostEqual(out.angular.z, math.copysign(0.45, yaw), places=6)
         # The pair: a request below the engage threshold is still a stop.
-        out = self._drive(_path((0, 0, 0), (0, 0, self.NOISE, 0.03)))[-1]
+        out = self._drive(self._asking(self.NOISE, 0.03))[-1]
         self.assertEqual(out.angular.z, 0.0)
 
     def test_a_real_sideways_segment_still_forces_the_turn(self):

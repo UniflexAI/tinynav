@@ -22,7 +22,7 @@ class SimulatorControlNode(Node):
             [0, 0, 0, 1]]
         )
         self.planner_dt = 0.1
-        self.path_pose_stride = 10
+        self.path_pose_stride = 5  # planning_node's PATH_POSE_STRIDE
         self.lookahead_steps = 1
         self.max_forward_speed = ROBOT_CONFIG.max_linear_vel
         self.max_angular_speed = ROBOT_CONFIG.max_angular_vel

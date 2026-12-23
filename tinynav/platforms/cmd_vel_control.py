@@ -70,8 +70,9 @@ class CmdVelControlNode(Node):
         self.max_angular_speed = self.robot.max_angular_vel  # rad/s
         self.max_forward_speed = self.robot.max_linear_vel  # m/s
         self.planner_dt = 0.1       # trajectory dt in planning_node
-        # planning_node publishes path with for j in range(..., step=10), so points are ~1.0 s apart.
-        self.path_pose_stride = 10
+        # planning_node's PATH_POSE_STRIDE: the path's points are 0.5 s apart. The turn rate
+        # is the mean over one; over 1 s a row that turns and turns back read as straight.
+        self.path_pose_stride = 5
         self.path_period_ema = 0.12
         self.path_filter_tau = 0.30
         self.lookahead_steps = 1
@@ -173,7 +174,8 @@ class CmdVelControlNode(Node):
         return float(np.arctan2(fwd[1], fwd[0]))
 
     def _learn_yaw_bias(self, prev, now, dt, straight, turn):
-        """One tick of the bias: while told straight, it moves by the yaw odometry saw
+        """One tick of the bias: while told straight, or to turn by less than
+        angular_engage_threshold, it moves by the yaw odometry saw beyond what was asked
         over `yaw_bias_metres`. A turn's tail (`turn` rad/s, stopping at max_angular_acc)
         and a heading jump faster than the chassis can turn are not walking."""
         if not straight:
@@ -184,7 +186,7 @@ class CmdVelControlNode(Node):
             return
         d = float(np.arctan2(np.sin(self._bias_heading - prev), np.cos(self._bias_heading - prev)))
         if abs(d) <= self.max_angular_speed * dt:
-            self._yaw_bias += d / self.yaw_bias_metres
+            self._yaw_bias += (d - turn * dt) / self.yaw_bias_metres
             if now - self._bias_said >= 5.0:
                 self._bias_said = now
                 self.logger.info(f'yaw bias {np.degrees(self._yaw_bias):+.2f} deg/m')
@@ -268,10 +270,13 @@ class CmdVelControlNode(Node):
                       else self.min_effective_angular_speed)
         out.angular.z = self._snap(out.angular.z, target_cmd.angular.z, spin_floor,
                                    self.angular_engage_threshold)
+        # A smaller turn than this is walking straight: the bias learns from it, and the
+        # turn loop, which would take the bias's part, starts at a real one.
+        turns = abs(out.angular.z) >= self.angular_engage_threshold
         if self.pose is not None:
-            self._learn_yaw_bias(prev_heading, now, dt,
-                                 out.linear.x > 0.0 and out.angular.z == 0.0, out.angular.z)
-        turn_fix = self._hold_turn_rate(now, dt, out.linear.x, out.angular.z)
+            self._learn_yaw_bias(prev_heading, now, dt, out.linear.x > 0.0 and not turns,
+                                 out.angular.z)
+        turn_fix = self._hold_turn_rate(now, dt, out.linear.x, out.angular.z if turns else 0.0)
         if out.linear.x > 0.0:
             out.angular.z = float(np.clip(out.angular.z - self._yaw_bias * out.linear.x + turn_fix,
                                           -self.max_angular_speed, self.max_angular_speed))

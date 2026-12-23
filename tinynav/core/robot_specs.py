@@ -283,9 +283,11 @@ B2_CONFIG = RobotConfig(
     # through a narrow passage cost more than spinning in place. The samples stay as
     # dense as at 0.05.
     safety_radius=0.1, lattice_radius=0.05,
-    # The operator's call, 2026-10-13, as go2's: a 15-degree turn row reaches the chassis
-    # as 0.1-0.26 rad/s, and b2 yawed 0.06 rad/s on those (122, round r11, 90s stuck).
-    min_angular_vel=0.2,
+    # Walking, it follows a turn of any rate: 0.04 rad/s asked turned it 0.03, 0.08 0.06,
+    # 0.18 0.14 (2026-12-22). In place it does not: the operator's call, 2026-10-13, as
+    # go2's -- a 15-degree turn row reached the chassis as 0.1-0.26 rad/s, and b2 yawed
+    # 0.06 rad/s on those (90 s stuck in one round).
+    min_angular_vel=0.0, min_spin_vel=0.2,
     # The operator's call, 2026-11-23: at 1.0 a planned turn in place flew VIO off by
     # metres while the pose stream stayed under the VIO guard's speed limit.
     max_angular_vel=0.5,

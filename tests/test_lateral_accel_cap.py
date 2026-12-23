@@ -31,7 +31,7 @@ def _load():
         (os.path.join(_CORE, 'math_utils.py'),
          {'rotvec_to_matrix', 'quat_to_matrix', 'matrix_to_quat'}),
         (os.path.join(_CORE, 'planning_node.py'),
-         {'generate_trajectory_library_3d'}),
+         {'advance', 'pose7_of', 'generate_trajectory_library_3d'}),
     ):
         tree = ast.parse(open(path).read())
         fns = [n for n in tree.body
