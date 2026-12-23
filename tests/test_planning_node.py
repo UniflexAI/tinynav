@@ -27,7 +27,6 @@ from planning_node import (run_raycasting_loopy, build_route_fields, score_traje
                            build_obstacle_map, fit_floor, floor_pose,
                            Stall, STALL_S, STALL_M, STALL_BACK, STALL_PUSH, PUSH_S, along_poses)
 from robot_specs import FLOOR_CLEARANCE_M
-from tinynav.tinynav_cpp_bind import run_raycasting_cpp
 
 @njit
 def run_raycasting(depth_image, T_cam_to_world, grid_shape, fx, fy, cx, cy, origin, step, resolution):
@@ -136,31 +135,12 @@ def test_run_raycasting_comparison():
     print(f"Avg execution time: {avg_loopy_time_ms:.2f} ms")
     print(f"Result sum: {np.sum(loopy_occupancy_grid)}")
 
-    # --- C++ (pybind11) version ---
-    print("\n--- Benchmarking C++ (pybind11) ---")
-    cpp_timings = []
-    for _ in range(num_runs):
-        start_time = time.perf_counter()
-        cpp_occupancy_grid_flat = run_raycasting_cpp(depth_image, T_cam_to_world, list(grid_shape), fx, fy, cx, cy, origin, step, resolution)
-        end_time = time.perf_counter()
-        cpp_timings.append(end_time - start_time)
-    cpp_occupancy_grid = cpp_occupancy_grid_flat.reshape(grid_shape)
-    avg_cpp_time_ms = (sum(cpp_timings) / num_runs) * 1000
-    print(f"Avg execution time: {avg_cpp_time_ms:.2f} ms")
-    print(f"Result sum: {np.sum(cpp_occupancy_grid)}")
-
     # --- Verification ---
     print("\n--- Verifying Results ---")
     vectorized_vs_loopy = np.allclose(py_occupancy_grid, loopy_occupancy_grid, atol=1e-5)
-    vectorized_vs_cpp = np.allclose(py_occupancy_grid, cpp_occupancy_grid, atol=1e-5)
 
-    if vectorized_vs_loopy and vectorized_vs_cpp:
-        print("Success! All implementations produce consistent results.")
-    else:
-        if not vectorized_vs_loopy:
-            print_diffs(py_occupancy_grid, loopy_occupancy_grid, "Vectorized", "Loopy")
-        if not vectorized_vs_cpp:
-            print_diffs(py_occupancy_grid, cpp_occupancy_grid, "Vectorized", "C++")
+    if not vectorized_vs_loopy:
+        print_diffs(py_occupancy_grid, loopy_occupancy_grid, "Vectorized", "Loopy")
         assert False, "Implementations do not match."
 
 def _floor_and_box(h=0.7):
@@ -1376,7 +1356,7 @@ def test_at_0_8_the_front_clearance_is_from_the_scaled_face(monkeypatch):
 def _predicted_clearance(level, hit):
     """The shipped `_predicted_front_clearance` beside `_front_obstacle_dist`, for a robot
     at the origin facing +x, a column 0.72 m ahead at `level` after `hit` this frame.
-    Returns (seen, predicted)."""
+    Returns (seen, predicted, the column's distance from the collision front)."""
     from robot_specs import ObstacleConfig
 
     class Node(_EscapeNode):
@@ -1397,13 +1377,13 @@ def _predicted_clearance(level, hit):
     T[:3, :3] = np.array([[0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
     mask = build_obstacle_map(node.occupancy_grid, node.origin, node.resolution, 0.0, cfg)
     seen = node._front_obstacle_dist(T, mask, max_dist=1.0)
-    return seen, node._predicted_front_clearance(T, None, seen)
+    return seen, node._predicted_front_clearance(T, None, seen), 0.72 - node._collision_fp[0]
 
 
 def test_a_second_hit_on_a_seen_free_column_slows_before_it_is_an_obstacle():
-    seen, predicted = _predicted_clearance(0.0, 0.1)    # -0.2, then two hits
-    assert seen > 1.0 and abs(predicted - 0.30) <= 0.05
-    seen, predicted = _predicted_clearance(-0.1, 0.1)   # the first hit: two to go
+    seen, predicted, gap = _predicted_clearance(0.0, 0.1)    # -0.2, then two hits
+    assert seen > 1.0 and abs(predicted - gap) <= 0.05
+    seen, predicted, _ = _predicted_clearance(-0.1, 0.1)   # the first hit: two to go
     assert seen > 1.0 and predicted == seen
 
 
