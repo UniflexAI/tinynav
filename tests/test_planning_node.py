@@ -19,7 +19,7 @@ from planning_node import (run_raycasting_loopy, build_route_fields, score_traje
                            REVERSE_CAREFUL_SPEED, REVERSE_CAREFUL_M,
                            ARRIVE_M, ARRIVE_TICKS, ARRIVE_TICK_S,
                            generate_rotate_then_go, ROTATE_DEG, ROTATE_THEN_GO_M,
-                           generate_route_rows, route_ahead, on_route_only, camera_of, Travel,
+                           generate_route_rows, route_ahead, on_route_only, faces_route, camera_of, Travel,
                            footprint_lattice, footprint_cells, PlanningNode, ROBOT_CONFIG,
                            reverse_armed, REVERSE_ENTER_M, REVERSE_EXIT_M,
                            generate_trajectory_library_3d, heading_of_pose7, angle_between,
@@ -1032,6 +1032,24 @@ def test_strict_follow_leaves_the_route_only_where_no_row_along_it_is_open():
     assert keep([0.0, inf, 0.5, 0.0]) == [inf, inf, 0.5, 0.0]
     assert keep([0.0, inf, inf, 0.0]) == [0.0, inf, inf, 0.0]
     assert keep([0.0, 0.0, 0.5, 0.0], stand=True) == [inf, 0.0, inf, 0.0]
+
+
+def test_strict_follow_does_not_face_away_from_the_route():
+    """Rows by where they face, deg off the route: two along it, an arc, turns, a back-off."""
+    line = np.stack([np.arange(0.0, 2.0, 0.05), np.zeros(40)], axis=1)
+    deg = np.array([0.0, 100.0, 80.0, 15.0, -75.0, 120.0, 170.0])
+    ends = np.stack([np.full(7, 0.5), np.zeros(7), np.radians(deg)], axis=1)
+    offsets = np.array([0.0, 0.1] + [np.nan] * 5)
+    arcs, turn = np.arange(7) == 2, np.isin(np.arange(7), (3, 4, 5))
+    def open_from(heading, blocked):
+        scores = np.where(np.isfinite(offsets) & blocked, np.inf, 0.0)
+        out = faces_route(scores, ends, np.radians(heading), offsets, arcs, turn, line,
+                          np.zeros(40), 0.0)
+        return list(deg[np.isfinite(out)])
+    assert open_from(0.0, False) == [0.0, 80.0, 15.0, -75.0, 170.0]
+    assert open_from(0.0, True) == [80.0, 170.0]
+    assert open_from(30.0, True) == [80.0, 15.0, 170.0]
+    assert open_from(179.0, True) == [80.0, 15.0, -75.0, 120.0, 170.0]
 
 
 def test_the_route_is_measured_from_the_camera():
