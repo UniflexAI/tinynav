@@ -295,33 +295,61 @@ FLOOR_FIT_ROWS, FLOOR_FIT_STRIDE, FLOOR_FIT_TOL_M = 0.4, 4, 0.03
 FLOOR_FIT_MIN_SHARE, FLOOR_FIT_MIN_UP, FLOOR_FIT_ITERS, FLOOR_FIT_SCORED = 0.3, 0.8, 100, 1000
 
 
+@njit(cache=True)
+def _floor_points(depth, fx, fy, cx, cy):
+    h, w = depth.shape
+    out = np.empty((((h - 1) // FLOOR_FIT_STRIDE + 1) * ((w - 1) // FLOOR_FIT_STRIDE + 1), 3))
+    n = 0
+    for v in range(int(h * (1 - FLOOR_FIT_ROWS)), h, FLOOR_FIT_STRIDE):
+        for u in range(0, w, FLOOR_FIT_STRIDE):
+            z = depth[v, u]
+            if 0.3 < z < 3.0:
+                out[n, 0] = (u - cx) / fx * z
+                out[n, 1] = (v - cy) / fy * z
+                out[n, 2] = z
+                n += 1
+    return out[:n]
+
+
+@njit(cache=True)
+def _most_held_plane(p, threes, scored):
+    """The plane through three of the points `p`, of the `threes` (3, k), that holds the most
+    of the `scored` ones, fitted to every point on it: (its share of them, n, d)."""
+    x, y, z = p[scored, 0].copy(), p[scored, 1].copy(), p[scored, 2].copy()
+    most, normal, dist = 0, np.zeros(3), 0.0
+    for k in range(threes.shape[1]):
+        a, b, c = p[threes[0, k]], p[threes[1, k]], p[threes[2, k]]
+        n = np.cross(b - a, c - a)
+        norm = np.sqrt(n[0] ** 2 + n[1] ** 2 + n[2] ** 2)
+        if norm <= 1e-9:
+            continue
+        n /= norm
+        d = -(n[0] * a[0] + n[1] * a[1] + n[2] * a[2])
+        held = 0
+        for i in range(len(x)):
+            held += abs(n[0] * x[i] + n[1] * y[i] + n[2] * z[i] + d) < FLOOR_FIT_TOL_M
+        if held > most:
+            most, normal, dist = held, n, d
+    if most == 0:
+        return 0.0, normal, dist
+    on = p[np.abs(normal[0] * p[:, 0] + normal[1] * p[:, 1] + normal[2] * p[:, 2] + dist) < FLOOR_FIT_TOL_M]
+    middle = np.array([on[:, 0].mean(), on[:, 1].mean(), on[:, 2].mean()])
+    on = on - middle
+    normal = np.linalg.eigh(on.T @ on)[1][:, 0].copy()
+    return most / len(x), normal, -(normal[0] * middle[0] + normal[1] * middle[1] + normal[2] * middle[2])
+
+
 def fit_floor(depth, fx, fy, cx, cy, rng):
     """(n, d) of the floor the camera sees in this frame, in camera axes, n toward the
     camera (n.p + d is a point's height over it); None when no plane under the camera
     holds enough of the lower image (a wall close ahead, stairs, too few depth points)."""
-    h, w = depth.shape
-    v, u = np.mgrid[int(h * (1 - FLOOR_FIT_ROWS)):h:FLOOR_FIT_STRIDE, 0:w:FLOOR_FIT_STRIDE]
-    z = depth[v, u]
-    m = np.isfinite(z) & (z > 0.3) & (z < 3.0)
-    if m.sum() < 300:
+    p = _floor_points(depth, fx, fy, cx, cy)
+    if len(p) < 300:
         return None
-    p = np.stack([(u[m] - cx) / fx * z[m], (v[m] - cy) / fy * z[m], z[m]], 1)
-    # All hypotheses at once, each scored on the same subsample.
-    a, b, c = (p[rng.integers(0, len(p), FLOOR_FIT_ITERS)] for _ in range(3))
-    n = np.cross(b - a, c - a)
-    norm = np.linalg.norm(n, axis=1)
-    ok = norm > 1e-9
-    n = n[ok] / norm[ok, None]
-    d = -(n * a[ok]).sum(1)
-    sub = p[rng.integers(0, len(p), min(len(p), FLOOR_FIT_SCORED))]
-    share = (np.abs(sub @ n.T + d) < FLOOR_FIT_TOL_M).mean(0)
-    if not len(share) or share.max() < FLOOR_FIT_MIN_SHARE:
+    share, n, d = _most_held_plane(p, rng.integers(0, len(p), (3, FLOOR_FIT_ITERS)),
+                                   rng.integers(0, len(p), min(len(p), FLOOR_FIT_SCORED)))
+    if share < FLOOR_FIT_MIN_SHARE:
         return None
-    i = int(share.argmax())
-    on = p[np.abs(p @ n[i] + d[i]) < FLOOR_FIT_TOL_M]
-    c0 = on.mean(0)
-    n = np.linalg.svd(on - c0, full_matrices=False)[2][2]
-    d = -n @ c0
     if d < 0:
         n, d = -n, -d
     if -n[1] < FLOOR_FIT_MIN_UP:                       # camera y is down: the floor's normal points up, -y
@@ -588,6 +616,33 @@ def admit_reverse(scores, params, should_reverse, checked=False):
 #: -0.2, not -0.1: a voxel seen free is occupied on its third hit, and a moving person's
 #: trail peaks at half the value, so it fades twice as fast where no ray clears it.
 GRID_DECAY, GRID_FREE_FLOOR, GRID_CEIL = 0.99, -0.2, 0.2
+
+
+@njit(cache=True)
+def add_frame(grid, seen, under, under_decay):
+    """`seen` (observe_voxels') into the occupancy grid, in place. The columns `under` the body
+    fade by `under_decay` besides."""
+    n_x, n_y, n_z = grid.shape
+    for i in range(n_x):
+        for j in range(n_y):
+            for k in range(n_z):
+                v = grid[i, j, k] * GRID_DECAY
+                if under[i, j]:
+                    v *= under_decay
+                grid[i, j, k] = min(max(v + seen[i, j, k], GRID_FREE_FLOOR), GRID_CEIL)
+
+
+@njit(cache=True)
+def lengths(trajectories):
+    """How far each row goes (m)."""
+    out = np.zeros(len(trajectories))
+    for r in range(len(trajectories)):
+        for i in range(1, trajectories.shape[1]):
+            dx = trajectories[r, i, 0] - trajectories[r, i - 1, 0]
+            dy = trajectories[r, i, 1] - trajectories[r, i - 1, 1]
+            out[r] += (dx * dx + dy * dy) ** 0.5
+    return out
+
 
 @njit(cache=True)
 def heading_of_pose7(pose7):
@@ -2216,22 +2271,20 @@ class PlanningNode(Node):
         plane = None if floor is None else np.array([*floor[0], floor[1], FLOOR_CLEARANCE_M])
         new_occ = observe_voxels(depth, T, self.grid_shape, fx, fy, cx, cy, self.origin, self.step,
                                  self.resolution, plane)
-        self.occupancy_grid *= GRID_DECAY
         # The camera cannot see under the body, so no ray ever clears those cells;
         # decay them faster, but not to zero at once, so a real obstacle there still reads.
         # "Under the body" is the collision footprint: with footprint_scale < 1 the robot
         # is let closer to an obstacle than its outline, and decaying the whole outline
         # would fade a door frame it is squeezing past while it is still beside it.
+        under = np.zeros(self.grid_shape[:2], dtype=bool)
         center = self.camera_to_robot_center(T)
         fwd = T[:3, :3] @ np.array([0.0, 0.0, 1.0])
         n = np.hypot(fwd[0], fwd[1])
         if n > 1e-6:
             under = footprint_cells(self.grid_shape[:2], self.origin, self.resolution, center[:2],
                                     fwd[:2] / n, *self._collision_fp)
-            self.occupancy_grid[under] *= self._footprint_decay
-        self.occupancy_grid += new_occ
+        add_frame(self.occupancy_grid, new_occ, under, self._footprint_decay)
         self._last_hits = new_occ
-        self.occupancy_grid = np.clip(self.occupancy_grid, GRID_FREE_FLOOR, GRID_CEIL)
 
     def build_obstacle_and_esdf(self, T):
         climb_region = self._climb_region(self.origin, self.resolution,
@@ -2467,11 +2520,10 @@ class PlanningNode(Node):
             asked = params[:, 0].copy()
             if extra is not None:
                 asked[-1] = 0.0                      # the stall's own row runs as built
-            gone = np.hypot(*np.diff(trajectories[:, :, :2], axis=1).T).sum(axis=0)
             cam = ROBOT_CONFIG.cam_offset_3d.astype(float)
             onward = run_on(trajectories[:, -1], np.where(
                 (asked > 0.0) & np.isfinite(scores),
-                np.clip(self._reach_m - gone, 0.0, end_goal_dxys), 0.0),
+                np.clip(self._reach_m - lengths(trajectories), 0.0, end_goal_dxys), 0.0),
                 line, heads, self._travel.angle, *cam)
             onward_rooms = rooms_along(onward, ESDF_map, self.origin, self.resolution, front_len,
                                        rear_len, half_w, ROBOT_CONFIG.sample_radius)
