@@ -911,7 +911,7 @@ def test_the_lattice_turns_only_at_rates_the_chassis_executes():
     for v_allow in (0.2, 0.6):
         _, params = generate_trajectory_library_3d(
             max_linear_vel=v_allow, min_linear_vel=0.2, max_angular_vel=0.75,
-            max_lat_acc=0.5, min_angular_vel=0.2)
+            min_angular_vel=0.2)
         assert sum(1 for vx, w in params if vx == 0.0) == 1
         assert all(w == 0.0 or abs(w) >= 0.2 for _, w in params)
 

@@ -283,8 +283,7 @@ def generate_trajectory_library_3d(
     num_samples=15, duration=3.0, dt=0.1,
     init_p=np.zeros(3), init_q=np.array([0, 0, 0, 1]),
     max_linear_vel=0.5, max_angular_vel=np.pi / 3,
-    max_lat_acc=1e9, min_linear_vel=0.0, turn_slowdown=0.0, min_angular_vel=0.0,
-    travel=0.0, reach=1e9,
+    min_linear_vel=0.0, min_angular_vel=0.0, travel=0.0, reach=1e9,
 ):
     """Regular sampled lattice (forward-only), plus one standstill row.
 
@@ -292,15 +291,6 @@ def generate_trajectory_library_3d(
     turn that ends in a way forward. No row turns slower than `min_angular_vel`
     either, the least the chassis executes: cmd_vel_control raises any slower turn
     to it, so such a row would be scored as a curve the robot does not drive.
-
-    `max_lat_acc` caps vx*omega, so the same steering that is fine at a crawl is not
-    offered at speed. It binds only above max_lat_acc/max_angular_vel; below that the
-    omega range is unchanged, and at a standstill it does not bind at all.
-
-    `turn_slowdown` takes speed off a row in proportion to how hard it turns:
-    `vx * (1 - turn_slowdown * |omega| / max_angular_vel)`, never under the floor. A
-    row that turns at the full rate drives at `1 - turn_slowdown` of its speed. The
-    standstill rows are left alone, and so is a row already at the floor.
 
     `travel` is the way the body goes off the way it points (Travel), `reach` the
     metres a row drives before it holds.
@@ -319,6 +309,7 @@ def generate_trajectory_library_3d(
     vx_samples = np.empty(n_vx)
     vx_samples[0] = 0.0
     vx_samples[1:] = np.linspace(vx_lo, vx_max, n_vx - 1)
+    omega_y_samples = np.linspace(-max_angular_vel, max_angular_vel, n_omega)
 
     num_samples = n_vx * n_omega
 
@@ -328,20 +319,11 @@ def generate_trajectory_library_3d(
     k = -1
     for i_vx in range(n_vx):
         vx = vx_samples[i_vx]
-        # Per-speed omega range: the lattice stays rectangular (n_vx * n_omega rows),
-        # only the span of each row's omega shrinks as vx rises.
-        omega_lim = max_angular_vel
-        if vx > 1e-6 and max_lat_acc / vx < omega_lim:
-            omega_lim = max_lat_acc / vx
-        omega_y_samples = np.linspace(-omega_lim, omega_lim, n_omega)
         for i_omega in range(n_omega):
             omega_y = omega_y_samples[i_omega]
             if abs(omega_y) > 1e-9 and (vx < 1e-6 or abs(omega_y) < min_angular_vel):
                 continue
             k += 1
-            vx = vx_samples[i_vx]
-            if vx > 1e-6 and turn_slowdown > 0.0:
-                vx = max(vx_lo, vx * (1.0 - turn_slowdown * abs(omega_y) / max_angular_vel))
             pose = pose7_of(init_p, init_q)
             for i in range(num_steps):
                 if (i + 1) * vx * dt <= reach + 1e-9:
@@ -1542,14 +1524,6 @@ class PlanningNode(Node):
         # The front face sits ~2.5 m behind the grid's forward edge.
         self.declare_parameter('clear_scan_m', 2.4)  # forward clearance scan cap (m)
         self.declare_parameter('t_react_s', 0.2)     # perception+plan latency (s)
-        # Lateral-acceleration cap, vx*omega (m/s^2). Binds only above
-        # max_lat_acc/max_angular_vel; below that the omega range is unchanged. 1e9 is
-        # no cap: a fast row may turn at the full rate, so a turn costs no speed.
-        self.declare_parameter('traj_max_lat_acc', 1e9)
-        # Speed a turning row gives up, at the full turn rate: it drives at
-        # (1 - this) of its speed there, and proportionally less off it. A turn taken
-        # at the straight-line speed swings the footprint wide of the arc it plans.
-        self.declare_parameter('traj_turn_slowdown', 0.0)
         # Extra per-frame decay on cells under the footprint, on top of the global 0.99.
         self.declare_parameter('footprint_decay', 0.9)
         self._vx_max = float(self.get_parameter('vx_max').value)
@@ -1559,8 +1533,6 @@ class PlanningNode(Node):
         self._clear_open_m = float(self.get_parameter('clear_open_m').value)
         self._clear_scan_m = float(self.get_parameter('clear_scan_m').value)
         self._t_react_s = float(self.get_parameter('t_react_s').value)
-        self._traj_max_lat_acc = float(self.get_parameter('traj_max_lat_acc').value)
-        self._traj_turn_slowdown = float(self.get_parameter('traj_turn_slowdown').value)
         self._footprint_decay = float(self.get_parameter('footprint_decay').value)
 
         # Collision is checked over the WHOLE 3 s rollout, as upstream does. A
@@ -2063,13 +2035,11 @@ class PlanningNode(Node):
             init_p=init_p, init_q=init_q,
             max_linear_vel=v_allow,
             max_angular_vel=w,
-            max_lat_acc=self._traj_max_lat_acc,
             min_linear_vel=self._vx_min,
-            turn_slowdown=self._traj_turn_slowdown,
             min_angular_vel=ROBOT_CONFIG.min_angular_vel,
             travel=travel, reach=self._reach_m,
         )
-        straight = np.abs(lattice_params[:, 1]) < 1e-9      # a turning row's may be slower
+        straight = np.abs(lattice_params[:, 1]) < 1e-9      # one row a speed
         speeds = lattice_params[straight & (lattice_params[:, 0] > 0.0), 0]
         cam = ROBOT_CONFIG.cam_offset_3d.astype(float)
         along, along_params = generate_route_rows(
