@@ -2534,7 +2534,7 @@ class PlanningNode(Node):
             arrives = np.flatnonzero(np.isfinite(arrive_ts))
             arrive_ts[arrives] = times[arrives, np.rint(arrive_ts[arrives] / self._traj_dt).astype(int)]
 
-        with self._timed('pub'):
+        with self._timed('pick'):
             n_fwd_ok = sum(1 for i in range(len(trajectories))
                            if params[i][0] > 1e-3 and scores[i] != float('inf'))
             armed = reverse_armed(front_clearance, self.resolution, self.reverse_engaged)
@@ -2623,6 +2623,8 @@ class PlanningNode(Node):
                 end_heading_errs, end_goal_errs, end_goal_dxys, here_arrived, has_route,
                 should_reverse, v_nom, float(ROBOT_CONFIG.max_angular_vel),
                 carrot_rem, durations, carry, self._last_yaw, stand_still=stands)
+
+        with self._timed('pub'):
             self.last_param = params[sel]
             self._last_yaw = float(yaws[sel])
             self._turn_heading = float(heading_of_pose7(trajectories[sel][-1])) if is_turn[sel] else None
@@ -2636,6 +2638,7 @@ class PlanningNode(Node):
                 sel_omega = float(wrap_angle(heading_of_pose7(row[n]) - heading_of_pose7(row[0]))
                                   / (n * self._traj_dt))
             self._last_vx = sel_vx
+            self.publish_selected_path(trajectories, [sel], depth_msg.header)
 
             # `fwd_ok` is what tells the two standstills apart: 0 means blocked,
             # anything else means stuck by cost with somewhere to go.
@@ -2676,8 +2679,6 @@ class PlanningNode(Node):
                 'ms': {**self._step_ms,
                        'step': round((time.perf_counter() - self._step_t0) * 1e3, 1)},
             })))
-
-            self.publish_selected_path(trajectories, [sel], depth_msg.header)
 
 
 def main(args=None):
