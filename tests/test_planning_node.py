@@ -27,7 +27,7 @@ from planning_node import (run_raycasting_loopy, observe_voxels, build_route_fie
                            route_left_at, around_obstacles, route_blocked_ahead,
                            build_obstacle_map, fit_floor, floor_pose,
                            Stall, STALL_S, STALL_M, STALL_BACK, STALL_PUSH, PUSH_S, along_poses,
-                           run_on, pose_times, at_times, ROOM_S)
+                           run_on, rooms_along, pose_times, at_times, ROOM_S)
 from robot_specs import FLOOR_CLEARANCE_M
 
 @njit
@@ -945,8 +945,8 @@ def _straight(asked):
 
 def _rooms(rows, mask):
     esdf = distance_transform_edt(~mask).astype(np.float32) * _RES
-    return _Grid(_ORIGIN, _RES).score_trajectories(
-        rows, np.array([[1.0, 0.0]] * len(rows)), esdf, *_flat_fields(_SHAPE), np.zeros(3), False)[-1]
+    return rooms_along(rows, esdf, _ORIGIN, _RES, *ROBOT_CONFIG.collision_footprint(),
+                       ROBOT_CONFIG.sample_radius)
 
 
 def _timed(rows, rooms, asked, onward_rooms=None):

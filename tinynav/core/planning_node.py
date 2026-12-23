@@ -973,6 +973,59 @@ def at_times(traj, times, dt):
 
 
 @njit(cache=True)
+def held_from(traj, i):
+    """Whether pose `i` of `traj` is the one before it, held."""
+    if i == 0:
+        return False
+    for c in range(7):
+        if traj[i, c] != traj[i - 1, c]:
+            return False
+    return True
+
+
+@njit(cache=True)
+def body_room(pose7, off_fwd, off_lat, ESDF_map, origin, resolution):
+    """How far the body's samples (footprint_lattice's) at `pose7` are from an obstacle (m):
+    0 with one of them on it, inf with none on the grid."""
+    qx, qy, qz, qw = pose7[3], pose7[4], pose7[5], pose7[6]
+    # world XY forward from quaternion (body +Z forward)
+    fwd_x = 2.0 * (qx * qz + qw * qy)
+    fwd_y = 2.0 * (qy * qz - qw * qx)
+    n = (fwd_x * fwd_x + fwd_y * fwd_y) ** 0.5
+    if n > 1e-6:
+        fwd_x /= n
+        fwd_y /= n
+    else:
+        fwd_x, fwd_y = 1.0, 0.0
+    left_x = -fwd_y
+    left_y = fwd_x
+    rows, cols = ESDF_map.shape
+    room = np.inf
+    for k in range(len(off_fwd)):
+        cx = pose7[0] + fwd_x * off_fwd[k] + left_x * off_lat[k]
+        cy = pose7[1] + fwd_y * off_fwd[k] + left_y * off_lat[k]
+        x_img = int((cx - origin[0]) / resolution)
+        y_img = int((cy - origin[1]) / resolution)
+        if 0 <= x_img < rows and 0 <= y_img < cols:
+            room = min(room, ESDF_map[x_img, y_img])
+            if room == 0.0:
+                break
+    return room
+
+
+@njit(cache=True)
+def rooms_along(trajectories, ESDF_map, origin, resolution, front_len, rear_len, half_w, sample_radius):
+    """body_room at each pose of each row, inf at one that is held."""
+    off_fwd, off_lat = footprint_lattice(front_len, rear_len, half_w, sample_radius)
+    rooms = np.full(trajectories.shape[:2], np.inf)
+    for t in range(len(trajectories)):
+        for i in range(trajectories.shape[1]):
+            if not held_from(trajectories[t], i):
+                rooms[t, i] = body_room(trajectories[t, i], off_fwd, off_lat, ESDF_map, origin, resolution)
+    return rooms
+
+
+@njit(cache=True)
 def score_trajectories_by_ESDF(trajectories, ESDF_map, path_dist_map, remaining_map,
                                 route_heading_map, origin, resolution, safety_radius=0.1,
                                 front_len=0.35, rear_len=0.35, half_w=0.15,
@@ -996,7 +1049,8 @@ def score_trajectories_by_ESDF(trajectories, ESDF_map, path_dist_map, remaining_
              bearing to the target, and the xy distance to it. Arrival is the target inside
              `arrive_m` of the camera or of the control centre, where the route has run
              out, for `arrive_ticks` samples `tick_steps` apart. Last, the clearance at
-             each pose, (n_rows, n_poses), inf at one that is held.
+             each pose, (n_rows, n_poses), inf at one that is held and at those after the
+             row's first collision, which are not looked at.
     """
     scores = []
     occ_points = []
@@ -1012,7 +1066,6 @@ def score_trajectories_by_ESDF(trajectories, ESDF_map, path_dist_map, remaining_
 
     off_fwd, off_lat = footprint_lattice(front_len, rear_len, half_w,
                                          sample_radius if sample_radius > 0.0 else safety_radius)
-    n_samp = len(off_fwd)
 
     for t in range(len(trajectories)):
         traj = trajectories[t]
@@ -1036,7 +1089,6 @@ def score_trajectories_by_ESDF(trajectories, ESDF_map, path_dist_map, remaining_
                 dx = x_world - traj[i - 1, 0]
                 dy = y_world - traj[i - 1, 1]
                 traveled_arc += (dx * dx + dy * dy) ** 0.5
-            qx, qy, qz, qw = traj[i, 3], traj[i, 4], traj[i, 5], traj[i, 6]
             cam_wx, cam_wy = camera_of(traj[i], cam_x, cam_y, cam_z)
 
             cam_i, cam_j = (int((cam_wx - origin[0]) / resolution),
@@ -1047,33 +1099,11 @@ def score_trajectories_by_ESDF(trajectories, ESDF_map, path_dist_map, remaining_
                 path_cost_n += 1
 
             # A held pose stands where its first sample was checked.
-            held = i > 0
-            for c in range(7):
-                held = held and traj[i, c] == traj[i - 1, c]
-
-            # world XY forward from quaternion (body +Z forward)
-            fwd_x = 2.0 * (qx * qz + qw * qy)
-            fwd_y = 2.0 * (qy * qz - qw * qx)
-            n = (fwd_x * fwd_x + fwd_y * fwd_y) ** 0.5
-            if n > 1e-6:
-                fwd_x /= n
-                fwd_y /= n
-            else:
-                fwd_x, fwd_y = 1.0, 0.0
-            left_x = -fwd_y
-            left_y = fwd_x
-
-            for k in range(0 if held else n_samp):
-                cx = x_world + fwd_x * off_fwd[k] + left_x * off_lat[k]
-                cy = y_world + fwd_y * off_fwd[k] + left_y * off_lat[k]
-                x_img = int((cx - origin[0]) / resolution)
-                y_img = int((cy - origin[1]) / resolution)
-                if 0 <= x_img < ESDF_rows and 0 <= y_img < ESDF_cols:
-                    dist = ESDF_map[x_img, y_img]
-                    rooms[t, i] = min(rooms[t, i], dist)
-                    if dist < min_dist_for_traj:
-                        min_dist_for_traj = dist
-                        closest_step_for_traj = i
+            if min_dist_for_traj > 0.0 and not held_from(traj, i):
+                rooms[t, i] = body_room(traj[i], off_fwd, off_lat, ESDF_map, origin, resolution)
+                if rooms[t, i] < min_dist_for_traj:
+                    min_dist_for_traj = rooms[t, i]
+                    closest_step_for_traj = i
 
             if arrive_m > 0.0 and i > 0 and i % tick_steps == 0 and arrive_t == np.inf:
                 rem = float(remaining_map[cam_i, cam_j]) if on_grid else 1e3
@@ -2366,7 +2396,7 @@ class PlanningNode(Node):
                         and 0 <= yi < remaining_map.shape[1] else 1e3)
             # The width the body needs to fit, for strict follow below and the
             # around-obstacles band: the collision footprint's, as the rows are checked.
-            _, _, half_w = self._collision_fp
+            front_len, rear_len, half_w = self._collision_fp
             # Strict follow keeps to the route (on_route_only); with strict stand it waits
             # for what is on the route as far as map_node's stop pose. Off when its stream
             # is stale.
@@ -2443,9 +2473,8 @@ class PlanningNode(Node):
                 (asked > 0.0) & np.isfinite(scores),
                 np.clip(self._reach_m - gone, 0.0, end_goal_dxys), 0.0),
                 line, heads, self._travel.angle, *cam)
-            onward_rooms = self.score_trajectories(
-                onward, params, ESDF_map, path_dist_map, remaining_map, route_heading_map,
-                target, has_route)[-1]
+            onward_rooms = rooms_along(onward, ESDF_map, self.origin, self.resolution, front_len,
+                                       rear_len, half_w, ROBOT_CONFIG.sample_radius)
             times, late = pose_times(
                 trajectories, rooms, asked, onward_rooms, self._traj_dt, ROOM_S, self._vx_min,
                 max(float(v_allow), self._vx_min), ROBOT_CONFIG.max_linear_acc)
