@@ -19,7 +19,7 @@ import rclpy
 import tyro
 from cv_bridge import CvBridge
 from geometry_msgs.msg import Point, PoseStamped, TransformStamped
-from message_filters import ApproximateTimeSynchronizer, Subscriber
+from message_filters import ApproximateTimeSynchronizer, SimpleFilter, Subscriber
 from nav_msgs.msg import Odometry, Path
 from rclpy.executors import (ExternalShutdownException, ShutdownException,
                              SingleThreadedExecutor, TimeoutException)
@@ -28,7 +28,6 @@ from rclpy.serialization import deserialize_message
 from rosbag2_py import ConverterOptions, SequentialReader, StorageOptions
 from rosgraph_msgs.msg import Clock
 from rosidl_runtime_py.utilities import get_message
-from scipy.spatial import cKDTree
 from scipy.spatial.transform import Rotation as R
 from sensor_msgs.msg import CameraInfo, CompressedImage, Image, PointCloud2
 from std_msgs.msg import Bool, ColorRGBA, Float32, Header
@@ -44,6 +43,7 @@ from tinynav.core.math_utils import (
     estimate_pose,
     matrix_to_quat,
     msg2np,
+    seed_distance_grid,
     tf2np,
 )
 from tinynav.core.models_trt import Dinov2TRT, LightGlueTRT, SigLIPTRT, SuperPointTRT
@@ -267,45 +267,27 @@ def generate_occupancy_map(poses, db, K, baseline, resolution = 0.1, step = 100,
         f"global_origin={global_origin.tolist()}, voxels={voxels}"
     )
 
-    # Distance to the nearest odom seed. A full-grid EDT gives the same answer but
-    # allocates ~72 bytes per voxel (int32 feature transform + float64 temporaries),
-    # which is what OOMs a large site: 145M voxels needs ~10GB. The seeds are a few
-    # thousand points, so query them with a KD-tree, a slab of voxels at a time.
+    # 0 is the unknown.
+    grid_type = np.zeros_like(global_grid, dtype=np.uint8)
+
+    grid_type[global_grid > 0] = 2  # Occupied
+    grid_type[global_grid < 0] = 1  # Free
+    del global_grid  # freed before the SDF allocates its own 4 bytes per voxel
+
+    # Separable EDT in place: scipy's full-grid EDT OOMs (~72 B/voxel) and KD-tree queries per voxel take minutes.
     def _compute_sdf():
         if len(odom_positions) == 0:
             return np.full(global_grid_shape, np.inf, dtype=np.float32)
         odom_positions_np = np.asarray(odom_positions, dtype=np.float32)
         seed_indices = np.rint((odom_positions_np - global_origin) / resolution).astype(np.int32)
         seed_indices = np.clip(seed_indices, 0, global_grid_shape - 1)
-        # Seeds snapped to voxel centres, in the same index-space metric the EDT used.
-        tree = cKDTree(np.unique(seed_indices, axis=0).astype(np.float64) * resolution)
-
-        nx, ny, nz = (int(n) for n in global_grid_shape)
-        sdf = np.empty((nx, ny, nz), dtype=np.float32)
-        ys = np.arange(ny, dtype=np.float32) * resolution
-        zs = np.arange(nz, dtype=np.float32) * resolution
-        # ~1M query points per slab: measured, the whole stage then costs ~6 bytes per voxel,
-        # against ~72 for the EDT, and runs no slower.
-        slab = max(1, int(1_000_000 // max(1, ny * nz)))
-        for x0 in range(0, nx, slab):
-            xs = np.arange(x0, min(x0 + slab, nx), dtype=np.float32) * resolution
-            points = np.stack(np.meshgrid(xs, ys, zs, indexing='ij'), axis=-1).reshape(-1, 3)
-            distances, _ = tree.query(points, workers=-1)
-            sdf[x0:x0 + len(xs)] = distances.reshape(len(xs), ny, nz).astype(np.float32)
-        return sdf
+        return seed_distance_grid(seed_indices, global_grid_shape, resolution)
 
     if stage_timer is not None:
         with stage_timer.timed("occupancy_sdf"):
             sdf_map = _compute_sdf()
     else:
         sdf_map = _compute_sdf()
-
-    # 0 is the unknown.
-    grid_type = np.zeros_like(global_grid, dtype=np.uint8)
-
-    grid_type[global_grid > 0] = 2  # Occupied
-    grid_type[global_grid < 0] = 1  # Free
-    del global_grid  # nothing below reads it, and it is 4 bytes per voxel
 
     x_y_plane = np.max(grid_type, axis=2)
     x_y_plane_image = np.zeros_like(x_y_plane, dtype=np.float32)
@@ -682,7 +664,11 @@ class BuildMapNode(Node):
         self.depth_sub = Subscriber(self, Image, '/slam/keyframe_depth', qos_profile=100)
         self.keyframe_image_sub = Subscriber(self, Image, '/slam/keyframe_image', qos_profile=100)
         self.keyframe_odom_sub = Subscriber(self, Odometry, '/slam/keyframe_odom', qos_profile=100)
-        self.rgb_image_sub = Subscriber(self, Image, '/camera/camera/color/image_raw', qos_profile=100)
+        # Raw or compressed, whichever the bag has: only the frames paired with a keyframe are decoded (process).
+        self.rgb_image_sub = SimpleFilter()
+        for msg_type, topic in ((Image, '/camera/camera/color/image_raw'),
+                                (CompressedImage, '/camera/camera/color/image_rect_raw/compressed')):
+            self.create_subscription(msg_type, topic, self.rgb_image_sub.signalMessage, 100)
         self.continuous_odom_sub = self.create_subscription(Odometry, '/slam/odometry', self.continuous_odom_callback, 100)
 
         self.marker_pub = self.create_publisher(MarkerArray, '/mapping/pointcloud_markers', 10)
@@ -809,13 +795,13 @@ class BuildMapNode(Node):
                 save_finished_msg.data = False
                 self.mapping_save_finished_pub.publish(save_finished_msg)
 
-    def keyframe_callback(self, keyframe_image_msg:Image, keyframe_odom_msg:Odometry, depth_msg:Image, rgb_image_msg:Image):
+    def keyframe_callback(self, keyframe_image_msg:Image, keyframe_odom_msg:Odometry, depth_msg:Image, rgb_image_msg:Image | CompressedImage):
         with self.stage_timer.timed("mapping_loop"):
             if self.K is None:
                 return
             self.process(keyframe_image_msg, keyframe_odom_msg, depth_msg, rgb_image_msg)
 
-    def process(self, keyframe_image_msg:Image, keyframe_odom_msg:Odometry, depth_msg:Image, rgb_image_msg:Image):
+    def process(self, keyframe_image_msg:Image, keyframe_odom_msg:Odometry, depth_msg:Image, rgb_image_msg:Image | CompressedImage):
         with self.stage_timer.timed("msg_decode"):
             keyframe_image_timestamp = int(keyframe_image_msg.header.stamp.sec * 1e9) + int(keyframe_image_msg.header.stamp.nanosec)
             keyframe_odom_timestamp = int(keyframe_odom_msg.header.stamp.sec * 1e9) + int(keyframe_odom_msg.header.stamp.nanosec)
@@ -828,7 +814,9 @@ class BuildMapNode(Node):
             depth = self.bridge.imgmsg_to_cv2(depth_msg, desired_encoding="32FC1")
             odom, _ = msg2np(keyframe_odom_msg)
             infra1_image = self.bridge.imgmsg_to_cv2(keyframe_image_msg, desired_encoding="mono8")
-            rgb_image = self.bridge.imgmsg_to_cv2(rgb_image_msg, desired_encoding="bgr8")
+            decode = (self.bridge.compressed_imgmsg_to_cv2 if isinstance(rgb_image_msg, CompressedImage)
+                      else self.bridge.imgmsg_to_cv2)
+            rgb_image = decode(rgb_image_msg, desired_encoding="bgr8")
 
         with self.stage_timer.timed("save_image_and_depth"):
             self.db.set_entry(keyframe_image_timestamp, depth = depth, infra1_image = infra1_image, rgb_image = rgb_image)
@@ -1137,26 +1125,6 @@ class BuildMapNode(Node):
         except Exception:
             logger.debug("Node cleanup failed; resources may already be freed", exc_info=True)
 
-class ImageTransportsNode(Node):
-    def __init__(self):
-        super().__init__('image_transports_node')
-        # Simple compressed → raw image transport for color images.
-        self.image_sub = self.create_subscription(
-            CompressedImage,
-            '/camera/camera/color/image_rect_raw/compressed',
-            self.image_callback,
-            10,
-        )
-        self.image_pub = self.create_publisher(Image, '/camera/camera/color/image_raw', 10)
-        self.bridge = CvBridge()
-
-    def image_callback(self, msg: CompressedImage):
-        image = self.bridge.compressed_imgmsg_to_cv2(msg)
-        image_msg = self.bridge.cv2_to_imgmsg(image, encoding="bgr8")
-        image_msg.header.stamp = msg.header.stamp
-        image_msg.header.frame_id = msg.header.frame_id
-        self.image_pub.publish(image_msg)
-
 #: After the bag ends, the build keeps taking messages until none has come for this long.
 DRAIN_QUIET_S = 1.0
 
@@ -1197,10 +1165,8 @@ if __name__ == '__main__':
         flexglue_compact=parsed_args.flexglue_compact,
         save_rgb=parsed_args.save_rgb,
     )
-    image_transports_node = ImageTransportsNode()
     exec_.add_node(player_node)
     exec_.add_node(map_node)
-    exec_.add_node(image_transports_node)
     while rclpy.ok() and player_node.play_next():
         spin_ready(exec_, 0.001)
     # The bridge's last keyframes are still on their way when the bag ends.
