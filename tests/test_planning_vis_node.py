@@ -18,6 +18,9 @@ class _Capture:
     def publish(self, msg):
         self.msg = msg
 
+    def get_subscription_count(self):
+        return 1
+
 
 def test_mask_arrives_as_planning_holds_it():
     # non-square, so a swapped axis or a row/column-major mix-up shows
@@ -107,6 +110,35 @@ def test_the_outline_follows_the_factors_planning_says_it_uses():
     drawn = np.array([[p.x, p.y, p.z] for p in vis.cloud.points])
     assert np.allclose(drawn, at, atol=1e-5)
     assert not np.allclose(drawn, full, atol=1e-3)
+
+
+def _views_of(mask):
+    """(height map BGR, occupancy grid values) planning_vis_node publishes for `mask`."""
+    from cv_bridge import CvBridge
+    planning = types.SimpleNamespace(origin=np.array([-2.5, -2.5, -0.3]), grid_shape=mask.shape + (14,),
+                                     resolution=0.05, obstacle_mask_pub=_Capture())
+    PlanningNode.publish_obstacle_mask(planning, mask, Time(sec=1))
+    vis = types.SimpleNamespace(height_map_pub=_Capture(), occupancy_grid_pub=_Capture(), grid_sub=None,
+                                bridge=CvBridge(), publish_clouds=lambda: None)
+    planning_vis_node.PlanningVisNode.mask_callback(vis, planning.obstacle_mask_pub.msg)
+    img = vis.bridge.imgmsg_to_cv2(vis.height_map_pub.msg)
+    grid = np.frombuffer(bytes(vis.occupancy_grid_pub.msg.data), np.int8).reshape(mask.shape, order='F')
+    return img, grid
+
+
+def test_an_empty_mask_shows_no_obstacle_at_the_corner():
+    """No obstacle: the height map is the far colour all over, the occupancy grid zero all over."""
+    import cv2
+    img, grid = _views_of(np.zeros((100, 100), bool))
+    assert (img == cv2.applyColorMap(np.full((1, 1), 255, np.uint8), cv2.COLORMAP_JET)[0, 0]).all()
+    assert (grid == 0).all()
+
+
+def test_one_obstacle_shows_where_it_is():
+    mask = np.zeros((100, 100), bool)
+    mask[40, 70] = True
+    img, grid = _views_of(mask)
+    assert grid[40, 70] == 100 and (grid > 0).sum() > 1 and len(np.unique(img.reshape(-1, 3), axis=0)) > 1
 
 
 if __name__ == "__main__":
