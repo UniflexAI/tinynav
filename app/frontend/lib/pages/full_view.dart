@@ -1,0 +1,372 @@
+import 'dart:convert';
+import 'dart:math' as math;
+import 'dart:typed_data';
+import 'dart:ui' as ui;
+
+import 'package:dio/dio.dart';
+import 'package:flutter/material.dart';
+
+import 'go2_view.dart';
+
+enum LocalMode {
+  scene('3D'),
+  grid('2D'),
+  full('Full View');
+
+  const LocalMode(this.label);
+  final String label;
+}
+
+class LocalModeMenu extends StatelessWidget {
+  const LocalModeMenu({super.key, required this.mode, required this.onChanged});
+  final LocalMode mode;
+  final ValueChanged<LocalMode> onChanged;
+  @override
+  Widget build(BuildContext context) => PopupMenuButton<LocalMode>(
+        tooltip: 'OCC view',
+        initialValue: mode,
+        onSelected: onChanged,
+        itemBuilder: (_) => [
+          for (final option in LocalMode.values)
+            PopupMenuItem(value: option, child: Text(option.label)),
+        ],
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+          decoration: BoxDecoration(
+              color: Colors.black54,
+              borderRadius: BorderRadius.circular(20),
+              border: Border.all(color: Colors.white12)),
+          child: Row(mainAxisSize: MainAxisSize.min, children: [
+            Text(mode.label,
+                style: const TextStyle(
+                    color: Colors.white,
+                    fontSize: 11,
+                    fontWeight: FontWeight.w700)),
+            const Icon(Icons.expand_more, size: 14, color: Colors.white70),
+          ]),
+        ),
+      );
+}
+
+class FullView extends StatelessWidget {
+  const FullView({super.key, required this.host});
+  final String? host;
+  @override
+  Widget build(BuildContext context) => ColoredBox(
+      color: const Color(0xff0c151c),
+      child: host == null || !TickerMode.of(context)
+          ? const Center(child: Text('Waiting for device'))
+          : _Feed(key: ValueKey(host), host: host!));
+}
+
+class _Feed extends StatefulWidget {
+  const _Feed({super.key, required this.host});
+  final String host;
+  @override
+  State<_Feed> createState() => _FeedState();
+}
+
+class _FeedState extends State<_Feed> {
+  final client = Dio(BaseOptions(
+      connectTimeout: const Duration(seconds: 2),
+      receiveTimeout: const Duration(seconds: 2)));
+  Go2View? dog;
+  _Frame? frame;
+  String status = 'Connecting to V8.1…';
+  double yaw = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    Go2View.load().then((model) {
+      if (!mounted) {
+        model.dispose();
+        return;
+      }
+      setState(() => dog = model);
+    });
+    poll();
+  }
+
+  Future<void> poll() async {
+    while (mounted) {
+      try {
+        final url = Uri(
+            scheme: 'http',
+            host: widget.host,
+            port: 8777,
+            path: '/frame',
+            query: frame?.id.toString());
+        final res = await client.getUri<Map<String, dynamic>>(url);
+        if (!mounted) return;
+        final data = res.data?['frame'];
+        if (data == null) {
+          clear('Waiting for camera / pose');
+          continue;
+        }
+        if (data['id'] == frame?.id) continue;
+        final next = await _Frame.decode(data);
+        if (!mounted) {
+          next.dispose();
+          return;
+        }
+        final gait = dog?.gait;
+        if (gait != null) {
+          gait.forward = data['moving'] == true ? .42 : 0;
+          gait.advance(
+              ((next.id - (frame?.id ?? next.id)) / 1e6).clamp(0.0, .25));
+        }
+        frame?.dispose();
+        setState(() => frame = next);
+      } catch (e) {
+        if (!mounted) return;
+        clear(e is DioException
+            ? 'V8.1 offline · retrying'
+            : 'Invalid frame · retrying');
+        await Future<void>.delayed(const Duration(seconds: 1));
+      }
+    }
+  }
+
+  void clear(String message) {
+    frame?.dispose();
+    setState(() {
+      frame = null;
+      status = message;
+    });
+  }
+
+  @override
+  void dispose() {
+    client.close(force: true);
+    dog?.dispose();
+    frame?.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final current = frame;
+    if (current == null) return Center(child: Text(status));
+    final canOrbit = current.inv != null;
+    void reset() => setState(() => yaw = 0);
+    return LayoutBuilder(builder: (context, bounds) {
+      final width = math.min(bounds.maxWidth, bounds.maxHeight * 9 / 16);
+      return Stack(fit: StackFit.expand, children: [
+        MouseRegion(
+            cursor:
+                canOrbit ? SystemMouseCursors.grab : SystemMouseCursors.basic,
+            child: GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onDoubleTap: reset,
+              onHorizontalDragUpdate: canOrbit
+                  ? (d) => setState(() =>
+                      yaw = (yaw - d.delta.dx * 30 / width).clamp(-15.0, 15.0))
+                  : null,
+              child: RepaintBoundary(
+                  child: CustomPaint(
+                      painter: _Scene(current, dog, canOrbit ? yaw : 0))),
+            )),
+        Positioned(
+            top: 44,
+            right: 8,
+            child: TextButton.icon(
+                style: TextButton.styleFrom(
+                    backgroundColor: Colors.black54,
+                    foregroundColor: Colors.white,
+                    minimumSize: const Size(52, 30),
+                    padding: const EdgeInsets.symmetric(horizontal: 8)),
+                onPressed: canOrbit ? reset : null,
+                icon: const Icon(Icons.restart_alt, size: 14),
+                label: Text(canOrbit ? '${yaw.round()}°' : 'Fixed',
+                    style: const TextStyle(fontSize: 11)))),
+      ]);
+    });
+  }
+}
+
+class _Frame {
+  final int id;
+  final ui.Image image, mono;
+  final Uint8List risk;
+  final Uint8List? inv;
+  final List<double> k;
+  _Frame(this.id, this.image, this.mono, this.risk, this.inv, this.k);
+  static Future<ui.Image> jpeg(String b64) async {
+    final codec = await ui.instantiateImageCodec(base64Decode(b64));
+    try {
+      return (await codec.getNextFrame()).image;
+    } finally {
+      codec.dispose();
+    }
+  }
+
+  static Future<_Frame> decode(Map<String, dynamic> data) async {
+    final risk = base64Decode(data['risk']);
+    if (risk.length != 96 * 96) throw const FormatException();
+    final depth = data['orbit'] == null ? null : base64Decode(data['orbit']);
+    final k = (data['intrinsics'] as List? ?? [])
+        .cast<num>()
+        .map((n) => n.toDouble())
+        .toList();
+    final id = data['id'] as int;
+    final image = await jpeg(data['clean']);
+    try {
+      return _Frame(id, image, await jpeg(data['cam']), risk,
+          depth?.length == 36 * 64 && k.length == 6 ? depth : null, k);
+    } catch (_) {
+      image.dispose();
+      rethrow;
+    }
+  }
+
+  void dispose() {
+    image.dispose();
+    mono.dispose();
+  }
+}
+
+class _Scene extends CustomPainter {
+  final _Frame frame;
+  final Go2View? dog;
+  final double yaw;
+  _Scene(this.frame, this.dog, this.yaw);
+  @override
+  bool shouldRepaint(_Scene old) =>
+      frame != old.frame || yaw != old.yaw || dog != old.dog;
+
+  // Project the observer's 5-degree pitched rays around the Go2 origin.
+  // Use only observed texture. Uncovered borders stay dark.
+  void orbit(Canvas canvas, Paint paint, double angle) {
+    final c = math.cos(angle), s = math.sin(angle);
+    final cp = math.cos(math.pi / 36), sp = math.sin(math.pi / 36);
+    final k = frame.k;
+    final points = <Offset>[], uv = <Offset>[];
+    final indices = <int>[];
+    for (int j = 0; j <= 65; j++) {
+      for (int i = 0; i <= 37; i++) {
+        final u = (8.0 * i - 4).clamp(0.0, 288.0),
+            v = (8.0 * j - 4).clamp(0.0, 512.0);
+        final inv =
+            frame.inv![(j - 1).clamp(0, 63) * 36 + (i - 1).clamp(0, 35)] / 128;
+        final x = (u - k[2]) / k[0], y = (v - k[5]) / k[4] + .16;
+        final up = cp * y + sp, forward = cp - sp * y - inv;
+        final z = s * x + c * forward + inv;
+        final depth = sp * up + cp * z;
+        points.add(Offset(k[2] + k[0] * (c * x - s * forward) / depth,
+            k[5] + k[4] * ((cp * up - sp * z) / depth - .16)));
+        uv.add(Offset(u, v));
+        final n = j * 38 + i;
+        if (i > 0 && j > 0) {
+          indices.addAll([n - 39, n - 38, n, n - 39, n, n - 1]);
+        }
+      }
+    }
+    final vertices = ui.Vertices(ui.VertexMode.triangles, points,
+        textureCoordinates: uv, indices: indices);
+    final shader = ui.ImageShader(frame.image, TileMode.clamp, TileMode.clamp,
+        Matrix4.identity().storage);
+    canvas.drawVertices(vertices, BlendMode.srcOver, paint..shader = shader);
+    vertices.dispose();
+    shader.dispose();
+  }
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final scale = math.min(size.width / 288, size.height / 512);
+    final margin = (size.width - 288 * scale) / 2;
+    final angle = yaw * math.pi / 180;
+    canvas.save();
+    canvas.translate(margin, (size.height - 512 * scale) / 2);
+    canvas.scale(scale);
+    canvas.clipRect(const Rect.fromLTWH(0, 0, 288, 512));
+    final paint = Paint()
+      ..filterQuality = FilterQuality.low
+      ..colorFilter = const ColorFilter.matrix([
+        1.09,
+        0,
+        0,
+        0,
+        -12,
+        0,
+        1.06,
+        0,
+        0,
+        -8,
+        0,
+        0,
+        1.0,
+        0,
+        -2,
+        0,
+        0,
+        0,
+        1,
+        0
+      ]);
+    if (angle == 0) {
+      canvas.drawImage(frame.image, Offset.zero, paint);
+    } else {
+      orbit(canvas, paint, angle);
+    }
+    canvas.drawOval(
+        const Rect.fromLTWH(98, 382, 92, 44),
+        Paint()
+          ..color = Colors.black38
+          ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 9));
+    dog?.draw(canvas, const Offset(144, 400), 166, angle);
+    canvas.restore();
+    final w = math.min(math.min(size.width * .2, size.height * .25),
+        math.max(margin - 16, scale * 64));
+    final bottom = size.height - 54;
+    if (bottom < w * 16 / 9) return;
+    final mono = Rect.fromLTWH(8, bottom - w * 16 / 9, w, w * 16 / 9);
+    canvas.drawImageRect(
+        frame.mono,
+        Offset.zero &
+            Size(frame.mono.width.toDouble(), frame.mono.height.toDouble()),
+        mono,
+        Paint()..filterQuality = FilterQuality.low);
+    final map = Rect.fromLTWH(size.width - w - 8, bottom - w, w, w);
+    final border = Paint()
+      ..style = PaintingStyle.stroke
+      ..color = Colors.white38;
+    canvas.drawRect(mono, border);
+    canvas.drawRect(map, Paint()..color = const Color(0xff13242c));
+    canvas.drawRect(map, border);
+    canvas.save();
+    canvas.translate(map.left, map.top);
+    canvas.scale(w / 96);
+    const colors = [
+      Colors.transparent,
+      Color(0xff368d82),
+      Color(0xffffb557),
+      Color(0xffff6767)
+    ];
+    final cell = Paint()..isAntiAlias = false;
+    for (int y = 0; y < 96; y++) {
+      for (int x = 0; x < 96;) {
+        final value = frame.risk[96 * y + x];
+        final start = x++;
+        while (x < 96 && frame.risk[96 * y + x] == value) {
+          x++;
+        }
+        if (value > 0 && value < 4) {
+          canvas.drawRect(
+              Rect.fromLTWH(
+                  start.toDouble(), y.toDouble(), (x - start).toDouble(), 1),
+              cell..color = colors[value]);
+        }
+      }
+    }
+    canvas.drawPath(
+        Path()
+          ..moveTo(48, 69)
+          ..lineTo(53, 81)
+          ..lineTo(48, 79)
+          ..lineTo(43, 81)
+          ..close(),
+        Paint()..color = Colors.white);
+    canvas.restore();
+  }
+}

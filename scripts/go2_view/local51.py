@@ -380,6 +380,7 @@ class Renderer(Map):
         inv += (upright - inv) * facade * 0.48
         # Bound abrupt ray convergence near wall/floor discontinuities.
         inv = cv2.GaussianBlur(inv, (5, 5), 0.94)
+        self.view_inv = inv
         P = ray + inv[:, :, None] * origin
         self.turn80 = float(turn)
 

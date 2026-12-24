@@ -70,6 +70,12 @@ class Page(BaseHTTPRequestHandler):
             ("X-Frame-Options", "SAMEORIGIN"),
         ]:
             self.send_header(k, v)
+        if route == "/frame":
+            origin = self.headers.get("Origin")
+            host = os.environ["VIEW_BIND"]
+            self.send_header("Vary", "Origin")
+            if origin in {f"http://{host}:{port}" for port in (8000, 8080, 8781)}:
+                self.send_header("Access-Control-Allow-Origin", origin)
         self.end_headers()
         try:
             self.wfile.write(data)

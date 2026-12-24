@@ -98,6 +98,18 @@ def output(model, source, key, ds, data, kind):
         cam=small,
         img=normal,
         clean=clean,
+        # Inverse depth in follow-distance units for client-only orbit.
+        orbit=base64.b64encode(
+            np.clip(
+                cv2.resize(
+                    model.mapper.view_inv, (36, 64), interpolation=cv2.INTER_AREA
+                )
+                * 128,
+                0,
+                255,
+            ).astype("uint8")
+        ).decode(),
+        intrinsics=model.mapper.K[:2].reshape(-1).tolist(),
         risk=base64.b64encode(risk).decode(),
         fps=round((len(times) - 1) / max(0.001, now - times[0]), 2),
         ms=round(1000 * (now - arrived)),

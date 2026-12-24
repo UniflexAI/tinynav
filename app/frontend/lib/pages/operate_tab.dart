@@ -13,6 +13,7 @@ import '../core/models.dart';
 import '../core/providers.dart';
 import 'esdf_colormap_layer.dart';
 import 'map_painter.dart';
+import 'full_view.dart';
 import 'planning_painter.dart';
 import 'perspective_scene.dart';
 
@@ -43,7 +44,7 @@ class _OperateTabState extends ConsumerState<OperateTab> {
   bool _navArrived = false;
   bool _showFootprint = true;
   bool _localMapFill = false;
-  bool _showLocal3d = true;
+  LocalMode _mode = LocalMode.scene;
 
   @override
   void initState() {
@@ -118,6 +119,9 @@ class _OperateTabState extends ConsumerState<OperateTab> {
     final mapInfo = ref.watch(mapInfoProvider).valueOrNull;
     final baseUrl = ref.watch(baseUrlProvider);
 
+    final global = _showGlobalMap && localized && mapInfo != null && baseUrl != null;
+    final full = _mode == LocalMode.full;
+
     ref.listen<AsyncValue<DeviceStatus>>(deviceStatusProvider, (prev, next) {
       final prevState = prev?.valueOrNull?.rawState;
       final nextState = next.valueOrNull?.rawState;
@@ -145,23 +149,25 @@ class _OperateTabState extends ConsumerState<OperateTab> {
           child: Stack(
             children: [
               Positioned.fill(
-                child: (_showGlobalMap && localized && mapInfo != null && baseUrl != null)
+                child: global
                     ? _GlobalMapView(
                         mapInfo: mapInfo,
                         baseUrl: baseUrl,
                         planning: planning,
                         pois: activeNavPois,
                       )
-                    : _LocalPlanningView(
-                        planning: planning,
-                        showObstacle: _showObstacle,
-                        showEsdf: _showEsdf,
-                        showTrajectory: _showTrajectory,
-                        showGlobalPath: _showGlobalPath,
-                        showFootprint: _showFootprint,
-                        fillViewport: _localMapFill,
-                        show3d: _showLocal3d,
-                      ),
+                    : full
+                        ? FullView(host: ref.watch(deviceIpProvider))
+                        : _LocalPlanningView(
+                            planning: planning,
+                            showObstacle: _showObstacle,
+                            showEsdf: _showEsdf,
+                            showTrajectory: _showTrajectory,
+                            showGlobalPath: _showGlobalPath,
+                            showFootprint: _showFootprint,
+                            fillViewport: _localMapFill,
+                            show3d: _mode == LocalMode.scene,
+                          ),
               ),
               if (planning != null)
                 Positioned(
@@ -181,7 +187,7 @@ class _OperateTabState extends ConsumerState<OperateTab> {
                     ],
                   ),
                 ),
-              if (!_showGlobalMap)
+              if (!global)
                 Positioned(
                   top: 8,
                   right: 8,
@@ -192,19 +198,20 @@ class _OperateTabState extends ConsumerState<OperateTab> {
                       Row(
                         mainAxisSize: MainAxisSize.min,
                         children: [
-                          _LocalViewModeButton(
-                            show3d: _showLocal3d,
-                            onTap: () => setState(() => _showLocal3d = !_showLocal3d),
+                          LocalModeMenu(
+                            mode: _mode,
+                            onChanged: (mode) => setState(() => _mode = mode),
                           ),
-                          const SizedBox(width: 6),
-                          _LocalMapScaleButton(
-                            fillViewport: _localMapFill,
-                            onTap: () => setState(() => _localMapFill = !_localMapFill),
-                          ),
+                          if (!full) const SizedBox(width: 6),
+                          if (!full)
+                              _LocalMapScaleButton(
+                                fillViewport: _localMapFill,
+                                onTap: () => setState(() => _localMapFill = !_localMapFill),
+                              ),
                         ],
                       ),
                       const SizedBox(height: 6),
-                      _LayerTogglePanel(
+                      if (!full) _LayerTogglePanel(
                         showObstacle: _showObstacle,
                         showEsdf: _showEsdf,
                         showTrajectory: _showTrajectory,
@@ -682,36 +689,6 @@ class _LocalPlanningViewState extends ConsumerState<_LocalPlanningView> {
     );
   }
 }
-class _LocalViewModeButton extends StatelessWidget {
-  final bool show3d;
-  final VoidCallback onTap;
-
-  const _LocalViewModeButton({required this.show3d, required this.onTap});
-
-  @override
-  Widget build(BuildContext context) {
-    return GestureDetector(
-      onTap: onTap,
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-        decoration: BoxDecoration(
-          color: Colors.black54,
-          borderRadius: BorderRadius.circular(20),
-          border: Border.all(color: Colors.white12),
-        ),
-        child: Text(
-          show3d ? '3D' : '2D',
-          style: const TextStyle(
-            color: Colors.white70,
-            fontSize: 11,
-            fontWeight: FontWeight.w700,
-          ),
-        ),
-      )
-    );
-  }
-}
-
 class _LocalMapScaleButton extends StatelessWidget {
   final bool fillViewport;
   final VoidCallback onTap;
