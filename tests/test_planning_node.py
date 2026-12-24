@@ -18,7 +18,7 @@ from planning_node import (FRAME_SAYS, add_frame, run_raycasting_loopy, observe_
                            generate_predefined_trajectory_vocabularies, REVERSE_SPEED,
                            REVERSE_CAREFUL_SPEED, REVERSE_CAREFUL_M,
                            ARRIVE_M, ARRIVE_TICKS, ARRIVE_TICK_S,
-                           generate_rotate_then_go, turn_go_speeds, ROTATE_DEG, ROTATE_THEN_GO_M,
+                           finish_turn_back, generate_rotate_then_go, turn_go_speeds, ROTATE_DEG, ROTATE_THEN_GO_M,
                            generate_route_rows, route_ahead, on_route_only, faces_route, within_route,
                            camera_of, Travel,
                            footprint_lattice, footprint_cells, PlanningNode, ROBOT_CONFIG,
@@ -1173,6 +1173,14 @@ def test_a_new_turn_costs_more_than_steering_unless_the_robot_turns_back():
     assert np.allclose(go(False, 30.0), 0.2)
     assert np.allclose(go(True, 30.0), [0.2, 0.2, 0.8])
     assert np.allclose(go(False, -120.0), 0.8)
+
+
+def test_a_turn_back_is_finished_while_it_is_clear_and_the_route_still_runs_that_way():
+    scores, heads = np.array([0.0, 1.0, 2.0]), np.radians([40.0, 5.0, 0.0])
+    assert finish_turn_back(scores, 2, 0.0, heads).tolist() == [np.inf, np.inf, 2.0]
+    assert finish_turn_back(scores, 2, np.pi, heads) is scores          # another goal, the other way
+    blocked = np.array([0.0, 1.0, np.inf])
+    assert finish_turn_back(blocked, 2, 0.0, heads) is blocked
 
 
 def test_and_the_top_speed_is_still_offered():

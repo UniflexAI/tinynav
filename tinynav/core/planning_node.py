@@ -1399,6 +1399,16 @@ def faces_route(scores, ends, start, offsets, arcs, is_turn, line, heads, travel
     return scores
 
 
+def finish_turn_back(scores, carry, to, heads):
+    """Strict follow, turning back: `scores` with every row closed but `carry`, what is left
+    of the turn, while it is clear. Driving on before it ends, the robot swings to the far
+    side of the route, as wide as speed / turn rate. `to` is the way it will travel then:
+    not kept once the route ahead (`heads`) runs nowhere within ROTATE_STEP of it."""
+    if not np.isfinite(scores[carry]) or np.abs(wrap_angle(to - heads)).min() >= ROTATE_STEP:
+        return scores
+    return np.where(np.arange(len(scores)) == carry, scores, np.inf)
+
+
 @njit(cache=True)
 def swings_past(trajectories, rows, line, limit, cam_x, cam_y, cam_z):
     """Per row, whether the camera comes further than `limit` from every point of `line`;
@@ -1867,6 +1877,7 @@ class PlanningNode(Node):
         self._last_vx = 0.0           # and the speed it was driven at
         self._last_yaw = 0.0  # its first step's world yaw rate
         self._turn_heading = None  # world heading the last choice turns to, if a turn row
+        self._turning_back = False  # that turn began over 90 deg off the route, in strict follow
         self._last_offset = None  # how far beside the route, if it was a row along it
 
         self.create_subscription(Odometry, '/control/target_pose', self.target_pose_callback, 10)
@@ -2633,6 +2644,8 @@ class PlanningNode(Node):
                     float(heading_of_pose7(trajectories[0, 0])), offsets, arcs, is_turn,
                     line, heads, self._travel.angle)
                 scores = on_route_only(scores, offsets, arcs, stand)
+                if self._turning_back and rem is not None and extra is None:
+                    scores = finish_turn_back(scores, carry, self._turn_heading + self._travel.angle, heads)
 
             def _end_heading_error(pose7, goal):
                 """|wrapped angle| between the pose's heading and the bearing from that
@@ -2697,6 +2710,9 @@ class PlanningNode(Node):
             self._last_yaw = float(yaws[sel])
             self._turn_heading = float(heading_of_pose7(trajectories[sel][-1])) if is_turn[sel] else None
             self._last_turn = bool(is_turn[sel])
+            facing = float(heading_of_pose7(trajectories[0, 0])) + self._travel.angle
+            self._turning_back = bool(strict and is_turn[sel] and (
+                self._turning_back or abs(wrap_angle(facing - heads[0])) > np.pi / 2))
             self._last_offset = float(offsets[sel]) if np.isfinite(offsets[sel]) else None
             sel_vx, sel_omega = float(params[sel][0]), float(yaws[sel])
             if times[sel, -1] > (len(times[sel]) - 1) * self._traj_dt + 1e-6:
