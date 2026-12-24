@@ -444,16 +444,28 @@ ROTATE_DEG = np.array([d for d in range(-165, 181, 15) if d != 0], dtype=np.floa
 #: How far apart they are (rad).
 ROTATE_STEP = float(np.deg2rad(np.diff(ROTATE_DEG).min()))
 #: How far a turn in place has to be able to drive afterwards for it to be offered, timed at
-#: the speed any row may ask: slower, and the robot drives off before it faces its route.
+#: turn_go_speeds' in strict follow, at the slowest speed else.
 ROTATE_THEN_GO_M = 0.5
 
 
+def turn_go_speeds(deltas, under_way, off_route, v_min, v_allow):
+    """Strict follow: what each turn in place drives on at (m/s). `v_allow` for the one
+    `under_way` (the last of `deltas`), and for all while the robot faces over 90 deg
+    `off_route` (rad): slower, a robot that turns back drives off before it faces its route.
+    `v_min` for the rest: at `v_allow` a turn is as quick as steering the same way while
+    driving on, and the robot stops to turn all the time."""
+    go = np.full(len(deltas), max(v_allow, v_min) if abs(off_route) > np.pi / 2 else v_min)
+    if under_way:
+        go[-1] = max(v_allow, v_min)
+    return go
+
+
 @njit(cache=True)
-def generate_rotate_then_go(init_p, init_q, deltas_rad, turn_rate, go_speed, go_m, dt, num_steps,
+def generate_rotate_then_go(init_p, init_q, deltas_rad, turn_rate, go_speeds, go_m, dt, num_steps,
                             travel=0.0):
     """Per delta: turn in place by it at `turn_rate`, then straight ahead `go_m` at
-    `go_speed`, then hold. Returns (trajectories, params, durations); params are
-    (go_speed, signed turn_rate) in the lattice's omega convention, durations the
+    its own of `go_speeds`, then hold. Returns (trajectories, params, durations); params are
+    (go speed, signed turn_rate) in the lattice's omega convention, durations the
     seconds the motion takes before the hold."""
     n = len(deltas_rad)
     trajectories = np.empty((n, num_steps, 7))
@@ -470,13 +482,13 @@ def generate_rotate_then_go(init_p, init_q, deltas_rad, turn_rate, go_speed, go_
                 advance(pose, -sign * step, 0.0, travel)
                 turned += step
             elif gone < go_m:
-                ds = min(go_speed * dt, go_m - gone)
+                ds = min(go_speeds[k] * dt, go_m - gone)
                 advance(pose, 0.0, ds, travel)
                 gone += ds
             trajectories[k, i] = pose
-        params[k, 0] = go_speed
+        params[k, 0] = go_speeds[k]
         params[k, 1] = sign * turn_rate
-        durations[k] = abs(d) / turn_rate + go_m / go_speed
+        durations[k] = abs(d) / turn_rate + go_m / go_speeds[k]
     return trajectories, params, durations
 
 
@@ -2330,12 +2342,14 @@ class PlanningNode(Node):
         ESDF_map = distance_transform_edt(~obstacle_mask).astype(np.float32) * self.resolution
         return climb_region, obstacle_mask, ESDF_map
 
-    def generate_trajectories(self, init_p, init_q, v_allow, line, heads, extra_turn=None):
+    def generate_trajectories(self, init_p, init_q, v_allow, line, heads, extra_turn=None,
+                              strict=False):
         """(trajectories, params, durations, is_turn, offsets): the lattice, the rows
         along the route (`line`, `heads`: route_ahead's), rotate-then-go and the reverse
         vocabulary, all held to the longest so they stack. `extra_turn` (rad) is one more
-        rotate-then-go delta, the last of the turn rows. `offsets` is how far beside the
-        route each row runs, nan for one that does not run along it."""
+        rotate-then-go delta, what is left of the turn under way, the last of the turn rows.
+        `offsets` is how far beside the route each row runs, nan for one that does not run
+        along it."""
         dt, w, travel = self._traj_dt, ROBOT_CONFIG.max_angular_vel, self._travel.angle
         lattice, lattice_params = generate_trajectory_library_3d(
             init_p=init_p, init_q=init_q,
@@ -2351,12 +2365,16 @@ class PlanningNode(Node):
         along, along_params = generate_route_rows(
             init_p, init_q, line, heads, ROUTE_OFFSETS, speeds, w, dt, lattice.shape[1],
             travel, self._reach_m, *cam)
-        go = max(v_allow, self._vx_min)
-        longest = np.pi / w + ROTATE_THEN_GO_M / go
+        deltas = np.append(np.deg2rad(ROTATE_DEG), [] if extra_turn is None else [extra_turn])
+        go = np.full(len(deltas), self._vx_min)
+        if strict:
+            here = float(heading_of_pose7(np.concatenate([init_p, init_q])))
+            go = turn_go_speeds(deltas, extra_turn is not None,
+                                wrap_angle(here + travel - heads[0]), self._vx_min, v_allow)
+        longest = np.pi / w + ROTATE_THEN_GO_M / self._vx_min
         turns, turn_params, turn_durations = generate_rotate_then_go(
-            init_p, init_q, np.append(np.deg2rad(ROTATE_DEG), [] if extra_turn is None else [extra_turn]), w, go, ROTATE_THEN_GO_M, dt,
+            init_p, init_q, deltas, w, go, ROTATE_THEN_GO_M, dt,
             int(np.ceil(longest / dt)) + 1, travel)
-        turn_params[:, 0] = self._vx_min        # what a tie goes by: a turn hardly moves
         vocab, vocab_params = generate_predefined_trajectory_vocabularies(init_p=init_p, init_q=init_q)
         rollout = (lattice.shape[1] - 1) * dt
         n = turns.shape[1]
@@ -2524,7 +2542,7 @@ class PlanningNode(Node):
             rem = None if self._turn_heading is None else turn_remainder(
                 init_q, self._turn_heading, ROBOT_CONFIG.max_angular_vel * self._traj_dt)
             trajectories, params, durations, is_turn, offsets = self.generate_trajectories(
-                init_p, init_q, v_allow, line, heads, rem)
+                init_p, init_q, v_allow, line, heads, rem, strict)
             along = np.isfinite(offsets)
             arcs = (params[:, 0] > 0.0) & ~is_turn & ~along
             if rem is not None:
@@ -2566,7 +2584,8 @@ class PlanningNode(Node):
              end_devs, end_goal_errs, end_goal_dxys, rooms) = self.score_trajectories(
                 trajectories, params, ESDF_map, path_dist_map, remaining_map, route_heading_map,
                 target, has_route)
-            asked = np.where(is_turn, max(v_allow, self._vx_min), params[:, 0])
+            asked = params[:, 0].copy()
+            params[is_turn, 0] = self._vx_min    # what a tie goes by: a turn hardly moves
             if extra is not None:
                 asked[-1] = 0.0                      # the stall's own row runs as built
             cam = ROBOT_CONFIG.cam_offset_3d.astype(float)

@@ -18,7 +18,7 @@ from planning_node import (FRAME_SAYS, add_frame, run_raycasting_loopy, observe_
                            generate_predefined_trajectory_vocabularies, REVERSE_SPEED,
                            REVERSE_CAREFUL_SPEED, REVERSE_CAREFUL_M,
                            ARRIVE_M, ARRIVE_TICKS, ARRIVE_TICK_S,
-                           generate_rotate_then_go, ROTATE_DEG, ROTATE_THEN_GO_M,
+                           generate_rotate_then_go, turn_go_speeds, ROTATE_DEG, ROTATE_THEN_GO_M,
                            generate_route_rows, route_ahead, on_route_only, faces_route, within_route,
                            camera_of, Travel,
                            footprint_lattice, footprint_cells, PlanningNode, ROBOT_CONFIG,
@@ -1098,7 +1098,7 @@ def test_strict_follow_turns_onto_the_route_without_swinging_wide():
     rows, _ = generate_route_rows(pose[:3], pose[3:], line, np.zeros(60), np.array([0.0]),
                                   np.array([0.2, 1.0]), w, 0.1, 80, 0.0, 2.4, *_CAM)
     turns, _, _ = generate_rotate_then_go(pose[:3], pose[3:], np.radians([90.0, -90.0]), w,
-                                          0.2, 0.5, 0.1, 80)
+                                          np.full(2, 0.2), 0.5, 0.1, 80)
     trajectories = np.concatenate([rows, turns])
     ends = np.degrees([heading_of_pose7(t[-1]) for t in turns])
     onto = 2 + int(np.argmin(np.abs(ends)))
@@ -1156,7 +1156,8 @@ def test_a_turn_a_reverse_and_a_jump_do_not_teach_it(tmp_path):
 
 def test_every_turn_in_place_drives_on_after_it():
     trajs, params, durations = generate_rotate_then_go(
-        np.zeros(3), _LEVEL_Q, np.deg2rad(ROTATE_DEG), 0.75, 0.2, ROTATE_THEN_GO_M, 0.1, 70)
+        np.zeros(3), _LEVEL_Q, np.deg2rad(ROTATE_DEG), 0.75, np.full(len(ROTATE_DEG), 0.2),
+        ROTATE_THEN_GO_M, 0.1, 70)
     start = heading_of_pose7(np.concatenate([np.zeros(3), _LEVEL_Q]))
     for traj, dur, deg in zip(trajs, durations, ROTATE_DEG):
         assert abs(np.linalg.norm(traj[-1, :2]) - ROTATE_THEN_GO_M) < 1e-6
@@ -1165,19 +1166,13 @@ def test_every_turn_in_place_drives_on_after_it():
         assert dur <= 69 * 0.1
 
 
-def test_a_turn_in_place_is_timed_at_the_speed_it_drives_on_at():
-    """Timed at the slowest speed, every turn in place costs seconds it does not take, and
-    the robot drives off before it faces its route."""
-    node = types.SimpleNamespace(_traj_dt=0.1, _vx_min=0.2, _reach_m=2.4,
-                                 _travel=types.SimpleNamespace(angle=0.0))
-    line = np.stack([np.arange(0.0, 3.0, 0.05), np.zeros(60)], axis=1)
-    pose = _pose_facing(0.0, 0.0, np.pi)
-    def turning(v_allow):
-        _, _, durations, is_turn, _ = PlanningNode.generate_trajectories(
-            node, pose[:3], pose[3:], v_allow, line, np.zeros(60))
-        return durations[is_turn]
-    saved = turning(0.2) - turning(1.0)
-    assert np.allclose(saved, ROTATE_THEN_GO_M / 0.2 - ROTATE_THEN_GO_M / 1.0, atol=0.11), saved
+def test_a_new_turn_costs_more_than_steering_unless_the_robot_turns_back():
+    """Timed at the speed the robot may drive, a new turn in place is as quick as steering, and
+    the robot stops to turn all the time; timed slower, one that turns back drives off sideways."""
+    go = lambda under_way, off: turn_go_speeds(np.deg2rad([-15.0, 90.0, 40.0]), under_way, np.deg2rad(off), 0.2, 0.8)
+    assert np.allclose(go(False, 30.0), 0.2)
+    assert np.allclose(go(True, 30.0), [0.2, 0.2, 0.8])
+    assert np.allclose(go(False, -120.0), 0.8)
 
 
 def test_and_the_top_speed_is_still_offered():
@@ -1332,11 +1327,11 @@ def test_a_turn_in_place_carries_as_its_remainder():
     """A 45 deg turn, 3 steps in: the remainder, as a delta, turns the rest of the
     way to the same heading."""
     d = np.deg2rad(45.0)
-    traj, _, _ = generate_rotate_then_go(np.zeros(3), _LEVEL_Q, np.array([d]), 0.75, 0.2, 0.5, 0.1, 60)
+    traj, _, _ = generate_rotate_then_go(np.zeros(3), _LEVEL_Q, np.array([d]), 0.75, np.array([0.2]), 0.5, 0.1, 60)
     goal = heading_of_pose7(traj[0, -1])
     rem = turn_remainder(traj[0, 2, 3:], goal, 0.075)
     assert np.isclose(abs(rem), d - 3 * 0.075, atol=1e-6)
-    rest, _, _ = generate_rotate_then_go(np.zeros(3), traj[0, 2, 3:], np.array([rem]), 0.75, 0.2, 0.5, 0.1, 60)
+    rest, _, _ = generate_rotate_then_go(np.zeros(3), traj[0, 2, 3:], np.array([rem]), 0.75, np.array([0.2]), 0.5, 0.1, 60)
     assert np.isclose(angle_between(heading_of_pose7(rest[0, -1]), goal), 0.0, atol=1e-6)
     assert turn_remainder(traj[0, -1, 3:], goal, 0.075) is None
 
