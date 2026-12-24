@@ -165,7 +165,8 @@ def build_obstacle_map(occupancy_grid, origin, resolution, robot_z, config=None,
 
     obstacle = np.zeros((h, w), dtype=bool)
     if np.any(z_mask):
-        band_occ = occupancy_grid[:, :, z_mask] > config.occ_threshold
+        band = occupancy_grid[:, :, z_mask]
+        band_occ = band > config.occ_threshold
         has_occ = np.any(band_occ, axis=2)
         n_z = band_occ.shape[2]
         z_rel_band = z_rel[z_mask]
@@ -181,18 +182,21 @@ def build_obstacle_map(occupancy_grid, origin, resolution, robot_z, config=None,
         span_ok = np.where(near_ground,
                            z_span >= config.min_wall_span_m,
                            z_span >= resolution)
-        obstacle = has_occ & span_ok
+        obstacle = stands = has_occ & span_ok
         if config.step_height_m > 0:
             # What tops out under the step height is floor the robot walks over.
             top_over_floor = (z_rel_band[np.clip(occ_high, 0, n_z - 1).astype(np.int64)]
                               - config.robot_z_bottom + FLOOR_CLEARANCE_M)
             obstacle = obstacle & (top_over_floor >= config.step_height_m)
         if climb_region is not None:
-            # Above the cell's own lowest voxel, or the floor when it reaches the band's
-            # bottom; an empty cell's span is negative.
+            # The ground is under everything seen in the cell, empty space too: nothing is
+            # seen under a tread, the floor is seen under a railing's board. Where that
+            # reaches the band's bottom it is the floor's.
+            low = (np.abs(band) > config.occ_threshold).argmax(axis=2)
             top = z_rel_band[np.clip(occ_high, 0, n_z - 1).astype(np.int64)]
-            rise = np.where(occ_low == 0, top - config.robot_z_bottom + FLOOR_CLEARANCE_M, z_span)
-            obstacle = np.where(climb_region, rise >= step_m, obstacle)
+            rise = np.where(low == 0, top - config.robot_z_bottom + FLOOR_CLEARANCE_M,
+                            (occ_high - low) * resolution)
+            obstacle = np.where(climb_region, stands & (rise >= step_m), obstacle)
 
     if config.dilation_cells > 0 and np.any(obstacle):
         obstacle = binary_dilation(obstacle, iterations=config.dilation_cells)
