@@ -1504,7 +1504,7 @@ def test_at_0_8_the_front_clearance_is_from_the_scaled_face(monkeypatch):
     assert _front_clearance(beside) > 1.0, 'the corridor is still the body width'
 
 
-def _predicted_clearance(level, hit):
+def _predicted_clearance(level, hit, climb=False):
     """The shipped `_predicted_front_clearance` beside `_front_obstacle_dist`, for a robot
     at the origin facing +x, a column 0.72 m ahead at `level` after `hit` this frame.
     Returns (seen, predicted, the column's distance from the collision front)."""
@@ -1528,13 +1528,16 @@ def _predicted_clearance(level, hit):
     T[:3, :3] = np.array([[0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
     mask = build_obstacle_map(node.occupancy_grid, node.origin, node.resolution, 0.0, cfg)
     seen = node._front_obstacle_dist(T, mask, max_dist=1.0)
-    return seen, node._predicted_front_clearance(T, None, seen), 0.72 - node._collision_fp[0]
+    region = np.zeros(mask.shape, bool) if climb else None
+    return seen, node._predicted_front_clearance(T, region, seen), 0.72 - node._collision_fp[0]
 
 
-def test_a_second_hit_on_a_seen_free_column_slows_before_it_is_an_obstacle():
-    seen, predicted, gap = _predicted_clearance(0.0, 0.1)    # -0.2, then two hits
-    assert seen > 1.0 and abs(predicted - gap) <= 0.05
-    seen, predicted, _ = _predicted_clearance(-0.1, 0.1)   # the first hit: two to go
+def test_the_first_hit_on_a_seen_free_column_slows_before_it_is_an_obstacle():
+    first, second = -0.1, 0.0   # what a column seen free (-0.2) reads after its hits
+    for level, climb in ((first, False), (second, False), (second, True)):
+        seen, predicted, gap = _predicted_clearance(level, 0.1, climb)
+        assert seen > 1.0 and abs(predicted - gap) <= 0.05
+    seen, predicted, _ = _predicted_clearance(first, 0.1, climb=True)
     assert seen > 1.0 and predicted == seen
 
 

@@ -2239,10 +2239,11 @@ class PlanningNode(Node):
         return max_dist + 1.0
 
     def _predicted_front_clearance(self, T, climb_region, front_clearance):
-        """Forward clearance on the grid as it will be if this frame's hits repeat once:
-        a voxel seen free reads occupied on its third hit, and this lets the speed
-        schedule slow on the second. Only the scanned corridor is rebuilt; with no voxel
-        there crossing the threshold it is `front_clearance` itself."""
+        """Forward clearance on the grid as it will be if this frame's hits repeat twice: a
+        voxel seen free reads occupied on its third hit, and this lets the speed schedule
+        slow on the first. By stairs or a ramp once, so on the second: a step's edge comes and
+        goes there. Only the scanned corridor is rebuilt; with no voxel there crossing the
+        threshold it is `front_clearance` itself."""
         hits = self._last_hits
         if hits is None:
             return front_clearance
@@ -2259,7 +2260,9 @@ class PlanningNode(Node):
             return front_clearance
         window = (slice(lo[0], hi[0]), slice(lo[1], hi[1]))
         now = self.occupancy_grid[window]
-        then = np.clip(now * GRID_DECAY + hits[window], GRID_FREE_FLOOR, GRID_CEIL)
+        then = now
+        for _ in range(2 if climb_region is None else 1):
+            then = np.clip(then * GRID_DECAY + hits[window], GRID_FREE_FLOOR, GRID_CEIL)
         thr = self.obstacle_config.occ_threshold
         if not np.any((now <= thr) & (then > thr)):
             return front_clearance
