@@ -1,0 +1,114 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><title>TinyNav · Go2 实时视野</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:radial-gradient(ellipse at 45% 33%,#1b2931,#090f14 68%);color:#eef4f7;font:14px system-ui,-apple-system,sans-serif;--dim:#99acba;--sea:#73e3c3;font-variant-numeric:tabular-nums}
+header,.row,nav,.stats,.legend,.brand,footer{display:flex;align-items:center;justify-content:space-between;gap:10px}
+header{height:62px;padding:0 3vw;border-bottom:1px solid #ffffff10;background:#0b1219aa}.brand{font-size:16px;font-weight:680}.brand svg{width:26px}.brand span,small,footer{font-size:12px;color:var(--dim);font-weight:450}
+#state{color:#ffcd85}#state.on{color:var(--sea)}main{display:grid;grid-template-columns:auto minmax(270px,338px);gap:18px;width:fit-content;margin:16px auto}
+section,aside{min-width:0}.scene{position:relative;border-radius:19px;overflow:hidden;background:#131e25;border:1px solid #ffffff16;width:min(51vw,48dvh);aspect-ratio:9/16}
+canvas{width:100%;display:block}#view{height:100%}.hud{position:absolute;inset:0 0 auto;padding:16px;background:linear-gradient(#060d14b8,transparent);font-size:12px;color:#fff;display:flex;justify-content:space-between;pointer-events:none}
+#mask{position:absolute;inset:0;display:grid;place-content:center;background:#0a1219ca;text-align:center;padding:20px;backdrop-filter:blur(10px);font-weight:600}#mask[hidden]{display:none}
+nav{border-radius:12px;background:#080f16;padding:4px;gap:3px}button{font:inherit;font-size:13px;font-weight:550;border:none;background:transparent;color:#99acba;cursor:pointer;padding:9px;border-radius:9px;white-space:nowrap;flex:1}button.active{background:#263c43;color:#a3ffe2}button:hover{color:white}
+aside{display:flex;flex-direction:column;gap:12px}.card{border:1px solid #ffffff14;border-radius:17px;padding:16px;background:#121d25}.card b{font-size:14px;font-weight:600}
+#map{max-width:min(32dvh,285px);margin:6px auto;cursor:zoom-in}.legend{font-size:11px;color:#b4c5cf}.legend i{display:inline-block;width:7px;height:7px;margin-right:4px;border-radius:2px}.stats{margin:15px 0}.stats strong{font-size:22px;display:block;font-weight:550;margin-bottom:2px}.meter .row{border-top:1px solid #ffffff10;padding-top:8px;margin-top:8px;color:#bbcad2;font-size:12px}.meter .row span{color:#f3f8fb}footer{line-height:1.7;padding:0 5px}
+.full .scene{position:fixed;z-index:4;inset:0;margin:auto;width:min(100vw,56.25dvh);box-shadow:0 0 0 100vmax #05090e;cursor:zoom-out}
+.big #map{position:fixed;z-index:6;inset:0;margin:auto;width:min(95vw,90dvh);max-width:none;background:#121d25;box-shadow:0 0 0 100vmax #05090eee;cursor:zoom-out}
+@media(max-width:690px){header{height:48px}.brand{font-size:14px}.brand span{display:none}main{display:flex;flex-direction:column;width:min(96vw,51dvh);gap:8px;margin:7px auto}.scene{width:100%}aside{gap:8px}nav{order:-1}.mapcard{position:relative}#map{max-width:100%}body:not(.big) .mini{position:absolute;right:2%;bottom:2%;width:31%;border-radius:12px;background:#0c161ee8;border:1px solid #ffffff22;cursor:pointer}.stats strong{font-size:20px}footer{padding-bottom:20px}}@media(min-width:691px){.mini{display:none}}
+</style>
+<header><div class="brand"><svg viewBox="0 0 32 32" fill="none" stroke="#73e3c3" stroke-width="2.3"><path d="m16 3 13 23-13-6-13 6Z"/><path d="M16 11v9"/></svg>TinyNav <span> / </span> Go2 <span>V8.1</span></div><div id="state">● 正在连接</div></header>
+<main><section class="scene"><canvas id="view" width="576" height="1024"></canvas><div class="hud"><span>正后方 · Go2</span><span id="source"></span></div><canvas class="mini" id="mini" width="320" height="320"></canvas><div id="mask">等待实时画面</div></section>
+<aside><nav><button class="active" id="natural">半写实</button><button id="original">原效果</button><button id="hold">暂停</button><button id="zoom">放大</button></nav>
+<div class="card mapcard"><div class="row"><b>局部俯视图</b><small>前方 ↑　9.5 cm / 格</small></div><canvas id="map" width="576" height="576"></canvas><div class="legend"><span><i style="background:#63dbc0"></i>低风险候选</span><span><i style="background:#efb75e"></i>待确认</span><span><i style="background:#fc796c"></i>障碍</span><span><i style="background:#34434f"></i>未知</span></div></div>
+<div class="card meter"><div class="row" style="border:0;margin:0;padding:0"><b>实时性能</b><small>Orin Nano · MAXN</small></div>
+<div class="stats"><div><strong id="fps">—</strong><small>出图 FPS</small></div><div><strong id="ms">—</strong><small>出图 ms</small></div><div><strong id="lag">—</strong><small>深度差 ms</small></div></div>
+<div class="row">视觉里程计<span id="vo">—</span></div><div class="row">规划栅格<span id="grid">—</span></div><div class="row">轨迹发布<span id="path">—</span></div></div>
+<footer>只读预览 · 控制输出已隔离<br>画面含推算区域，俯视图不用于控制。半写实色调为示意，Go2 步态未与关节同步。</footer></aside></main>
+<script>
+const $=id=>document.getElementById(id),view=$('view'),ctx=view.getContext('2d'),tmp=document.createElement('canvas')
+tmp.width=288;tmp.height=512
+const c=tmp.getContext('2d',{willReadFrequently:true}),dog=new Image()
+dog.src='/go2/go2.png'
+let natural=true,paused=false,current=null,key=0,last=0,phase=0,hist=null
+const lut=Array.from({length:256},(_,i)=>{
+ let t=Math.max(0,Math.min(1,(i-14)/218)),l=12+228*(.62*t+.38*t*t*(3-2*t)),cool=(1-t)**2,light=t**1.6
+ return [l-5*cool+14*light,l+5*cool+5*light,l+14*cool-9*light]
+})
+function grade(frame){
+ c.drawImage(frame.clean,0,0)
+ let out=c.getImageData(0,0,288,512),p=out.data
+ c.filter='blur(1.65px)';c.drawImage(frame.clean,0,0);c.filter='none'
+ let blur=c.getImageData(0,0,288,512).data
+ c.drawImage(frame.img,0,0)
+ let color=c.getImageData(0,0,288,512).data
+ for(let j=0,i=0;j<512;j++){
+  let ground=Math.min(1,Math.max(0,(j-205)/170))
+  for(let x=0;x<288;x++,i+=4){
+   let tone=lut[p[i]],detail=Math.min(16,Math.max(-16,(p[i]-blur[i])*.79))
+   let e=1-.088*((x-144)/144)**2-.06*((j-220)/292)**2
+   let hint=Math.min(1,Math.max(0,(color[i+1]-color[i]-9)/46)),object=Math.min(1,Math.max(0,(color[i]-color[i+2]-29)/115))
+   let r=(tone[0]+detail+3*ground)*e,g=(tone[1]+detail+ground)*e,b=(tone[2]+detail-3*ground)*e
+   p[i]=r+hint*(65-r)*.25+object*(255-r)*.76
+   p[i+1]=g+hint*(210-g)*.25+object*(174-g)*.76
+   p[i+2]=b+hint*(182-b)*.25+object*(66-b)*.76
+  }
+ }
+ c.putImageData(out,0,0);return tmp
+}
+function map(frame){
+ const m=$('map').getContext('2d'),r=atob(frame.risk),pal=['#1b2934','#63dbc0','#efb75e','#fc796c']
+ m.fillStyle=pal[0];m.fillRect(0,0,576,576)
+ for(let i=0;i<r.length;i++){let n=r.charCodeAt(i);if(n){m.fillStyle=pal[n];m.fillRect(i%96*6,(i/96|0)*6,6,6)}}
+ m.strokeStyle='#d8f3ff1c';m.lineWidth=1
+ for(let i=-7;i<8;i++){m.beginPath();m.moveTo(288+i*63.16,0);m.lineTo(288+i*63.16,576);m.moveTo(0,456+i*63.16);m.lineTo(576,456+i*63.16);m.stroke()}
+ m.strokeStyle='#b4dcf452';m.lineWidth=1.6;m.font='21px system-ui';m.fillStyle='#deefff'
+ for(let d of [1,3,5,7]){m.beginPath();m.arc(288,456,d*6/.095,0,7);m.stroke();m.fillText(d+'m',301,478-d*6/.095)}
+ m.beginPath();m.moveTo(288,429);m.lineTo(307,475);m.lineTo(288,467);m.lineTo(269,475);m.closePath();m.fill();m.strokeStyle='#071219';m.lineWidth=4;m.stroke()
+ $('mini').getContext('2d').drawImage($('map'),0,0,320,320)
+}
+function paint(){
+ if(!current)return
+ const f=current
+ ctx.imageSmoothingQuality='high';ctx.drawImage(natural?grade(f):f.img,0,0,576,1024)
+ if(dog.naturalWidth){
+  ctx.save();ctx.translate(288,821);ctx.scale(1,.32)
+  let shadow=ctx.createRadialGradient(0,0,7,0,0,116);shadow.addColorStop(0,'#0710179c');shadow.addColorStop(1,'#040b1000')
+  ctx.fillStyle=shadow;ctx.fillRect(-116,-116,232,232);ctx.restore()
+  ctx.filter=natural?'brightness(.91) contrast(1.15) saturate(.7) drop-shadow(2px 5px 5px #08121a55)':'none'
+  ctx.drawImage(dog,(f.moving?phase%6:0)*288,0,288,512,0,0,576,1024);ctx.filter='none'
+ }
+ ctx.save();ctx.beginPath();ctx.roundRect(16,753,130,254,10);ctx.clip();ctx.fillStyle='#0c131aed';ctx.fillRect(16,753,130,254);ctx.drawImage(f.cam,19,756,124,220);ctx.fillStyle='#fff';ctx.font='18px system-ui';ctx.fillText('单目输入',41,998);ctx.restore()
+ map(f)
+ $('fps').textContent=f.fps.toFixed(2);$('ms').textContent=f.ms;$('lag').textContent=f.lag
+ $('source').textContent=(f.kind==='pair'?'当前双目补深':'共享深度')+(f.ok?'':' · 重建中')
+}
+function state(label,valid=false){
+ $('state').classList.toggle('on',valid);$('state').textContent='● '+label
+ $('mask').hidden=valid||paused
+ if(!valid&&!paused){$('mask').textContent=label;$('source').textContent='';for(let id of ['fps','ms','lag'])$(id).textContent='—'
+ for(let id of ['map','mini'])$(id).getContext('2d').clearRect(0,0,576,576)}
+}
+function image(s){let i=new Image();i.src='data:image/jpeg;base64,'+s;return i.decode().then(()=>i)}
+async function next(){
+ let retry=40
+ try{
+  if(paused||document.hidden){retry=250;return}
+  let res=await fetch('/frame?'+key,{cache:'no-store',signal:AbortSignal.timeout(3200)})
+  if(!res.ok)throw Error()
+  const {frame:f,hz,state:label}=await res.json()
+  if(paused)return
+  for(let [id,i] of [['vo',0],['grid',3],['path',4]])$(id).textContent=hz?hz[i].toFixed(1)+' Hz':'—'
+  if(!f){state(label==='在线'?'正在恢复画面':label);retry=300;return}
+  if(key===f.id)return
+  ;[f.img,f.cam,f.clean]=await Promise.all([image(f.img),image(f.cam),image(f.clean)])
+  if(paused)return
+  key=f.id;current=f;phase++;last=performance.now();paint();state('实时 · 只读',true);retry=0
+ }catch(e){if(!paused){state('连接中断 · 正在重试');retry=900}}
+ finally{setTimeout(next,retry)}
+}
+setInterval(()=>{if(last&&!paused&&performance.now()-last>1600)state('画面超时 · 等待数据')},450)
+$('natural').onclick=$('original').onclick=e=>{natural=e.target.id==='natural';$('natural').classList.toggle('active',natural);$('original').classList.toggle('active',!natural);if(paused||performance.now()-last<1600)paint()}
+$('hold').onclick=()=>{if(!paused&&(!current||!$('mask').hidden))return;paused=!paused;$('hold').textContent=paused?'继续':'暂停';$('hold').classList.toggle('active',paused);if(paused)state('已暂停 · 非实时');else state('恢复实时画面')}
+$('view').onclick=$('zoom').onclick=()=>document.body.classList.toggle('full')
+$('mini').onclick=$('map').onclick=()=>document.body.classList.toggle('big')
+document.onkeydown=e=>{if(e.key==='Escape')document.body.classList.remove('big','full')}
+next()
+</script></body></html>
