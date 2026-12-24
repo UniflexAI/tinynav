@@ -44,6 +44,7 @@ class CmdVelControlNode(Node):
         self.path_stale_slow_factor = 3.5
         self.path_stale_stop_factor = 5.0
         self.max_linear_acc = self.robot.max_linear_acc  # m/s^2, per model (RobotConfig)
+        self.max_linear_brake = self.robot.max_linear_brake
         self.max_angular_acc = 0.8  # rad/s^2
         self.max_angular_speed = self.robot.max_angular_vel  # rad/s
         self.max_forward_speed = self.robot.max_linear_vel  # m/s
@@ -142,9 +143,6 @@ class CmdVelControlNode(Node):
             return float(np.sign(requested) * min_exec)
         return 0.0
 
-    def _clamp_step(self, target: float, current: float, max_delta: float) -> float:
-        return float(np.clip(target - current, -max_delta, max_delta) + current)
-
     def _heading(self) -> float:
         """The robot's heading in odom: the camera's +z (forward) on the ground plane."""
         q = self.pose.pose.pose.orientation
@@ -233,10 +231,10 @@ class CmdVelControlNode(Node):
             return
 
         # Forward/turning commands still get acceleration limiting and robot minimum-speed locks.
-        max_dv = self.max_linear_acc * dt
         # If we just left reverse mode, do not let acceleration limiting leak another reverse command.
-        prev_linear_x = 0.0 if self.prev_cmd.linear.x < 0.0 else self.prev_cmd.linear.x
-        out.linear.x = self._clamp_step(target_cmd.linear.x, prev_linear_x, max_dv)
+        prev_linear_x = max(self.prev_cmd.linear.x, 0.0)
+        out.linear.x = float(np.clip(target_cmd.linear.x, prev_linear_x - self.max_linear_brake * dt,
+                                     prev_linear_x + self.max_linear_acc * dt))
         # Do not acceleration-limit yaw. The planner/control layer already decides the turn rate,
         # and forced rotate-in-place should take effect immediately.
         out.angular.z = float(np.clip(target_cmd.angular.z, -self.max_angular_speed, self.max_angular_speed))

@@ -34,6 +34,7 @@ from geometry_msgs.msg import PoseStamped, Twist
 from nav_msgs.msg import Odometry, Path
 from scipy.spatial.transform import Rotation as R
 
+from tinynav.core import robot_specs
 from tinynav.platforms import cmd_vel_control
 from tinynav.platforms.cmd_vel_control import CmdVelControlNode
 
@@ -347,6 +348,22 @@ class DeadbandTest(_NodeCase):
             # Inside the band, request below the engage threshold: this is a stop.
             self.assertEqual(snap(0.01, engage * 0.9, min_exec, engage), 0.0)
 
+
+
+class BrakeTest(_NodeCase):
+    """Someone steps in front of the robot: what the planner asks for then is not ramped to."""
+
+    def _after_a_stop(self, brake):
+        self.node.max_linear_brake = brake
+        self._drive(self._asking(1.0, 0.0), ticks=30)
+        return self._drive(self._asking(0.0, 0.0))[0].linear.x
+
+    def test_a_quadruped_is_told_to_stop_at_once(self):
+        self.assertEqual(self._after_a_stop(robot_specs.B2_CONFIG.max_linear_brake), 0.0)
+
+    def test_a_humanoid_is_let_down_as_it_is_brought_up(self):
+        self.assertAlmostEqual(self._after_a_stop(robot_specs.G1_CONFIG.max_linear_brake),
+                               1.0 - robot_specs.G1_CONFIG.max_linear_acc * _DT, places=2)
 
 
 class ReverseSpeedTest(_NodeCase):

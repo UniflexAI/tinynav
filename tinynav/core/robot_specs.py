@@ -101,10 +101,14 @@ class RobotConfig:
     #: (planning_node's `vx_max`; pilot's nav_node.driver reads it too), m/s. At most
     #: max_linear_vel.
     open_linear_vel: float = 0.6
-    #: The cap on how fast cmd_vel_control ramps the linear speed (m/s^2), starting
-    #: and stopping alike. Per model: a humanoid pitches over on a ramp a quadruped
-    #: takes in its stride.
+    #: The cap on how fast cmd_vel_control raises the linear speed, and what planning
+    #: counts on to slow down in time (m/s^2). Per model: a humanoid pitches over on a
+    #: ramp a quadruped takes in its stride.
     max_linear_acc: float = 0.6
+    #: The cap on how fast cmd_vel_control lowers it (m/s^2). None on a quadruped: what
+    #: planning asks for goes out at once, a stop included, and the chassis brakes as hard
+    #: as it can (pilot's docs/obstacle-latency.md, "The brakes").
+    max_linear_brake: float = float('inf')
     #: The slowest turn in place, where the gait needs more than min_angular_vel to
     #: take a step at all (`FREE_GAIT_FLOORS`); 0 is no floor beyond it.
     min_spin_vel: float = 0.0
@@ -332,7 +336,7 @@ G1_CONFIG = RobotConfig(
     min_linear_vel=0.2, min_angular_vel=0.3,
     # Half the default ramp, against falls: a g1 (8038) has run 0.3 since 2026-10-21,
     # when 0.6 was halved there as a fall mitigation.
-    max_linear_acc=0.3,
+    max_linear_acc=0.3, max_linear_brake=0.3,
     # Faster than the default 0.6 m/s and 0.75 rad/s (8038, 2026-11-24). On the 0.3
     # ramp above, 0.8 m/s brakes to vx_min in ~1.0 m, inside planning's clear_open_m.
     open_linear_vel=0.8, max_angular_vel=1.0,
