@@ -746,11 +746,11 @@ def test_the_report_names_where_the_hits_are():
     assert PlanningNode._hits_report([], n) == 'body_hits=0/%d' % n
 
 
-def _plan_frame_src():
+def _send_path_src():
     src = open(os.path.join(os.path.dirname(__file__), '..', 'tinynav', 'core',
                             'planning_node.py')).read()
     return next(n for n in ast.walk(ast.parse(src)) if isinstance(n, ast.FunctionDef)
-                and n.name == '_plan_frame')
+                and n.name == '_send_path')
 
 
 def test_the_all_collision_branch_publishes_nothing():
@@ -758,7 +758,7 @@ def test_the_all_collision_branch_publishes_nothing():
     is already on an obstacle cell and every trajectory is inf whichever way it
     points. There is no direction in the scores, so an escape there would be
     blind -- and a reverse row published from it was dead code."""
-    fn = _plan_frame_src()
+    fn = _send_path_src()
     allcoll = next(n for n in ast.walk(fn) if isinstance(n, ast.If)
                    and isinstance(n.test, ast.Call)
                    and getattr(n.test.func, 'id', None) == 'all')

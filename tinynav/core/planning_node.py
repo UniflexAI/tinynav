@@ -2424,7 +2424,7 @@ class PlanningNode(Node):
         self._step_ms = {'wait': round((time.time() - stamp) * 1e3, 1)}
         if idle is not None:
             self._step_ms['idle'] = idle
-        self._step_t0 = start
+        cpu = time.thread_time()
         with self._timed('preprocess'):
             depth = mask_self(self.bridge.imgmsg_to_cv2(depth_msg, desired_encoding='32FC1'),
                               self.obstacle_config)
@@ -2438,6 +2438,10 @@ class PlanningNode(Node):
         with self._timed('obstacle map'):
             climb_region, obstacle_mask, ESDF_map = self.build_obstacle_and_esdf(T)
 
+        gate = self._send_path(depth_msg, odom_msg, stamp, T, climb_region, obstacle_mask,
+                               ESDF_map, start, cpu)
+
+        # After the path: nothing that drives reads the grid.
         with self._timed('vis'):
             self.publish_obstacle_mask(obstacle_mask, depth_msg.header.stamp)
             if self.occupancy_3d_pub.get_subscription_count() > 0:
@@ -2445,6 +2449,16 @@ class PlanningNode(Node):
                 self.occupancy_3d_pub.publish(self.bridge.cv2_to_imgmsg(
                     self.occupancy_grid.astype(np.float32), header=depth_msg.header))
 
+        # Last, so that `ms` has every step.
+        if gate is not None:
+            self.gate_pub.publish(String(data=json.dumps({**gate, 'ms': {
+                **self._step_ms, 'step': round((time.perf_counter() - start) * 1e3, 1)}})))
+
+    def _send_path(self, depth_msg, odom_msg, stamp, T, climb_region, obstacle_mask, ESDF_map,
+                   start, cpu):
+        """Choose the frame's path on its grid and publish it. Returns what /planning/gate
+        says of the choice, None when nothing was published. `start` and `cpu`: the frame's
+        beginning on the wall clock and on this thread's own."""
         with self._timed('front'):
             init_p = self.camera_to_robot_center(T)
             init_q = np.array([odom_msg.pose.pose.orientation.x, odom_msg.pose.pose.orientation.y, odom_msg.pose.pose.orientation.z, odom_msg.pose.pose.orientation.w])
@@ -2671,6 +2685,9 @@ class PlanningNode(Node):
                                   / (n * self._traj_dt))
             self._last_vx = sel_vx
             self.publish_selected_path(trajectories, [sel], depth_msg.header)
+            # path_cpu short of path is what the frame waited for a processor.
+            self._step_ms['path'] = round((time.perf_counter() - start) * 1e3, 1)
+            self._step_ms['path_cpu'] = round((time.thread_time() - cpu) * 1e3, 1)
 
             # `fwd_ok` is what tells the two standstills apart: 0 means blocked,
             # anything else means stuck by cost with somewhere to go.
@@ -2689,7 +2706,7 @@ class PlanningNode(Node):
             # `turn_ok` is the one the log line could not answer: how many vx=0 rows
             # were collision-free when the gate banned every non-reverse row.
             _finite = [i for i in range(len(trajectories)) if scores[i] != float('inf')]
-            self.gate_pub.publish(String(data=json.dumps({
+            return {
                 'should_reverse': bool(should_reverse),
                 'stalled': bool(stall),
                 'stall': stall,
@@ -2708,9 +2725,7 @@ class PlanningNode(Node):
                 'travel': round(float(np.rad2deg(self._travel.angle)), 2),
                 'floor_pitch': None if self._floor is None else round(self._floor[0], 1),
                 'floor_h': None if self._floor is None else round(self._floor[1], 3),
-                'ms': {**self._step_ms,
-                       'step': round((time.perf_counter() - self._step_t0) * 1e3, 1)},
-            })))
+            }
 
 
 def main(args=None):
