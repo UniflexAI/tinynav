@@ -10,6 +10,7 @@ from early import Snapshot
 from motion import Causal
 import server
 from finish82 import compose
+from finish83 import compose as stylize
 
 clock = time.monotonic
 lock = threading.Condition()
@@ -74,20 +75,17 @@ def stereo(l, r):
     return cv2.resize(z, (360, 640), interpolation=0)
 
 
-def jpg(a):
-    return base64.b64encode(cv2.imencode(".jpg", a, [1, 90])[1]).decode()
-
-
 def output(model, source, key, ds, data, kind):
     arrived, m = source
     model.shared = data
     rgb = model.step(cv2.cvtColor(model.recent[0], cv2.COLOR_GRAY2BGR))
     risk = np.ascontiguousarray(model.snapshot["risk"][::-1], dtype="uint8")
-    small = jpg(cv2.resize(mono(m)[:, 92:452], (144, 256)))
-    normal = jpg(cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
-    clean = jpg(cv2.cvtColor(model.clean, cv2.COLOR_RGB2GRAY))
+    small = cv2.resize(mono(m)[:, 92:452], (144, 256))
+    normal = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+    clean = cv2.cvtColor(model.clean, cv2.COLOR_RGB2GRAY)
     start = clock()
-    shaded = jpg(compose(model))
+    shaded = compose(model)
+    art = stylize(model, key)
     now = clock()
     times.append(now)
     speed = (
@@ -98,10 +96,7 @@ def output(model, source, key, ds, data, kind):
     return dict(
         id=time.monotonic_ns() // 1000,
         ts=now,
-        cam=small,
-        img=normal,
-        clean=clean,
-        shaded=shaded,
+        images=(small, normal, clean, shaded, art),
         styleMs=round(1000 * (now - start), 2),
         people=len(model.mapper.visible),
         # Inverse depth in follow-distance units for client-only orbit.

@@ -72,8 +72,9 @@ class _FeedState extends State<_Feed> {
       receiveTimeout: const Duration(seconds: 2)));
   Go2View? dog;
   _Frame? frame;
-  String status = 'Connecting to V8.1…';
+  String status = 'Connecting to V8.3…';
   double yaw = 0;
+  int strength = 80;
   final clock = Stopwatch()..start();
   final painted = <int>[];
   double? fps;
@@ -115,8 +116,11 @@ class _FeedState extends State<_Feed> {
             scheme: 'http',
             host: widget.host,
             port: 8777,
-            path: '/frame82',
-            query: frame?.id.toString());
+            path: '/frame83',
+            queryParameters: {
+              'style': strength.toString(),
+              if (frame != null) 'id': frame!.id.toString(),
+            });
         final res = await client.getUri<Map<String, dynamic>>(url);
         if (!mounted) return;
         final data = res.data?['frame'];
@@ -142,7 +146,7 @@ class _FeedState extends State<_Feed> {
       } catch (e) {
         if (!mounted) return;
         clear(e is DioException
-            ? 'V8.1 offline · retrying'
+            ? 'V8.3 offline · retrying'
             : 'Invalid frame · retrying');
         await Future<void>.delayed(const Duration(seconds: 1));
       }
@@ -208,23 +212,48 @@ class _FeedState extends State<_Feed> {
                       painter: _Scene(current, dog, canOrbit ? yaw : 0, rect))),
             )),
         Positioned(
-          bottom: 13,
+          bottom: 12,
           left: 10,
-          child: IgnorePointer(
-            child: DecoratedBox(
-              decoration: BoxDecoration(
-                  color: Colors.black54,
-                  borderRadius: BorderRadius.circular(14)),
-              child: Padding(
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-                child: Text('V8.2  ·  ${fps?.toStringAsFixed(1) ?? "…"} fps',
-                    style: const TextStyle(
-                        color: Color(0xffd3f9ef),
-                        fontSize: 11,
-                        fontFeatures: [ui.FontFeature.tabularFigures()])),
-              ),
-            ),
+          width: math.min(214.0, size.width * .67),
+          child: DecoratedBox(
+            decoration: BoxDecoration(
+                color: const Color(0xd5192633),
+                borderRadius: BorderRadius.circular(14),
+                border: Border.all(color: Colors.white24)),
+            child: Padding(
+                padding: const EdgeInsets.fromLTRB(10, 8, 10, 2),
+                child: Column(mainAxisSize: MainAxisSize.min, children: [
+                  FittedBox(
+                      fit: BoxFit.scaleDown,
+                      child: Text(
+                          'V8.3  ·  ${fps?.toStringAsFixed(1) ?? "…"} fps     Style  $strength%',
+                          style: const TextStyle(
+                              color: Color(0xffe5f6f3),
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
+                              fontFeatures: [
+                                ui.FontFeature.tabularFigures()
+                              ]))),
+                  SizedBox(
+                      height: 30,
+                      child: SliderTheme(
+                          data: SliderTheme.of(context).copyWith(
+                              trackHeight: 3,
+                              activeTrackColor: const Color(0xff88e3cf),
+                              inactiveTrackColor: Colors.white30,
+                              thumbColor: const Color(0xffaff8e3),
+                              thumbShape: const RoundSliderThumbShape(
+                                  enabledThumbRadius: 6),
+                              overlayShape: const RoundSliderOverlayShape(
+                                  overlayRadius: 12)),
+                          child: Slider(
+                              value: strength.toDouble(),
+                              max: 100,
+                              semanticFormatterCallback: (v) =>
+                                  'Style ${v.round()} percent',
+                              onChanged: (v) =>
+                                  setState(() => strength = v.round())))),
+                ])),
           ),
         ),
         Positioned(
@@ -283,7 +312,8 @@ class _Frame {
   final Uint8List risk;
   final Uint8List? inv;
   final List<double> k;
-  _Frame(this.id, this.image, this.risk, this.inv, this.k);
+  final int style;
+  _Frame(this.id, this.image, this.risk, this.inv, this.k, this.style);
   static Future<ui.Image> jpeg(String b64) async {
     final codec = await ui.instantiateImageCodec(base64Decode(b64));
     try {
@@ -303,8 +333,13 @@ class _Frame {
         .toList();
     final id = data['id'] as int;
     final image = await jpeg(data['shaded']);
-    return _Frame(id, image, risk,
-        depth?.length == 36 * 64 && k.length == 6 ? depth : null, k);
+    return _Frame(
+        id,
+        image,
+        risk,
+        depth?.length == 36 * 64 && k.length == 6 ? depth : null,
+        k,
+        data['style'] as int);
   }
 
   void dispose() => image.dispose();
@@ -378,9 +413,20 @@ class _Scene extends CustomPainter {
     if (angle == 0) {
       canvas.drawImage(frame.image, Offset.zero, paint);
     } else {
-      canvas.drawColor(const Color(0xff202935), BlendMode.srcOver);
+      final t = frame.style / 100;
+      canvas.drawColor(
+          Color.lerp(const Color(0xff202935), const Color(0xff819aaa), t)!,
+          BlendMode.srcOver);
+      if (t > .3) {
+        final dots = Paint()..color = Colors.white24;
+        for (double u = 5; u < 288; u += 13) {
+          for (double v = 5; v < 512; v += 13) {
+            canvas.drawCircle(Offset(u, v), .6, dots);
+          }
+        }
+      }
       final line = Paint()
-        ..color = const Color(0x207fb2c6)
+        ..color = Color.lerp(const Color(0x207fb2c6), Colors.transparent, t)!
         ..strokeWidth = 1;
       canvas.save();
       canvas.clipRect(const Rect.fromLTWH(0, 240, 288, 272));

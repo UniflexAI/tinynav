@@ -1,6 +1,6 @@
-# Go2 V8.2 Full View on a second Jetson
+# Go2 V8.3 Full View on a second Jetson
 
-Use this guide for branch `xiaole/go2-v80-onnx`, starting at commit `050164c1`.
+Use this guide for branch `xiaole/go2-v80-onnx`, with the V8.3 viewer and Web client.
 It adds a **read-only** display to a running TinyNav ROS 2 graph. The observer
 renders frames, the monitor serves device and OCC data, and Flutter displays
 both in Operate. No new ONNX weights are needed. This profile has no joystick,
@@ -52,7 +52,7 @@ git rev-parse --short HEAD
 ```
 
 Stop if the checksum fails. The file is 91,149,282 bytes. A short text file is
-an LFS pointer. The engine is still named `go2-v80.plan` in V8.2.
+an LFS pointer. The engine is still named `go2-v80.plan` in V8.3.
 Build it on the new Jetson using the runtime's TensorRT version. A validated
 plan for this same target, model and runtime can be reused.
 
@@ -65,6 +65,7 @@ python3 -c 'import tensorrt as trt; print(trt.__version__)'
 g++ -std=c++17 -O3 -shared -fPIC scripts/go2_view/project.cpp -o "$VIEW_RUNTIME/project.so"
 ls -lh "$VIEW_RUNTIME"/{go2-v80.plan,project.so}
 python3 scripts/go2_view/test_finish82.py
+python3 scripts/go2_view/test_finish83.py
 ```
 
 The display tests need NumPy and OpenCV. The C++ library exports project,
@@ -161,19 +162,24 @@ python3 -m http.server 8781 --bind "$VIEW_BIND" --directory "$REPO/app/frontend/
 
 Keep the server running. Open `http://JETSON_IP:8781/` and select **Operate**.
 The monitor build uses the page host automatically. For just the viewer open
-`http://JETSON_IP:8781/?view=full&v=82`. The page at port 8777 under
-`/go2/` is the older viewer. Check for **V8.2** in the lower left of Full View.
+`http://JETSON_IP:8781/?view=full&v=83`. The page at port 8777 under
+`/go2/` is the older viewer. Check for **V8.3** in the lower left of Full View.
 
 - Use the top-right menu to switch between Full View, 3D and 2D.
 - Drag horizontally to orbit up to 15 degrees either way. Drag vertically in
   Fill mode to reveal cropped content. Fit shows the entire frame. Double-click
   to reset. The original camera is above the view and the risk map is at right.
-- Amber outlines mark tracked people. Grid and fog mark uncertain areas.
+- The Style slider defaults to 80%. Set it to 0% for V8.2 shading or
+  100% for full stylization. Each client requests its own blend. The strength
+  resets when you reopen Full View. The older /frame82 endpoint remains available.
+- Orange figures represent tracked people. Leg motion is illustrative.
+  Wall contacts are smoothed using prior depth and poses. Distances, inferred
+  tile lines and foot positions are approximate. Dots and fog mark uncertain areas.
   Neither the overlay nor the animated robot is a motion or clearance signal.
 
 ## 5. Verify and troubleshoot
 
-From another terminal on the Jetson, enter the same address. Polling /frame82
+From another terminal on the Jetson, enter the same address. Polling /frame83
 starts inference. It idles about four seconds after the last request.
 
 ```bash
@@ -183,7 +189,7 @@ curl -fsS "http://$VIEW_BIND:8000/device/info"
 curl -fsS "http://$VIEW_BIND:8000/device/status"
 python3 - <<'PY'
 import json, os, time, urllib.request
-url = 'http://' + os.environ['VIEW_BIND'] + ':8777/frame82?'
+url = 'http://' + os.environ['VIEW_BIND'] + ':8777/frame83?style=80&id='
 start = time.monotonic()
 last = 0
 samples = []
@@ -194,26 +200,30 @@ while time.monotonic() - start < 30:
     if not frame:
         print(packet.get('state'))
         continue
+    assert frame['style'] == 80
     if frame['id'] != last:
         assert frame['shaded'] and frame['risk'] and frame['orbit']
         last = frame['id']
         samples.append(time.monotonic())
 if len(samples) < 2:
-    raise SystemExit('No continuous V8.2 frames')
+    raise SystemExit('No continuous V8.3 frames')
 print(len(samples), 'frames, %.2f received fps' % ((len(samples)-1)/(samples[-1]-samples[0])))
 PY
 ```
 
 Expect `readOnly: true`, `capabilities: ["monitor"]`, online status and
 changing frame IDs. Check the browser's five-second FPS display as well.
-The original MAXN_SUPER rig received 5.88 fps during a stationary 31-second
-test. This is not a guarantee for walking, different hardware or CPU stereo.
+The V8.3 MAXN_SUPER run at 80% received 337 distinct frames in 60.44 s
+(5.56 fps). Camera preview and local OCC were active. The observer reported
+median/P95 callback-to-JPEG times of 197/244 ms, excluding network and browser
+time. The robot was stationary. People were evaluated separately on replay.
+Verify performance again when walking or changing hardware or depth input.
 Repeat with the camera preview open before evaluating the result.
 
 | Symptom | First check |
 | --- | --- |
 | Page opens, device offline or DioException | Check port 8000, monitor logs and the exact browser origin. |
-| /frame82 returns 404 or no shaded JPEG | Deploy the V8.2 observer together with the V8.2 Web build, then hard-refresh. |
+| /frame83 returns 404 or no shaded JPEG | Deploy the V8.3 observer together with the V8.3 Web build, then hard-refresh. |
 | No camera, pose, IMU or depth | Check packet state, ROS domain, timestamps, camera calibration and IMU remap. Use `docker logs --tail 60 tinynav-view82`. |
 | Not Localized | Global map alignment is unavailable. Local OCC and Full View can still work. |
 | Module not found | Run from /opt/go2 with this branch first on PYTHONPATH. An older /tinynav checkout can shadow app.backend.monitor. |
