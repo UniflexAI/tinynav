@@ -9,6 +9,7 @@ from rclpy.qos import qos_profile_sensor_data as sensor
 from early import Snapshot
 from motion import Causal
 import server
+from finish82 import compose
 
 clock = time.monotonic
 lock = threading.Condition()
@@ -85,6 +86,8 @@ def output(model, source, key, ds, data, kind):
     small = jpg(cv2.resize(mono(m)[:, 92:452], (144, 256)))
     normal = jpg(cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
     clean = jpg(cv2.cvtColor(model.clean, cv2.COLOR_RGB2GRAY))
+    start = clock()
+    shaded = jpg(compose(model))
     now = clock()
     times.append(now)
     speed = (
@@ -98,6 +101,9 @@ def output(model, source, key, ds, data, kind):
         cam=small,
         img=normal,
         clean=clean,
+        shaded=shaded,
+        styleMs=round(1000 * (now - start), 2),
+        people=len(model.mapper.visible),
         # Inverse depth in follow-distance units for client-only orbit.
         orbit=base64.b64encode(
             np.clip(
@@ -218,7 +224,7 @@ def run():
                 continue
         if not 0 < key - prev < 500000000:
             model.reset()
-        deadline = clock() + 0.174
+        deadline = clock() + 0.158
         try:
             if kind == "pair":
                 dep = stereo(source[1], other)

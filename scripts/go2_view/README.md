@@ -58,3 +58,25 @@ stereo pair. It uses image-to-image motion and gyro rotation locally, without
 extrapolating translation from that old odometry. The HUD marks this mode
 and shows the odometry stamp gap separately. This only affects rendering.
 It cannot correct timing or drift in the native navigation stack.
+
+## V8.2 Full View
+
+Deploy the observer and Flutter frontend together. Use the monitor profile
+in app/backend/MONITOR.md for an existing ROS graph. The Flutter view now
+polls /frame82 on the same port 8777. The legacy /frame endpoint remains
+available to the standalone V8.1 page. There are no new engine weights.
+
+The final pass shades the projected floor, suppresses unobserved patches,
+transfers bounded detail from aligned camera/history textures and highlights
+tracked people in amber. The grid is a display convention for missing
+observations, not a measured plane or proof of traversability. The existing
+risk array is unchanged. The yaw control uses approximate reprojection.
+Run python3 scripts/go2_view/test_finish82.py with NumPy and OpenCV.
+
+In one stationary MAXN_SUPER test with Operate and preview open, 181 distinct
+frames reached Chrome in 30.59 s (180 intervals, 5.88 fps). The per-request
+observer cadence target was changed from 174 ms to 158 ms. Median/P95 time
+from image callback receipt to JPEG production was 180/216 ms, excluding
+transport and display. No people were present live. A separate short replay
+using downsampled stored images and depth showed consistent highlighting for
+one backlit person but missed distant people. This is not a walking benchmark.

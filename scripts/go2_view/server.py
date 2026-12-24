@@ -33,7 +33,7 @@ class Page(BaseHTTPRequestHandler):
         elif route in ("/go2.png", "/go2/go2.png"):
             data = Path("/web/go2.png").read_bytes()
             mime = "image/png"
-        elif route == "/frame":
+        elif route in ("/frame", "/frame82"):
             demand = clock() + 4
             with gate:
                 gate.wait_for(
@@ -45,6 +45,10 @@ class Page(BaseHTTPRequestHandler):
                     0.85,
                 )
                 frame = latest
+            if frame:
+                # The App needs one JPEG only. Keep legacy consumers unchanged.
+                skip = ("cam", "img", "clean") if route == "/frame82" else ("shaded",)
+                frame = {k: v for k, v in frame.items() if k not in skip}
             try:
                 t, *hz = json.loads(Path("/live/status.json").read_text())
                 if clock() - t > 2:
@@ -70,7 +74,7 @@ class Page(BaseHTTPRequestHandler):
             ("X-Frame-Options", "SAMEORIGIN"),
         ]:
             self.send_header(k, v)
-        if route == "/frame":
+        if route in ("/frame", "/frame82"):
             origin = self.headers.get("Origin")
             host = os.environ["VIEW_BIND"]
             self.send_header("Vary", "Origin")

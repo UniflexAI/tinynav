@@ -303,7 +303,8 @@ class Edge(Online):
             )
         self.previous = lum, clean
         clean[:, :, 3] *= 1 - 0.75 * m.reject80
-        self.buildmap(clean[:, :, 3])
+        self.ground82 = clean[:, :, 3]
+        self.buildmap(self.ground82)
         self.snapshot["scale_source"] = "TinyNav_stereo_v81"
         # Preserve measured fine textures, avoiding amplification around disocclusions.
         rgb = cv2.resize(clean[:, :, :3], (288, 512), interpolation=1)

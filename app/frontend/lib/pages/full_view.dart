@@ -74,6 +74,24 @@ class _FeedState extends State<_Feed> {
   _Frame? frame;
   String status = 'Connecting to V8.1…';
   double yaw = 0;
+  final clock = Stopwatch()..start();
+  final painted = <int>[];
+  double? fps;
+
+  // Count unique decoded frames that made it to Flutter's paint phase.
+  // Gesture repaints and polling retries do not count as camera frames.
+  void onFrame(int id) {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || frame?.id != id) return;
+      final now = clock.elapsedMicroseconds;
+      painted.add(now);
+      painted.removeWhere((t) => now - t > 5000000);
+      if (painted.length > 2 && now > painted.first) {
+        fps = (painted.length - 1) * 1000000 / (now - painted.first);
+      }
+    });
+  }
+
   bool fill = true;
   double? vertical;
 
@@ -97,7 +115,7 @@ class _FeedState extends State<_Feed> {
             scheme: 'http',
             host: widget.host,
             port: 8777,
-            path: '/frame',
+            path: '/frame82',
             query: frame?.id.toString());
         final res = await client.getUri<Map<String, dynamic>>(url);
         if (!mounted) return;
@@ -120,6 +138,7 @@ class _FeedState extends State<_Feed> {
         }
         frame?.dispose();
         setState(() => frame = next);
+        onFrame(next.id);
       } catch (e) {
         if (!mounted) return;
         clear(e is DioException
@@ -133,6 +152,8 @@ class _FeedState extends State<_Feed> {
   void clear(String message) {
     frame?.dispose();
     setState(() {
+      painted.clear();
+      fps = null;
       frame = null;
       status = message;
     });
@@ -186,6 +207,26 @@ class _FeedState extends State<_Feed> {
                   child: CustomPaint(
                       painter: _Scene(current, dog, canOrbit ? yaw : 0, rect))),
             )),
+        Positioned(
+          bottom: 13,
+          left: 10,
+          child: IgnorePointer(
+            child: DecoratedBox(
+              decoration: BoxDecoration(
+                  color: Colors.black54,
+                  borderRadius: BorderRadius.circular(14)),
+              child: Padding(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                child: Text('V8.2  ·  ${fps?.toStringAsFixed(1) ?? "…"} fps',
+                    style: const TextStyle(
+                        color: Color(0xffd3f9ef),
+                        fontSize: 11,
+                        fontFeatures: [ui.FontFeature.tabularFigures()])),
+              ),
+            ),
+          ),
+        ),
         Positioned(
             top: 44,
             right: 8,
@@ -261,7 +302,7 @@ class _Frame {
         .map((n) => n.toDouble())
         .toList();
     final id = data['id'] as int;
-    final image = await jpeg(data['clean']);
+    final image = await jpeg(data['shaded']);
     return _Frame(id, image, risk,
         depth?.length == 36 * 64 && k.length == 6 ? depth : null, k);
   }
@@ -283,13 +324,15 @@ class _Scene extends CustomPainter {
       dog != old.dog;
 
   // Project the observer's 5-degree pitched rays around the Go2 origin.
-  // Use only observed texture. Uncovered borders stay dark.
+  // Fade the outer rays into the unknown-region grid instead of stretching them.
   void orbit(Canvas canvas, Paint paint, double angle) {
     final c = math.cos(angle), s = math.sin(angle);
     final cp = math.cos(math.pi / 36), sp = math.sin(math.pi / 36);
     final k = frame.k;
     final points = <Offset>[], uv = <Offset>[];
     final indices = <int>[];
+    final opacity = <Color>[];
+    final fade = (yaw.abs() / 9).clamp(0.0, 1.0);
     for (int j = 0; j <= 65; j++) {
       for (int i = 0; i <= 37; i++) {
         final u = (8.0 * i - 4).clamp(0.0, 288.0),
@@ -303,6 +346,10 @@ class _Scene extends CustomPainter {
         points.add(Offset(k[2] + k[0] * (c * x - s * forward) / depth,
             k[5] + k[4] * ((cp * up - sp * z) / depth - .16)));
         uv.add(Offset(u, v));
+        final edge = math.min(math.min(u, 288 - u), math.min(v, 512 - v));
+        final a = (edge / 30).clamp(0.0, 1.0);
+        opacity.add(Colors.white
+            .withAlpha((255 * (1 - fade * (1 - a * a * (3 - 2 * a)))).round()));
         final n = j * 38 + i;
         if (i > 0 && j > 0) {
           indices.addAll([n - 39, n - 38, n, n - 39, n, n - 1]);
@@ -310,10 +357,10 @@ class _Scene extends CustomPainter {
       }
     }
     final vertices = ui.Vertices(ui.VertexMode.triangles, points,
-        textureCoordinates: uv, indices: indices);
+        textureCoordinates: uv, indices: indices, colors: opacity);
     final shader = ui.ImageShader(frame.image, TileMode.clamp, TileMode.clamp,
         Matrix4.identity().storage);
-    canvas.drawVertices(vertices, BlendMode.srcOver, paint..shader = shader);
+    canvas.drawVertices(vertices, BlendMode.modulate, paint..shader = shader);
     vertices.dispose();
     shader.dispose();
   }
@@ -327,41 +374,33 @@ class _Scene extends CustomPainter {
     canvas.translate(rect.left, rect.top);
     canvas.scale(scale);
     canvas.clipRect(const Rect.fromLTWH(0, 0, 288, 512));
-    final paint = Paint()
-      ..filterQuality = FilterQuality.low
-      ..colorFilter = const ColorFilter.matrix([
-        1.09,
-        0,
-        0,
-        0,
-        -12,
-        0,
-        1.06,
-        0,
-        0,
-        -8,
-        0,
-        0,
-        1.0,
-        0,
-        -2,
-        0,
-        0,
-        0,
-        1,
-        0
-      ]);
+    final paint = Paint()..filterQuality = FilterQuality.low;
     if (angle == 0) {
       canvas.drawImage(frame.image, Offset.zero, paint);
     } else {
+      canvas.drawColor(const Color(0xff202935), BlendMode.srcOver);
+      final line = Paint()
+        ..color = const Color(0x207fb2c6)
+        ..strokeWidth = 1;
+      canvas.save();
+      canvas.clipRect(const Rect.fromLTWH(0, 240, 288, 272));
+      for (var i = -4; i <= 4; i++) {
+        canvas.drawLine(
+            const Offset(144, 166), Offset(144 + i * 163.5, 512), line);
+      }
+      for (var i = 2; i <= 7; i++) {
+        final y = 166.0 + 510 / i;
+        canvas.drawLine(Offset(0, y), Offset(288, y), line);
+      }
+      canvas.restore();
       orbit(canvas, paint, angle);
     }
     canvas.drawOval(
-        const Rect.fromLTWH(98, 382, 92, 44),
+        const Rect.fromLTWH(104, 383, 80, 36),
         Paint()
           ..color = Colors.black38
           ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 9));
-    dog?.draw(canvas, const Offset(144, 400), 166, angle);
+    dog?.draw(canvas, const Offset(144, 400), 133, angle);
     canvas.restore();
     final w = math.min(128.0, math.min(size.width * .22, size.height * .25));
     final bottom = size.height - 12;
