@@ -625,15 +625,22 @@ GRID_DECAY, GRID_FREE_FLOOR, GRID_CEIL = 0.99, -0.2, 0.2
 @njit(cache=True)
 def add_frame(grid, seen, under, under_decay):
     """`seen` (observe_voxels') into the occupancy grid, in place. The columns `under` the body
-    fade by `under_decay` besides."""
+    fade by `under_decay` besides.
+
+    A point in a voxel nothing was known of (0) counts as in one seen free once: it is an
+    obstacle when the next frame finds it too. The grid itself must not start below 0, which
+    `build_obstacle_map` would read as seen."""
     n_x, n_y, n_z = grid.shape
     for i in range(n_x):
         for j in range(n_y):
             for k in range(n_z):
-                v = grid[i, j, k] * GRID_DECAY
+                v, says = grid[i, j, k], seen[i, j, k]
+                if v == 0.0 and says > 0.0:
+                    v = -FRAME_SAYS
+                v *= GRID_DECAY
                 if under[i, j]:
                     v *= under_decay
-                grid[i, j, k] = min(max(v + seen[i, j, k], GRID_FREE_FLOOR), GRID_CEIL)
+                grid[i, j, k] = min(max(v + says, GRID_FREE_FLOOR), GRID_CEIL)
 
 
 @njit(cache=True)

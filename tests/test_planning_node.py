@@ -13,7 +13,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'tinynav', 'cor
 from std_msgs.msg import Header
 from math_utils import matrix_to_quat
 from scipy.ndimage import distance_transform_edt
-from planning_node import (run_raycasting_loopy, observe_voxels, build_route_fields, score_trajectories_by_ESDF,
+from planning_node import (FRAME_SAYS, add_frame, run_raycasting_loopy, observe_voxels, build_route_fields, score_trajectories_by_ESDF,
                            select_by_time, carried_row, turn_remainder, admit_reverse,
                            generate_predefined_trajectory_vocabularies, REVERSE_SPEED,
                            REVERSE_CAREFUL_SPEED, REVERSE_CAREFUL_M,
@@ -184,6 +184,17 @@ def test_a_thin_post_keeps_its_voxels_however_many_rays_pass_beside_it():
     assert (seen[post] > 0).all()
     assert (seen[before] < 0).all() and (seen[beside] < 0).all()
     assert (seen[:, :, 82:] == 0).all() and (seen[post[0], :, 42:78] == 0).any()   # behind both: not known
+
+
+def test_a_point_where_nothing_was_known_is_an_obstacle_once_a_second_frame_finds_it():
+    from robot_specs import ObstacleConfig
+    over = ObstacleConfig().occ_threshold
+    grid, nobody = np.zeros((1, 1, 2)), np.zeros((1, 1), bool)
+    found = np.array([[[FRAME_SAYS, 0.0]]])
+    add_frame(grid, found, nobody, 1.0)
+    assert (np.abs(grid) <= over).all()                              # nor ground seen, in a climb region
+    add_frame(grid, found, nobody, 1.0)
+    assert grid[0, 0, 0] > over and grid[0, 0, 1] == 0.0
 
 
 def test_floor_pose_reads_a_floor_rising_ahead_as_positive_pitch():
