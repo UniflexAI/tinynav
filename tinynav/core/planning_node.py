@@ -47,17 +47,11 @@ from tinynav.core.robot_specs import (ROBOT_CONFIG, ObstacleConfig, FLOOR_CLEARA
 
 # === Helper functions ===
 @njit(cache=True)
-def run_raycasting_loopy(depth_image, T_cam_to_world, grid_shape, fx, fy, cx, cy, origin, step, resolution, filter_ground = False,
-                         ground_plane = None):
+def run_raycasting_loopy(depth_image, T_cam_to_world, grid_shape, fx, fy, cx, cy, origin, step, resolution, filter_ground = False):
     """
     A "C-style" version of run_raycasting that uses explicit loops instead of
     NumPy vector operations, designed for optimal Numba performance.
     Reference: https://numba.readthedocs.io/en/stable/user/performance-tips.html#loops
-
-    `ground_plane`: (nx, ny, nz, d, clearance), the frame's floor in camera axes with n
-    toward the camera, so n.p + d is a point's height over it. A hit within `clearance`
-    of it, above or below, still clears its ray but is not marked occupied: below it is
-    kept, for a low platform taken as the floor still has the foot of its face.
     """
     occupancy_grid = np.zeros(grid_shape)
     depth_height, depth_width = depth_image.shape
@@ -127,9 +121,6 @@ def run_raycasting_loopy(depth_image, T_cam_to_world, grid_shape, fx, fy, cx, cy
                 0 <= end_voxel_z < grid_shape_z):
                 if filter_ground and is_ground:
                     pass
-                elif ground_plane is not None and abs(ground_plane[0] * px + ground_plane[1] * py + ground_plane[2] * pz
-                                                      + ground_plane[3]) < ground_plane[4]:
-                    pass
                 else:
                     occupancy_grid[end_voxel_x, end_voxel_y, end_voxel_z] += 0.2
 
@@ -143,6 +134,88 @@ def run_raycasting_loopy(depth_image, T_cam_to_world, grid_shape, fx, fy, cx, cy
                     occupancy_grid[i, j, k] = 0.1
 
     return occupancy_grid
+
+
+#: What one frame adds to a voxel it finds a point in, and takes from one it sees through.
+FRAME_SAYS = 0.1
+
+
+@njit(cache=True)
+def _any_beyond(depth, v0, v1, u0, u1, d):
+    for v in range(v0, v1 + 1):
+        for u in range(u0, u1 + 1):
+            if depth[v, u] > d:
+                return True
+    return False
+
+
+@njit(cache=True)
+def observe_voxels(depth_image, T_cam_to_world, grid_shape, fx, fy, cx, cy, origin, step, resolution,
+                   ground_plane=None):
+    """What one depth image says of each voxel, read at every `step`-th pixel: FRAME_SAYS where
+    a point is, minus it where a ray through the voxel ends beyond it, else 0.
+
+    **A point wins over the rays beside it.** A rail does not fill its voxel, and most of the
+    rays through that voxel pass the rail (docs/planner-dwa.md in pilot).
+
+    It looks up the rays of each voxel, the pixels within half of it of its centre, where
+    `run_raycasting_loopy` walks each ray through the voxels: a third of the time.
+
+    `ground_plane`: (nx, ny, nz, d, clearance), the frame's floor in camera axes with n
+    toward the camera, so n.p + d is a point's height over it. A point within `clearance`
+    of it, above or below, is not marked: below too, for a low platform taken as the floor
+    still has the foot of its face.
+    """
+    grid = np.zeros(grid_shape)
+    n_x, n_y, n_z = grid_shape
+    origin_x, origin_y, origin_z = origin
+    r = T_cam_to_world[:3, :3]
+    cam_x, cam_y, cam_z = T_cam_to_world[0, 3], T_cam_to_world[1, 3], T_cam_to_world[2, 3]
+    depth = depth_image[::step, ::step].copy()
+    rows, cols = depth.shape
+    fx, fy, cx, cy = fx / step, fy / step, cx / step, cy / step
+
+    for v in range(rows):
+        for u in range(cols):
+            d = depth[v, u]
+            if not np.isfinite(d) or d <= 0:
+                depth[v, u] = 0.0
+                continue
+            px, py = (u - cx) * d / fx, (v - cy) * d / fy
+            if ground_plane is not None and abs(
+                    ground_plane[0] * px + ground_plane[1] * py + ground_plane[2] * d
+                    + ground_plane[3]) < ground_plane[4]:
+                continue
+            i = int(np.floor((r[0, 0] * px + r[0, 1] * py + r[0, 2] * d + cam_x - origin_x) / resolution))
+            j = int(np.floor((r[1, 0] * px + r[1, 1] * py + r[1, 2] * d + cam_y - origin_y) / resolution))
+            k = int(np.floor((r[2, 0] * px + r[2, 1] * py + r[2, 2] * d + cam_z - origin_z) / resolution))
+            if 0 <= i < n_x and 0 <= j < n_y and 0 <= k < n_z:
+                grid[i, j, k] = FRAME_SAYS
+
+    half = 0.5 * resolution
+    for i in range(n_x):
+        x = origin_x + (i + 0.5) * resolution - cam_x
+        for j in range(n_y):
+            y = origin_y + (j + 0.5) * resolution - cam_y
+            for k in range(n_z):
+                z = origin_z + (k + 0.5) * resolution - cam_z
+                pz = r[0, 2] * x + r[1, 2] * y + r[2, 2] * z
+                if pz <= half or grid[i, j, k] > 0.0:
+                    continue
+                # The voxel's half in samples: one half at least, so a far voxel still has the
+                # ray nearest its centre.
+                per_m = 1.0 / pz
+                u = fx * per_m * (r[0, 0] * x + r[1, 0] * y + r[2, 0] * z) + cx
+                wide = max(fx * per_m * half, 0.5)
+                u0, u1 = max(int(np.ceil(u - wide)), 0), min(int(np.floor(u + wide)), cols - 1)
+                if u0 > u1:
+                    continue
+                v = fy * per_m * (r[0, 1] * x + r[1, 1] * y + r[2, 1] * z) + cy
+                high = max(fy * per_m * half, 0.5)
+                v0, v1 = max(int(np.ceil(v - high)), 0), min(int(np.floor(v + high)), rows - 1)
+                if _any_beyond(depth, v0, v1, u0, u1, pz + half):
+                    grid[i, j, k] = -FRAME_SAYS
+    return grid
 
 
 def build_obstacle_map(occupancy_grid, origin, resolution, robot_z, config=None,
@@ -226,33 +299,61 @@ FLOOR_FIT_ROWS, FLOOR_FIT_STRIDE, FLOOR_FIT_TOL_M = 0.4, 4, 0.03
 FLOOR_FIT_MIN_SHARE, FLOOR_FIT_MIN_UP, FLOOR_FIT_ITERS, FLOOR_FIT_SCORED = 0.3, 0.8, 100, 1000
 
 
+@njit(cache=True)
+def _floor_points(depth, fx, fy, cx, cy):
+    h, w = depth.shape
+    out = np.empty((((h - 1) // FLOOR_FIT_STRIDE + 1) * ((w - 1) // FLOOR_FIT_STRIDE + 1), 3))
+    n = 0
+    for v in range(int(h * (1 - FLOOR_FIT_ROWS)), h, FLOOR_FIT_STRIDE):
+        for u in range(0, w, FLOOR_FIT_STRIDE):
+            z = depth[v, u]
+            if 0.3 < z < 3.0:
+                out[n, 0] = (u - cx) / fx * z
+                out[n, 1] = (v - cy) / fy * z
+                out[n, 2] = z
+                n += 1
+    return out[:n]
+
+
+@njit(cache=True)
+def _most_held_plane(p, threes, scored):
+    """The plane through three of the points `p`, of the `threes` (3, k), that holds the most
+    of the `scored` ones, fitted to every point on it: (its share of them, n, d)."""
+    x, y, z = p[scored, 0].copy(), p[scored, 1].copy(), p[scored, 2].copy()
+    most, normal, dist = 0, np.zeros(3), 0.0
+    for k in range(threes.shape[1]):
+        a, b, c = p[threes[0, k]], p[threes[1, k]], p[threes[2, k]]
+        n = np.cross(b - a, c - a)
+        norm = np.sqrt(n[0] ** 2 + n[1] ** 2 + n[2] ** 2)
+        if norm <= 1e-9:
+            continue
+        n /= norm
+        d = -(n[0] * a[0] + n[1] * a[1] + n[2] * a[2])
+        held = 0
+        for i in range(len(x)):
+            held += abs(n[0] * x[i] + n[1] * y[i] + n[2] * z[i] + d) < FLOOR_FIT_TOL_M
+        if held > most:
+            most, normal, dist = held, n, d
+    if most == 0:
+        return 0.0, normal, dist
+    on = p[np.abs(normal[0] * p[:, 0] + normal[1] * p[:, 1] + normal[2] * p[:, 2] + dist) < FLOOR_FIT_TOL_M]
+    middle = np.array([on[:, 0].mean(), on[:, 1].mean(), on[:, 2].mean()])
+    on = on - middle
+    normal = np.linalg.eigh(on.T @ on)[1][:, 0].copy()
+    return most / len(x), normal, -(normal[0] * middle[0] + normal[1] * middle[1] + normal[2] * middle[2])
+
+
 def fit_floor(depth, fx, fy, cx, cy, rng):
     """(n, d) of the floor the camera sees in this frame, in camera axes, n toward the
     camera (n.p + d is a point's height over it); None when no plane under the camera
     holds enough of the lower image (a wall close ahead, stairs, too few depth points)."""
-    h, w = depth.shape
-    v, u = np.mgrid[int(h * (1 - FLOOR_FIT_ROWS)):h:FLOOR_FIT_STRIDE, 0:w:FLOOR_FIT_STRIDE]
-    z = depth[v, u]
-    m = np.isfinite(z) & (z > 0.3) & (z < 3.0)
-    if m.sum() < 300:
+    p = _floor_points(depth, fx, fy, cx, cy)
+    if len(p) < 300:
         return None
-    p = np.stack([(u[m] - cx) / fx * z[m], (v[m] - cy) / fy * z[m], z[m]], 1)
-    # All hypotheses at once, each scored on the same subsample.
-    a, b, c = (p[rng.integers(0, len(p), FLOOR_FIT_ITERS)] for _ in range(3))
-    n = np.cross(b - a, c - a)
-    norm = np.linalg.norm(n, axis=1)
-    ok = norm > 1e-9
-    n = n[ok] / norm[ok, None]
-    d = -(n * a[ok]).sum(1)
-    sub = p[rng.integers(0, len(p), min(len(p), FLOOR_FIT_SCORED))]
-    share = (np.abs(sub @ n.T + d) < FLOOR_FIT_TOL_M).mean(0)
-    if not len(share) or share.max() < FLOOR_FIT_MIN_SHARE:
+    share, n, d = _most_held_plane(p, rng.integers(0, len(p), (3, FLOOR_FIT_ITERS)),
+                                   rng.integers(0, len(p), min(len(p), FLOOR_FIT_SCORED)))
+    if share < FLOOR_FIT_MIN_SHARE:
         return None
-    i = int(share.argmax())
-    on = p[np.abs(p @ n[i] + d[i]) < FLOOR_FIT_TOL_M]
-    c0 = on.mean(0)
-    n = np.linalg.svd(on - c0, full_matrices=False)[2][2]
-    d = -n @ c0
     if d < 0:
         n, d = -n, -d
     if -n[1] < FLOOR_FIT_MIN_UP:                       # camera y is down: the floor's normal points up, -y
@@ -519,6 +620,33 @@ def admit_reverse(scores, params, should_reverse, checked=False):
 #: -0.2, not -0.1: a voxel seen free is occupied on its third hit, and a moving person's
 #: trail peaks at half the value, so it fades twice as fast where no ray clears it.
 GRID_DECAY, GRID_FREE_FLOOR, GRID_CEIL = 0.99, -0.2, 0.2
+
+
+@njit(cache=True)
+def add_frame(grid, seen, under, under_decay):
+    """`seen` (observe_voxels') into the occupancy grid, in place. The columns `under` the body
+    fade by `under_decay` besides."""
+    n_x, n_y, n_z = grid.shape
+    for i in range(n_x):
+        for j in range(n_y):
+            for k in range(n_z):
+                v = grid[i, j, k] * GRID_DECAY
+                if under[i, j]:
+                    v *= under_decay
+                grid[i, j, k] = min(max(v + seen[i, j, k], GRID_FREE_FLOOR), GRID_CEIL)
+
+
+@njit(cache=True)
+def lengths(trajectories):
+    """How far each row goes (m)."""
+    out = np.zeros(len(trajectories))
+    for r in range(len(trajectories)):
+        for i in range(1, trajectories.shape[1]):
+            dx = trajectories[r, i, 0] - trajectories[r, i - 1, 0]
+            dy = trajectories[r, i, 1] - trajectories[r, i - 1, 1]
+            out[r] += (dx * dx + dy * dy) ** 0.5
+    return out
+
 
 @njit(cache=True)
 def heading_of_pose7(pose7):
@@ -904,6 +1032,59 @@ def at_times(traj, times, dt):
 
 
 @njit(cache=True)
+def held_from(traj, i):
+    """Whether pose `i` of `traj` is the one before it, held."""
+    if i == 0:
+        return False
+    for c in range(7):
+        if traj[i, c] != traj[i - 1, c]:
+            return False
+    return True
+
+
+@njit(cache=True)
+def body_room(pose7, off_fwd, off_lat, ESDF_map, origin, resolution):
+    """How far the body's samples (footprint_lattice's) at `pose7` are from an obstacle (m):
+    0 with one of them on it, inf with none on the grid."""
+    qx, qy, qz, qw = pose7[3], pose7[4], pose7[5], pose7[6]
+    # world XY forward from quaternion (body +Z forward)
+    fwd_x = 2.0 * (qx * qz + qw * qy)
+    fwd_y = 2.0 * (qy * qz - qw * qx)
+    n = (fwd_x * fwd_x + fwd_y * fwd_y) ** 0.5
+    if n > 1e-6:
+        fwd_x /= n
+        fwd_y /= n
+    else:
+        fwd_x, fwd_y = 1.0, 0.0
+    left_x = -fwd_y
+    left_y = fwd_x
+    rows, cols = ESDF_map.shape
+    room = np.inf
+    for k in range(len(off_fwd)):
+        cx = pose7[0] + fwd_x * off_fwd[k] + left_x * off_lat[k]
+        cy = pose7[1] + fwd_y * off_fwd[k] + left_y * off_lat[k]
+        x_img = int((cx - origin[0]) / resolution)
+        y_img = int((cy - origin[1]) / resolution)
+        if 0 <= x_img < rows and 0 <= y_img < cols:
+            room = min(room, ESDF_map[x_img, y_img])
+            if room == 0.0:
+                break
+    return room
+
+
+@njit(cache=True)
+def rooms_along(trajectories, ESDF_map, origin, resolution, front_len, rear_len, half_w, sample_radius):
+    """body_room at each pose of each row, inf at one that is held."""
+    off_fwd, off_lat = footprint_lattice(front_len, rear_len, half_w, sample_radius)
+    rooms = np.full(trajectories.shape[:2], np.inf)
+    for t in range(len(trajectories)):
+        for i in range(trajectories.shape[1]):
+            if not held_from(trajectories[t], i):
+                rooms[t, i] = body_room(trajectories[t, i], off_fwd, off_lat, ESDF_map, origin, resolution)
+    return rooms
+
+
+@njit(cache=True)
 def score_trajectories_by_ESDF(trajectories, ESDF_map, path_dist_map, remaining_map,
                                 route_heading_map, origin, resolution, safety_radius=0.1,
                                 front_len=0.35, rear_len=0.35, half_w=0.15,
@@ -927,7 +1108,8 @@ def score_trajectories_by_ESDF(trajectories, ESDF_map, path_dist_map, remaining_
              bearing to the target, and the xy distance to it. Arrival is the target inside
              `arrive_m` of the camera or of the control centre, where the route has run
              out, for `arrive_ticks` samples `tick_steps` apart. Last, the clearance at
-             each pose, (n_rows, n_poses), inf at one that is held.
+             each pose, (n_rows, n_poses), inf at one that is held and at those after the
+             row's first collision, which are not looked at.
     """
     scores = []
     occ_points = []
@@ -943,7 +1125,6 @@ def score_trajectories_by_ESDF(trajectories, ESDF_map, path_dist_map, remaining_
 
     off_fwd, off_lat = footprint_lattice(front_len, rear_len, half_w,
                                          sample_radius if sample_radius > 0.0 else safety_radius)
-    n_samp = len(off_fwd)
 
     for t in range(len(trajectories)):
         traj = trajectories[t]
@@ -967,7 +1148,6 @@ def score_trajectories_by_ESDF(trajectories, ESDF_map, path_dist_map, remaining_
                 dx = x_world - traj[i - 1, 0]
                 dy = y_world - traj[i - 1, 1]
                 traveled_arc += (dx * dx + dy * dy) ** 0.5
-            qx, qy, qz, qw = traj[i, 3], traj[i, 4], traj[i, 5], traj[i, 6]
             cam_wx, cam_wy = camera_of(traj[i], cam_x, cam_y, cam_z)
 
             cam_i, cam_j = (int((cam_wx - origin[0]) / resolution),
@@ -978,33 +1158,11 @@ def score_trajectories_by_ESDF(trajectories, ESDF_map, path_dist_map, remaining_
                 path_cost_n += 1
 
             # A held pose stands where its first sample was checked.
-            held = i > 0
-            for c in range(7):
-                held = held and traj[i, c] == traj[i - 1, c]
-
-            # world XY forward from quaternion (body +Z forward)
-            fwd_x = 2.0 * (qx * qz + qw * qy)
-            fwd_y = 2.0 * (qy * qz - qw * qx)
-            n = (fwd_x * fwd_x + fwd_y * fwd_y) ** 0.5
-            if n > 1e-6:
-                fwd_x /= n
-                fwd_y /= n
-            else:
-                fwd_x, fwd_y = 1.0, 0.0
-            left_x = -fwd_y
-            left_y = fwd_x
-
-            for k in range(0 if held else n_samp):
-                cx = x_world + fwd_x * off_fwd[k] + left_x * off_lat[k]
-                cy = y_world + fwd_y * off_fwd[k] + left_y * off_lat[k]
-                x_img = int((cx - origin[0]) / resolution)
-                y_img = int((cy - origin[1]) / resolution)
-                if 0 <= x_img < ESDF_rows and 0 <= y_img < ESDF_cols:
-                    dist = ESDF_map[x_img, y_img]
-                    rooms[t, i] = min(rooms[t, i], dist)
-                    if dist < min_dist_for_traj:
-                        min_dist_for_traj = dist
-                        closest_step_for_traj = i
+            if min_dist_for_traj > 0.0 and not held_from(traj, i):
+                rooms[t, i] = body_room(traj[i], off_fwd, off_lat, ESDF_map, origin, resolution)
+                if rooms[t, i] < min_dist_for_traj:
+                    min_dist_for_traj = rooms[t, i]
+                    closest_step_for_traj = i
 
             if arrive_m > 0.0 and i > 0 and i % tick_steps == 0 and arrive_t == np.inf:
                 rem = float(remaining_map[cam_i, cam_j]) if on_grid else 1e3
@@ -1376,21 +1534,31 @@ def distance_to_target(free, origin, resolution, target_xy, nearest, need_i, nee
                           float(resolution))
 
 
+@njit(cache=True)
 def sees_target(ends_xy, target_xy, free, origin, resolution, band):
     """Per row, whether the straight line from its end to the target stays on `free`
     cells but for its last `band` (a target beside an obstacle sits in that band).
     Off-grid stretches of the line count as clear."""
-    ends_xy = np.asarray(ends_xy, dtype=float)
-    target = np.asarray(target_xy[:2], dtype=float)
-    shape = np.array(free.shape)
-    org = np.asarray(origin[:2], dtype=float)
-    reach = np.max(np.linalg.norm(target - ends_xy, axis=1), initial=0.0)
+    H, W = free.shape
+    ox, oy, tx, ty = origin[0], origin[1], target_xy[0], target_xy[1]
+    reach = 0.0
+    for e in ends_xy:
+        reach = max(reach, np.sqrt((tx - e[0]) ** 2 + (ty - e[1]) ** 2))
     n = max(2, int(np.ceil(reach / (resolution / 2))) + 1)
-    pts = ends_xy[:, None, :] + np.linspace(0.0, 1.0, n)[None, :, None] * (target - ends_xy)[:, None, :]
-    on_grid = np.all((pts >= org) & (pts < org + shape * resolution), axis=2)
-    near_target = np.linalg.norm(pts - target, axis=2) <= band
-    c = np.clip(((pts - org) / resolution).astype(int), 0, shape - 1)
-    return ~(~free[c[..., 0], c[..., 1]] & on_grid & ~near_target).any(axis=1)
+    step = 1.0 / (n - 1)
+    sees = np.ones(len(ends_xy), dtype=np.bool_)
+    for r in range(len(ends_xy)):
+        ex, ey = ends_xy[r, 0], ends_xy[r, 1]
+        for k in range(n):
+            t = 1.0 if k == n - 1 else k * step
+            x, y = ex + t * (tx - ex), ey + t * (ty - ey)
+            if not (ox <= x < ox + H * resolution and oy <= y < oy + W * resolution):
+                continue
+            i, j = min(int((x - ox) / resolution), H - 1), min(int((y - oy) / resolution), W - 1)
+            if not free[i, j] and np.sqrt((x - tx) ** 2 + (y - ty) ** 2) > band:
+                sees[r] = False
+                break
+    return sees
 
 
 def around_obstacles(ends_xy, end_headings, straight, bearing_err, scores, target_xy, free,
@@ -1409,7 +1577,7 @@ def around_obstacles(ends_xy, end_headings, straight, bearing_err, scores, targe
     straight = np.asarray(straight, dtype=float)
     target = np.asarray(target_xy[:2], dtype=float)
     ok = np.isfinite(scores)
-    sight = sees_target(ends_xy, target, free, origin, resolution, band)
+    sight = sees_target(ends_xy, target, free, np.asarray(origin, dtype=float), resolution, band)
     blind = ok & ~sight
     if not blind.any():
         return straight, bearing_err
@@ -1567,7 +1735,7 @@ class PlanningNode(Node):
                                  lambda m: setattr(self, '_nav_paused', bool(m.data)), _latched)
         self.create_subscription(Bool, '/nav/active',
                                  lambda m: setattr(self, '_nav_active', bool(m.data)), _latched)
-        self._last_hits = None   # this frame's raycast, for the predicted clearance
+        self._last_hits = None   # what this frame said (observe_voxels), for the predicted clearance
         # One: planning takes the newest depth frame. It measured no shorter wait than two
         # (pilot's docs/obstacle-latency.md); kept by the operator's choice.
         latest_depth_only = QoSProfile(
@@ -2105,24 +2273,22 @@ class PlanningNode(Node):
         floor = fit_floor(depth, fx, fy, cx, cy, self._floor_rng)
         self._floor = floor_pose(floor, T[:3, :3])
         plane = None if floor is None else np.array([*floor[0], floor[1], FLOOR_CLEARANCE_M])
-        new_occ = run_raycasting_loopy(depth, T, self.grid_shape, fx, fy, cx, cy, self.origin, self.step, self.resolution,
-                                       False, plane)
-        self.occupancy_grid *= GRID_DECAY
+        new_occ = observe_voxels(depth, T, self.grid_shape, fx, fy, cx, cy, self.origin, self.step,
+                                 self.resolution, plane)
         # The camera cannot see under the body, so no ray ever clears those cells;
         # decay them faster, but not to zero at once, so a real obstacle there still reads.
         # "Under the body" is the collision footprint: with footprint_scale < 1 the robot
         # is let closer to an obstacle than its outline, and decaying the whole outline
         # would fade a door frame it is squeezing past while it is still beside it.
+        under = np.zeros(self.grid_shape[:2], dtype=bool)
         center = self.camera_to_robot_center(T)
         fwd = T[:3, :3] @ np.array([0.0, 0.0, 1.0])
         n = np.hypot(fwd[0], fwd[1])
         if n > 1e-6:
             under = footprint_cells(self.grid_shape[:2], self.origin, self.resolution, center[:2],
                                     fwd[:2] / n, *self._collision_fp)
-            self.occupancy_grid[under] *= self._footprint_decay
-        self.occupancy_grid += new_occ
+        add_frame(self.occupancy_grid, new_occ, under, self._footprint_decay)
         self._last_hits = new_occ
-        self.occupancy_grid = np.clip(self.occupancy_grid, GRID_FREE_FLOOR, GRID_CEIL)
 
     def build_obstacle_and_esdf(self, T):
         climb_region = self._climb_region(self.origin, self.resolution,
@@ -2287,7 +2453,7 @@ class PlanningNode(Node):
                         and 0 <= yi < remaining_map.shape[1] else 1e3)
             # The width the body needs to fit, for strict follow below and the
             # around-obstacles band: the collision footprint's, as the rows are checked.
-            _, _, half_w = self._collision_fp
+            front_len, rear_len, half_w = self._collision_fp
             # Strict follow keeps to the route (on_route_only); with strict stand it waits
             # for what is on the route as far as map_node's stop pose. Off when its stream
             # is stale.
@@ -2358,15 +2524,13 @@ class PlanningNode(Node):
             asked = params[:, 0].copy()
             if extra is not None:
                 asked[-1] = 0.0                      # the stall's own row runs as built
-            gone = np.hypot(*np.diff(trajectories[:, :, :2], axis=1).T).sum(axis=0)
             cam = ROBOT_CONFIG.cam_offset_3d.astype(float)
             onward = run_on(trajectories[:, -1], np.where(
                 (asked > 0.0) & np.isfinite(scores),
-                np.clip(self._reach_m - gone, 0.0, end_goal_dxys), 0.0),
+                np.clip(self._reach_m - lengths(trajectories), 0.0, end_goal_dxys), 0.0),
                 line, heads, self._travel.angle, *cam)
-            onward_rooms = self.score_trajectories(
-                onward, params, ESDF_map, path_dist_map, remaining_map, route_heading_map,
-                target, has_route)[-1]
+            onward_rooms = rooms_along(onward, ESDF_map, self.origin, self.resolution, front_len,
+                                       rear_len, half_w, ROBOT_CONFIG.sample_radius)
             times, late = pose_times(
                 trajectories, rooms, asked, onward_rooms, self._traj_dt, ROOM_S, self._vx_min,
                 max(float(v_allow), self._vx_min), ROBOT_CONFIG.max_linear_acc)
@@ -2374,7 +2538,7 @@ class PlanningNode(Node):
             arrives = np.flatnonzero(np.isfinite(arrive_ts))
             arrive_ts[arrives] = times[arrives, np.rint(arrive_ts[arrives] / self._traj_dt).astype(int)]
 
-        with self._timed('pub'):
+        with self._timed('pick'):
             n_fwd_ok = sum(1 for i in range(len(trajectories))
                            if params[i][0] > 1e-3 and scores[i] != float('inf'))
             armed = reverse_armed(front_clearance, self.resolution, self.reverse_engaged)
@@ -2463,6 +2627,8 @@ class PlanningNode(Node):
                 end_heading_errs, end_goal_errs, end_goal_dxys, here_arrived, has_route,
                 should_reverse, v_nom, float(ROBOT_CONFIG.max_angular_vel),
                 carrot_rem, durations, carry, self._last_yaw, stand_still=stands)
+
+        with self._timed('pub'):
             self.last_param = params[sel]
             self._last_yaw = float(yaws[sel])
             self._turn_heading = float(heading_of_pose7(trajectories[sel][-1])) if is_turn[sel] else None
@@ -2476,6 +2642,7 @@ class PlanningNode(Node):
                 sel_omega = float(wrap_angle(heading_of_pose7(row[n]) - heading_of_pose7(row[0]))
                                   / (n * self._traj_dt))
             self._last_vx = sel_vx
+            self.publish_selected_path(trajectories, [sel], depth_msg.header)
 
             # `fwd_ok` is what tells the two standstills apart: 0 means blocked,
             # anything else means stuck by cost with somewhere to go.
@@ -2516,8 +2683,6 @@ class PlanningNode(Node):
                 'ms': {**self._step_ms,
                        'step': round((time.perf_counter() - self._step_t0) * 1e3, 1)},
             })))
-
-            self.publish_selected_path(trajectories, [sel], depth_msg.header)
 
 
 def main(args=None):
