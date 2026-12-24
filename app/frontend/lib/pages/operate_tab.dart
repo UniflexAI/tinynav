@@ -44,12 +44,14 @@ class _OperateTabState extends ConsumerState<OperateTab> {
   bool _navArrived = false;
   bool _showFootprint = true;
   bool _localMapFill = false;
-  LocalMode _mode = LocalMode.scene;
+  LocalMode _mode = monitorOnly ? LocalMode.full : LocalMode.scene;
 
   @override
   void initState() {
     super.initState();
-    WidgetsBinding.instance.addPostFrameCallback((_) => _connectTeleop());
+    if (!monitorOnly) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => _connectTeleop());
+    }
   }
 
   void _connectTeleop() {
@@ -145,7 +147,7 @@ class _OperateTabState extends ConsumerState<OperateTab> {
         const Divider(height: 1, thickness: 1, color: Color(0xFFE0E0E0)),
         // ── Map / planning view (3/8) ─────────────────────────────────
         Expanded(
-          flex: 3,
+          flex: monitorOnly ? 5 : 3,
           child: Stack(
             children: [
               Positioned.fill(
@@ -235,40 +237,44 @@ class _OperateTabState extends ConsumerState<OperateTab> {
                   right: 10,
                   child: _NavProgressOverlay(np: np, arrived: _navArrived, pois: activeNavPois),
                 ),
-              Positioned(
-                bottom: 10,
-                left: 10,
-                child: _PoiButton(
-                  poisAsync: poisAsync,
-                  statusAsync: ref.watch(deviceStatusProvider),
+              if (!monitorOnly) ...[
+                Positioned(
+                  bottom: 10,
+                  left: 10,
+                  child: _PoiButton(
+                    poisAsync: poisAsync,
+                    statusAsync: ref.watch(deviceStatusProvider),
+                  ),
                 ),
-              ),
-              Positioned(
-                bottom: 10,
-                left: 0,
-                right: 0,
-                child: Center(
-                  child: _PauseButton(statusAsync: ref.watch(deviceStatusProvider)),
+                Positioned(
+                  bottom: 10,
+                  left: 0,
+                  right: 0,
+                  child: Center(
+                    child: _PauseButton(statusAsync: ref.watch(deviceStatusProvider)),
+                  ),
                 ),
-              ),
-              Positioned(
-                bottom: 10,
-                right: 10,
-                child: _NavNodesButton(statusAsync: ref.watch(deviceStatusProvider)),
-              ),
+                Positioned(
+                  bottom: 10,
+                  right: 10,
+                  child: _NavNodesButton(statusAsync: ref.watch(deviceStatusProvider)),
+                ),
+              ],
             ],
           ),
         ),
-        const Divider(height: 1, thickness: 1, color: Color(0xFFE0E0E0)),
-        // ── Joystick panel (1/4) ──────────────────────────────────────
-        Expanded(
-          flex: 2,
-          child: _JoystickPanel(
-            onLeft: _onLeftJoystick,
-            onRight: _onRightJoystick,
-            onStop: _emergencyStop,
+        if (!monitorOnly) ...[
+          const Divider(height: 1, thickness: 1, color: Color(0xFFE0E0E0)),
+          // ── Joystick panel (1/4) ──────────────────────────────────────
+          Expanded(
+            flex: 2,
+            child: _JoystickPanel(
+              onLeft: _onLeftJoystick,
+              onRight: _onRightJoystick,
+              onStop: _emergencyStop,
+            ),
           ),
-        ),
+        ],
       ],
     );
   }
@@ -451,6 +457,7 @@ class _LocalPlanningViewState extends ConsumerState<_LocalPlanningView> {
   }
 
   Future<void> _handleLongPress(Offset localPos, Size viewportSize) async {
+    if (monitorOnly) return;
     final target = _targetFromLocalPosition(localPos, viewportSize);
     if (target == null || !mounted) return;
     setState(() => _pendingTarget = target);
@@ -1376,7 +1383,7 @@ class _CameraPanelState extends ConsumerState<_CameraPanel> {
       final topics = next.valueOrNull;
       if (topics != null && ref.read(selectedPreviewTopicProvider) == null) {
         final colorTopic = topics.firstWhere(
-          (t) => t.contains('color'),
+          (t) => t.contains(monitorOnly ? 'infra1' : 'color'),
           orElse: () => '',
         );
         if (colorTopic.isNotEmpty) {

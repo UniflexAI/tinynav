@@ -49,7 +49,7 @@ class HomePage extends ConsumerWidget {
                     onTap: () => _push(context, 'Device', const DeviceTab()),
                   ),
                   const SizedBox(height: 12),
-                  _MenuCard(
+                  if (!monitorOnly) _MenuCard(
                     icon: Icons.folder_outlined,
                     iconColor: const Color(0xFF7BD8FF),
                     title: 'Map',
@@ -58,15 +58,15 @@ class HomePage extends ConsumerWidget {
                     badgeColor: const Color(0xFF4A90D9),
                     onTap: () => _push(context, 'Map', const MapTab()),
                   ),
-                  const SizedBox(height: 12),
+                  if (!monitorOnly) const SizedBox(height: 12),
                   _MenuCard(
                     icon: Icons.sports_esports_outlined,
                     iconColor: const Color(0xFF7BD8FF),
                     title: 'Operate',
-                    subtitle: 'Live map · Camera · Teleop · POI',
+                    subtitle: monitorOnly ? 'Full View · 3D · 2D · Read only' : 'Live map · Camera · Teleop · POI',
                     badge: status?.rawState == 'navigation' ? 'Navigating' : null,
                     badgeColor: const Color(0xFF45C95A),
-                    onTap: () => _push(context, 'Operate', const OperateTab()),
+                    onTap: () => _push(context, monitorOnly ? 'Operate · Read only' : 'Operate', const OperateTab()),
                   ),
                   const SizedBox(height: 24),
                   if (status != null) _QuickStatusCard(status: status),

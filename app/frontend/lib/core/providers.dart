@@ -8,6 +8,9 @@ import 'package:web_socket_channel/web_socket_channel.dart';
 
 import 'models.dart';
 
+// Only the Web build paired with app.backend.monitor uses this profile.
+const monitorOnly = bool.fromEnvironment('TINYNAV_MONITOR');
+
 final sharedPreferencesProvider = Provider<SharedPreferences>(
   (ref) => throw UnimplementedError('Override in main.dart'),
 );

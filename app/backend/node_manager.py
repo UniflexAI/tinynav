@@ -126,8 +126,16 @@ def _jet_bgr_to_scalar(arr_bgr: np.ndarray) -> np.ndarray:
 class BackendNode(Ros2NodeManager):
     """Ros2NodeManager + subscriptions needed by the HTTP/WS layer."""
 
-    def __init__(self, tinynav_db_path: str = '/tinynav/tinynav_db'):
-        super().__init__(tinynav_db_path=tinynav_db_path)
+    def __init__(self, tinynav_db_path: str = '/tinynav/tinynav_db', *, monitor=False):
+        self.monitor = monitor
+        if monitor:
+            # Skip the process manager, its command subscription and state publisher.
+            from rclpy.node import Node
+            Node.__init__(self, 'tinynav_app_monitor')
+            self.state = 'monitor'
+            self.map_path = os.path.join(tinynav_db_path, 'map')
+        else:
+            super().__init__(tinynav_db_path=tinynav_db_path)
 
         self._lock = threading.Lock()
         self.mapping_percent: float = 0.0
@@ -182,24 +190,25 @@ class BackendNode(Ros2NodeManager):
         self._tf_buffer = tf2_ros.Buffer()
         self._tf_listener = tf2_ros.TransformListener(self._tf_buffer, self)
 
-        # Publisher for POI nav target consumed by map_node via /mapping/cmd_pois
-        self._cmd_pois_pub = self.create_publisher(String, '/mapping/cmd_pois', 10)
-
-        # Manual local target for planning_node, used by the operate tab long-press tool.
-        self._target_pose_pub = self.create_publisher(Odometry, '/control/target_pose', 10)
-
-        # Latched publisher — new subscribers (cmd_vel_control) get current state immediately on connect
         _latched_qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
-        self._pause_pub = self.create_publisher(Bool, '/nav/paused', _latched_qos)
-        self._nav_active_pub = self.create_publisher(Bool, '/nav/active', _latched_qos)
         self._nav_paused = False
         self._nav_active = False
+        if not monitor:
+            # Publisher for POI nav target consumed by map_node via /mapping/cmd_pois
+            self._cmd_pois_pub = self.create_publisher(String, '/mapping/cmd_pois', 10)
 
-        # Publisher for robot action commands (sit / stand)
-        self._action_pub = self.create_publisher(String, '/service/command', 10)
+            # Manual local target for planning_node, used by the operate tab long-press tool.
+            self._target_pose_pub = self.create_publisher(Odometry, '/control/target_pose', 10)
 
-        # Publisher for teleop velocity commands
-        self._cmd_vel_pub = self.create_publisher(Twist, '/cmd_vel', 10)
+            # Latched publisher — new subscribers (cmd_vel_control) get current state immediately on connect
+            self._pause_pub = self.create_publisher(Bool, '/nav/paused', _latched_qos)
+            self._nav_active_pub = self.create_publisher(Bool, '/nav/active', _latched_qos)
+
+            # Publisher for robot action commands (sit / stand)
+            self._action_pub = self.create_publisher(String, '/service/command', 10)
+
+            # Publisher for teleop velocity commands
+            self._cmd_vel_pub = self.create_publisher(Twist, '/cmd_vel', 10)
 
         # Sensor mode detection and image subscriptions
         self._sensor_mode: str = 'unknown'  # 'looper' | 'realsense' | 'unknown'
@@ -226,6 +235,12 @@ class BackendNode(Ros2NodeManager):
 
         self._nav_progress: dict | None = None
         self.nav_progress_callbacks: list = []
+
+        if monitor:
+            self._sensor_mode = 'looper'
+            self._init_preview_topics()
+            self.create_subscription(Float32, '/battery', self._on_battery, _latched_qos)
+            return
 
         self._nav_active_pub.publish(Bool(data=False))
 
@@ -483,6 +498,9 @@ class BackendNode(Ros2NodeManager):
             self.get_logger().warn(f'Sensor detection failed: {e}')
             self._sensor_mode = 'unknown'
 
+        self._init_preview_topics()
+
+    def _init_preview_topics(self):
         topics = _IMAGE_TOPICS_LOOPER if self._sensor_mode == 'looper' else _IMAGE_TOPICS_REALSENSE
         for topic in topics:
             self._last_frame[topic] = b''
@@ -1163,15 +1181,15 @@ class NodeRunner:
         self._thread: threading.Thread | None = None
         self._ready = threading.Event()
 
-    def start(self):
-        self._thread = threading.Thread(target=self._run, daemon=True, name='rclpy-spin')
+    def start(self, *, monitor=False):
+        self._thread = threading.Thread(target=self._run, args=(monitor,), daemon=True, name='rclpy-spin')
         self._thread.start()
         if not self._ready.wait(timeout=15.0):
             raise RuntimeError('rclpy node did not start in time')
 
-    def _run(self):
+    def _run(self, monitor):
         rclpy.init()
-        self.node = BackendNode(tinynav_db_path=self._db_path)
+        self.node = BackendNode(tinynav_db_path=self._db_path, monitor=monitor)
         self._ready.set()
         try:
             rclpy.spin(self.node)

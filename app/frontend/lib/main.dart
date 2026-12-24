@@ -11,7 +11,7 @@ import 'pages/setup_page.dart';
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
   final prefs = await SharedPreferences.getInstance();
-  final savedIp = prefs.getString('device_ip');
+  final savedIp = monitorOnly && kIsWeb ? Uri.base.host : prefs.getString('device_ip');
 
   runApp(
     ProviderScope(
