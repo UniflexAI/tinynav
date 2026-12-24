@@ -394,6 +394,19 @@ def test_a_tread_above_the_robot_is_its_own_ground():
                               climb_region=_region((1, 1)))[1, 1]
 
 
+def test_what_the_floor_is_seen_under_is_measured_from_the_floor():
+    """In the climb region: a railing's board blocks though it spans less than a step, a
+    deck within a step of the floor under it does not."""
+    from planning_node import build_obstacle_map
+    from tinynav.core.robot_specs import ObstacleConfig
+    config = ObstacleConfig()
+    for under, blocks in ((8, True), (2, False)):
+        grid, origin = _riser_grid(0.0, config)
+        grid[1, 1, :under], grid[1, 1, under:under + 3] = -0.2, 0.2
+        assert build_obstacle_map(grid, origin, 0.05, robot_z=0.0, config=config,
+                                  climb_region=_region((1, 1)))[1, 1] == blocks
+
+
 def test_what_tops_out_under_the_step_height_is_floor():
     """0.10 m of band over the floor clearance tops out ~0.14 m over the floor: an
     obstacle by the span filter alone, floor under a 0.20 m step height; 0.25 m of
