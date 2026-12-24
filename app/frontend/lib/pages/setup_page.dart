@@ -3,6 +3,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../core/providers.dart';
+import 'full_view.dart';
+import 'package:flutter/foundation.dart' show kIsWeb;
 
 class SetupPage extends ConsumerStatefulWidget {
   const SetupPage({super.key});
@@ -12,7 +14,10 @@ class SetupPage extends ConsumerStatefulWidget {
 }
 
 class _SetupPageState extends ConsumerState<SetupPage> {
-  final _ipController = TextEditingController();
+  final _ipController = TextEditingController(
+    text: kIsWeb && Uri.base.port == 8781 ? Uri.base.host : '',
+  );
+  String? _viewHost;
   String? _testResult;
   bool _testOk = false;
   bool _testing = false;
@@ -30,25 +35,39 @@ class _SetupPageState extends ConsumerState<SetupPage> {
       _testing = true;
       _testResult = null;
     });
-    try {
-      final dio = Dio(BaseOptions(
-        baseUrl: 'http://$ip:8000',
-        connectTimeout: const Duration(seconds: 5),
-      ));
-      final resp = await dio.get('/device/info');
-      final data = resp.data as Map<String, dynamic>;
-      setState(() {
-        _testOk = true;
-        _testResult = 'Connected: ${data['deviceId']}  v${data['firmwareVersion']}';
-      });
-    } catch (e) {
-      setState(() {
-        _testOk = false;
-        _testResult = 'Failed: $e';
-      });
-    } finally {
-      setState(() => _testing = false);
+    final dio = Dio(BaseOptions(
+      connectTimeout: const Duration(seconds: 3),
+      receiveTimeout: const Duration(seconds: 3),
+    ));
+    Future<Map<String, dynamic>?> probe(int port, String path) async {
+      try {
+        final url = Uri(scheme: 'http', host: ip, port: port, path: path);
+        return (await dio.getUri<Map<String, dynamic>>(url)).data;
+      } on DioException {
+        return null;
+      } on FormatException {
+        return null;
+      }
     }
+
+    final results = await Future.wait([
+      probe(8000, '/device/info'),
+      probe(8777, '/frame'),
+    ]);
+    dio.close();
+    if (!mounted) return;
+    final info = results.first;
+    final view = results.last;
+    setState(() {
+      _testing = false;
+      if (_ipController.text.trim() != ip) return;
+      _testOk = info != null;
+      _viewHost = view?.containsKey('frame') == true ? ip : null;
+      final api = info == null ? 'Device API offline (8000)' : 'Connected: ${info['deviceId']}  v${info['firmwareVersion']}';
+      final video = _viewHost == null ? 'Full View offline (8777)' :
+          view?['frame'] == null ? 'Full View waiting for camera' : 'Full View online';
+      _testResult = '$api\n$video';
+    });
   }
 
   Future<void> _connect() async {
@@ -81,6 +100,10 @@ class _SetupPageState extends ConsumerState<SetupPage> {
                 const SizedBox(height: 32),
                 TextField(
                   controller: _ipController,
+                  onChanged: (_) => setState(() {
+                    _testResult = null;
+                    _viewHost = null;
+                  }),
                   decoration: const InputDecoration(
                     labelText: 'Device IP',
                     hintText: '192.168.1.100',
@@ -108,6 +131,20 @@ class _SetupPageState extends ConsumerState<SetupPage> {
                         ),
                       ),
                     ]),
+                  ),
+                if (_viewHost != null)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 12),
+                    child: FilledButton.icon(
+                      icon: const Icon(Icons.visibility_outlined),
+                      label: const Text('Full View (read only)'),
+                      onPressed: () {
+                        final host = _viewHost!;
+                        Navigator.push(context, MaterialPageRoute(
+                          builder: (_) => ReadOnlyView(host: host),
+                        ));
+                      },
+                    ),
                   ),
                 Row(children: [
                   Expanded(

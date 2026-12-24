@@ -5,6 +5,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import 'core/providers.dart';
 import 'pages/home_page.dart';
+import 'pages/full_view.dart';
 import 'pages/setup_page.dart';
 
 void main() async {
@@ -99,7 +100,9 @@ class TinyNavApp extends ConsumerWidget {
         );
       },
       // Switches automatically when deviceIpProvider changes.
-      home: ip == null ? const SetupPage() : const HomePage(),
+      home: kIsWeb && Uri.base.queryParameters['view'] == 'full'
+          ? ReadOnlyView(host: Uri.base.host)
+          : ip == null ? const SetupPage() : const HomePage(),
     );
   }
 }

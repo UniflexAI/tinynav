@@ -370,3 +370,14 @@ class _Scene extends CustomPainter {
     canvas.restore();
   }
 }
+
+class ReadOnlyView extends StatelessWidget {
+  const ReadOnlyView({super.key, required this.host});
+  final String host;
+
+  @override
+  Widget build(BuildContext context) => Scaffold(
+        appBar: AppBar(title: const Text('Full View · Read only')),
+        body: SafeArea(child: FullView(host: host)),
+      );
+}
