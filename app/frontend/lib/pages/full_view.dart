@@ -74,6 +74,8 @@ class _FeedState extends State<_Feed> {
   _Frame? frame;
   String status = 'Connecting to V8.1…';
   double yaw = 0;
+  bool fill = true;
+  double? vertical;
 
   @override
   void initState() {
@@ -149,23 +151,40 @@ class _FeedState extends State<_Feed> {
     final current = frame;
     if (current == null) return Center(child: Text(status));
     final canOrbit = current.inv != null;
-    void reset() => setState(() => yaw = 0);
+    void reset() => setState(() {
+          yaw = 0;
+          vertical = null;
+        });
     return LayoutBuilder(builder: (context, bounds) {
-      final width = math.min(bounds.maxWidth, bounds.maxHeight * 9 / 16);
+      final size = bounds.biggest;
+      if (size.isEmpty) return const SizedBox.shrink();
+      final rect = fullViewRect(size, fill: fill, vertical: vertical);
+      final excess = rect.height - size.height;
+      final width = math.min(rect.width, size.width);
       return Stack(fit: StackFit.expand, children: [
         MouseRegion(
-            cursor:
-                canOrbit ? SystemMouseCursors.grab : SystemMouseCursors.basic,
+            cursor: canOrbit || excess > .01
+                ? SystemMouseCursors.grab
+                : SystemMouseCursors.basic,
             child: GestureDetector(
               behavior: HitTestBehavior.opaque,
               onDoubleTap: reset,
+              onVerticalDragUpdate: excess > .01
+                  ? (d) {
+                      setState(() {
+                        final fraction = vertical ?? -rect.top / excess;
+                        vertical =
+                            (fraction - d.delta.dy / excess).clamp(0.0, 1.0);
+                      });
+                    }
+                  : null,
               onHorizontalDragUpdate: canOrbit
                   ? (d) => setState(() =>
                       yaw = (yaw - d.delta.dx * 30 / width).clamp(-15.0, 15.0))
                   : null,
               child: RepaintBoundary(
                   child: CustomPaint(
-                      painter: _Scene(current, dog, canOrbit ? yaw : 0))),
+                      painter: _Scene(current, dog, canOrbit ? yaw : 0, rect))),
             )),
         Positioned(
             top: 44,
@@ -176,22 +195,54 @@ class _FeedState extends State<_Feed> {
                     foregroundColor: Colors.white,
                     minimumSize: const Size(52, 30),
                     padding: const EdgeInsets.symmetric(horizontal: 8)),
-                onPressed: canOrbit ? reset : null,
+                onPressed: reset,
                 icon: const Icon(Icons.restart_alt, size: 14),
                 label: Text(canOrbit ? '${yaw.round()}°' : 'Fixed',
                     style: const TextStyle(fontSize: 11)))),
+        Positioned(
+          top: 88,
+          right: 8,
+          child: TextButton.icon(
+            style: TextButton.styleFrom(
+                backgroundColor: Colors.black54,
+                foregroundColor: Colors.white,
+                minimumSize: const Size(52, 30),
+                padding: const EdgeInsets.symmetric(horizontal: 8)),
+            onPressed: () => setState(() => fill = !fill),
+            icon: Icon(fill ? Icons.fit_screen : Icons.open_in_full, size: 14),
+            label: Text(fill ? 'Fit' : 'Fill',
+                style: const TextStyle(fontSize: 11)),
+          ),
+        ),
       ]);
     });
   }
 }
 
+// Keep the dog's feet near 75% of the viewport on entry. The normalized
+// scroll position survives new frames and viewport changes.
+Rect fullViewRect(Size viewport, {required bool fill, double? vertical}) {
+  final sx = viewport.width / 288;
+  final sy = viewport.height / 512;
+  final scale = fill ? math.max(sx, sy) : math.min(sx, sy);
+  final width = 288 * scale, height = 512 * scale;
+  final overflow = height - viewport.height;
+  final top = overflow <= 0
+      ? -overflow / 2
+      : -(vertical == null
+              ? 400 * scale - .75 * viewport.height
+              : vertical * overflow)
+          .clamp(0.0, overflow);
+  return Rect.fromLTWH((viewport.width - width) / 2, top, width, height);
+}
+
 class _Frame {
   final int id;
-  final ui.Image image, mono;
+  final ui.Image image;
   final Uint8List risk;
   final Uint8List? inv;
   final List<double> k;
-  _Frame(this.id, this.image, this.mono, this.risk, this.inv, this.k);
+  _Frame(this.id, this.image, this.risk, this.inv, this.k);
   static Future<ui.Image> jpeg(String b64) async {
     final codec = await ui.instantiateImageCodec(base64Decode(b64));
     try {
@@ -211,29 +262,25 @@ class _Frame {
         .toList();
     final id = data['id'] as int;
     final image = await jpeg(data['clean']);
-    try {
-      return _Frame(id, image, await jpeg(data['cam']), risk,
-          depth?.length == 36 * 64 && k.length == 6 ? depth : null, k);
-    } catch (_) {
-      image.dispose();
-      rethrow;
-    }
+    return _Frame(id, image, risk,
+        depth?.length == 36 * 64 && k.length == 6 ? depth : null, k);
   }
 
-  void dispose() {
-    image.dispose();
-    mono.dispose();
-  }
+  void dispose() => image.dispose();
 }
 
 class _Scene extends CustomPainter {
   final _Frame frame;
   final Go2View? dog;
   final double yaw;
-  _Scene(this.frame, this.dog, this.yaw);
+  final Rect rect;
+  _Scene(this.frame, this.dog, this.yaw, this.rect);
   @override
   bool shouldRepaint(_Scene old) =>
-      frame != old.frame || yaw != old.yaw || dog != old.dog;
+      rect != old.rect ||
+      frame != old.frame ||
+      yaw != old.yaw ||
+      dog != old.dog;
 
   // Project the observer's 5-degree pitched rays around the Go2 origin.
   // Use only observed texture. Uncovered borders stay dark.
@@ -273,11 +320,11 @@ class _Scene extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
-    final scale = math.min(size.width / 288, size.height / 512);
-    final margin = (size.width - 288 * scale) / 2;
+    final scale = rect.width / 288;
     final angle = yaw * math.pi / 180;
     canvas.save();
-    canvas.translate(margin, (size.height - 512 * scale) / 2);
+    canvas.clipRect(Offset.zero & size);
+    canvas.translate(rect.left, rect.top);
     canvas.scale(scale);
     canvas.clipRect(const Rect.fromLTWH(0, 0, 288, 512));
     final paint = Paint()
@@ -316,22 +363,12 @@ class _Scene extends CustomPainter {
           ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 9));
     dog?.draw(canvas, const Offset(144, 400), 166, angle);
     canvas.restore();
-    final w = math.min(math.min(size.width * .2, size.height * .25),
-        math.max(margin - 16, scale * 64));
-    final bottom = size.height - 54;
-    if (bottom < w * 16 / 9) return;
-    final mono = Rect.fromLTWH(8, bottom - w * 16 / 9, w, w * 16 / 9);
-    canvas.drawImageRect(
-        frame.mono,
-        Offset.zero &
-            Size(frame.mono.width.toDouble(), frame.mono.height.toDouble()),
-        mono,
-        Paint()..filterQuality = FilterQuality.low);
+    final w = math.min(128.0, math.min(size.width * .22, size.height * .25));
+    final bottom = size.height - 12;
     final map = Rect.fromLTWH(size.width - w - 8, bottom - w, w, w);
     final border = Paint()
       ..style = PaintingStyle.stroke
       ..color = Colors.white38;
-    canvas.drawRect(mono, border);
     canvas.drawRect(map, Paint()..color = const Color(0xff13242c));
     canvas.drawRect(map, border);
     canvas.save();
