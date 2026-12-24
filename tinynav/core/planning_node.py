@@ -443,7 +443,8 @@ def generate_trajectory_library_3d(
 ROTATE_DEG = np.array([d for d in range(-165, 181, 15) if d != 0], dtype=np.float64)
 #: How far apart they are (rad).
 ROTATE_STEP = float(np.deg2rad(np.diff(ROTATE_DEG).min()))
-#: How far a turn in place has to be able to drive afterwards for it to be offered.
+#: How far a turn in place has to be able to drive afterwards for it to be offered, timed at
+#: the speed any row may ask: slower, and the robot drives off before it faces its route.
 ROTATE_THEN_GO_M = 0.5
 
 
@@ -2350,10 +2351,12 @@ class PlanningNode(Node):
         along, along_params = generate_route_rows(
             init_p, init_q, line, heads, ROUTE_OFFSETS, speeds, w, dt, lattice.shape[1],
             travel, self._reach_m, *cam)
-        longest = np.pi / w + ROTATE_THEN_GO_M / self._vx_min
+        go = max(v_allow, self._vx_min)
+        longest = np.pi / w + ROTATE_THEN_GO_M / go
         turns, turn_params, turn_durations = generate_rotate_then_go(
-            init_p, init_q, np.append(np.deg2rad(ROTATE_DEG), [] if extra_turn is None else [extra_turn]), w, self._vx_min, ROTATE_THEN_GO_M, dt,
+            init_p, init_q, np.append(np.deg2rad(ROTATE_DEG), [] if extra_turn is None else [extra_turn]), w, go, ROTATE_THEN_GO_M, dt,
             int(np.ceil(longest / dt)) + 1, travel)
+        turn_params[:, 0] = self._vx_min        # what a tie goes by: a turn hardly moves
         vocab, vocab_params = generate_predefined_trajectory_vocabularies(init_p=init_p, init_q=init_q)
         rollout = (lattice.shape[1] - 1) * dt
         n = turns.shape[1]
@@ -2563,7 +2566,7 @@ class PlanningNode(Node):
              end_devs, end_goal_errs, end_goal_dxys, rooms) = self.score_trajectories(
                 trajectories, params, ESDF_map, path_dist_map, remaining_map, route_heading_map,
                 target, has_route)
-            asked = params[:, 0].copy()
+            asked = np.where(is_turn, max(v_allow, self._vx_min), params[:, 0])
             if extra is not None:
                 asked[-1] = 0.0                      # the stall's own row runs as built
             cam = ROBOT_CONFIG.cam_offset_3d.astype(float)

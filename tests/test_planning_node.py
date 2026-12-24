@@ -1165,6 +1165,21 @@ def test_every_turn_in_place_drives_on_after_it():
         assert dur <= 69 * 0.1
 
 
+def test_a_turn_in_place_is_timed_at_the_speed_it_drives_on_at():
+    """Timed at the slowest speed, every turn in place costs seconds it does not take, and
+    the robot drives off before it faces its route."""
+    node = types.SimpleNamespace(_traj_dt=0.1, _vx_min=0.2, _reach_m=2.4,
+                                 _travel=types.SimpleNamespace(angle=0.0))
+    line = np.stack([np.arange(0.0, 3.0, 0.05), np.zeros(60)], axis=1)
+    pose = _pose_facing(0.0, 0.0, np.pi)
+    def turning(v_allow):
+        _, _, durations, is_turn, _ = PlanningNode.generate_trajectories(
+            node, pose[:3], pose[3:], v_allow, line, np.zeros(60))
+        return durations[is_turn]
+    saved = turning(0.2) - turning(1.0)
+    assert np.allclose(saved, ROTATE_THEN_GO_M / 0.2 - ROTATE_THEN_GO_M / 1.0, atol=0.11), saved
+
+
 def test_and_the_top_speed_is_still_offered():
     """The floor must not eat the ceiling: whatever the clearance schedule allows has
     to still be in the lattice, or the robot never reaches it."""
