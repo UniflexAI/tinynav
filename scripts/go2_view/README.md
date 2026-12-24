@@ -51,3 +51,10 @@ For rollback, stop uniflex-v81 before restarting the previous stack.
   written. Inference stops after the last viewer disconnects. Navigation and
   sensor subscriptions continue. The UI reports processing through JPEG
   encoding, excluding camera exposure, browser and transport.
+
+When a live odometry packet arrives with a stamp over 230 ms behind the
+left camera, the observer requires a recent gyro sample and a synchronized
+stereo pair. It uses image-to-image motion and gyro rotation locally, without
+extrapolating translation from that old odometry. The HUD marks this mode
+and shows the odometry stamp gap separately. This only affects rendering.
+It cannot correct timing or drift in the native navigation stack.

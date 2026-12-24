@@ -140,7 +140,9 @@ class Causal(Shared):
         self.recent = None
         self.__dict__.pop("velocity79", None)
 
-    def predict(self, key, m, ds, dep, pose, old, K, fused, gyros, prev_stamp):
+    def predict(
+        self, key, m, ds, dep, pose, old, K, fused, gyros, prev_stamp, fused_stamp
+    ):
         def inertial(delta, s):
             ends = sorted([(t, w) for t, w in gyros if s < t <= key])
             if not ends or ends[0][0] - s > 130000000 or key - ends[-1][0] > 125000000:
@@ -173,6 +175,12 @@ class Causal(Shared):
         F = mat(fused)
         if not np.isfinite(F).all():
             return None
+        # Late odometry supplies only a gravity anchor. Propagate rotation with
+        # the actual gyro samples and estimate translation from consecutive images.
+        late = key - fused_stamp > 230000000
+        if late:
+            F = F @ inertial(np.eye(4, dtype="f"), fused_stamp)
+            A = F
         prior = inertial(bounded(A, F), ds)
         D, n = (
             (np.eye(4, dtype="f"), 0)
@@ -185,7 +193,9 @@ class Causal(Shared):
         T = A @ D
         if self.recent is not None:
             last, priorF, prev, dep0, v0 = self.recent
-            imu = inertial(bounded(priorF, F), prev_stamp)
+            imu = inertial(
+                np.eye(4, dtype="f") if late else bounded(priorF, F), prev_stamp
+            )
             imu[:3, 3] *= min(1, 0.22 / (np.linalg.norm(imu[:3, 3]) + 1e-6))
             step, count = delta(last, g, dep0, v0, k, imu, True)
             if np.trace(imu[:3, :3].T @ step[:3, :3]) < 2.98:

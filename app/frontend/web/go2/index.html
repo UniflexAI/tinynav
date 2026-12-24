@@ -20,7 +20,7 @@ aside{display:flex;flex-direction:column;gap:12px}.card{border:1px solid #ffffff
 <div class="card mapcard"><div class="row"><b>局部俯视图</b><small>前方 ↑　9.5 cm / 格</small></div><canvas id="map" width="576" height="576"></canvas><div class="legend"><span><i style="background:#63dbc0"></i>低风险候选</span><span><i style="background:#efb75e"></i>待确认</span><span><i style="background:#fc796c"></i>障碍</span><span><i style="background:#34434f"></i>未知</span></div></div>
 <div class="card meter"><div class="row" style="border:0;margin:0;padding:0"><b>实时性能</b><small>Orin Nano · MAXN</small></div>
 <div class="stats"><div><strong id="fps">—</strong><small>出图 FPS</small></div><div><strong id="ms">—</strong><small>出图 ms</small></div><div><strong id="lag">—</strong><small>深度差 ms</small></div></div>
-<div class="row">视觉里程计<span id="vo">—</span></div><div class="row">规划栅格<span id="grid">—</span></div><div class="row">轨迹发布<span id="path">—</span></div></div>
+<div class="row">融合位姿时间差<span id="pose">—</span></div><div class="row">视觉里程计<span id="vo">—</span></div><div class="row">规划栅格<span id="grid">—</span></div><div class="row">轨迹发布<span id="path">—</span></div></div>
 <footer>只读预览 · 控制输出已隔离<br>画面含推算区域，俯视图不用于控制。半写实色调为示意，Go2 步态未与关节同步。</footer></aside></main>
 <script>
 const $=id=>document.getElementById(id),view=$('view'),ctx=view.getContext('2d'),tmp=document.createElement('canvas')
@@ -78,12 +78,12 @@ function paint(){
  ctx.save();ctx.beginPath();ctx.roundRect(16,753,130,254,10);ctx.clip();ctx.fillStyle='#0c131aed';ctx.fillRect(16,753,130,254);ctx.drawImage(f.cam,19,756,124,220);ctx.fillStyle='#fff';ctx.font='18px system-ui';ctx.fillText('单目输入',41,998);ctx.restore()
  map(f)
  $('fps').textContent=f.fps.toFixed(2);$('ms').textContent=f.ms;$('lag').textContent=f.lag
- $('source').textContent=(f.kind==='pair'?'当前双目补深':'共享深度')+(f.ok?'':' · 重建中')
+ $('pose').textContent=f.poseLag+' ms';$('source').textContent=(f.kind==='pair'?'当前双目补深':'共享深度')+(f.poseLag>230?' · 局部估计':'')+(f.ok?'':' · 重建中')
 }
 function state(label,valid=false){
  $('state').classList.toggle('on',valid);$('state').textContent='● '+label
  $('mask').hidden=valid||paused
- if(!valid&&!paused){$('mask').textContent=label;$('source').textContent='';for(let id of ['fps','ms','lag'])$(id).textContent='—'
+ if(!valid&&!paused){$('mask').textContent=label;$('source').textContent='';for(let id of ['fps','ms','lag','pose'])$(id).textContent='—'
  for(let id of ['map','mini'])$(id).getContext('2d').clearRect(0,0,576,576)}
 }
 function image(s){let i=new Image();i.src='data:image/jpeg;base64,'+s;return i.decode().then(()=>i)}

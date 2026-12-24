@@ -153,7 +153,8 @@ def run():
             if (
                 key <= prev
                 or K is None
-                or key - ts > 230000000
+                or not ts
+                or clock() - fused[ts][0] > 0.65
                 or clock() - left[key][0] > 0.12
             ):
                 server.state = "等待同步左目和融合位姿"
@@ -164,7 +165,7 @@ def run():
                 lock.wait_for(lambda: max(left, default=0) > key, timeout=0.011)
                 key = max(left)
                 ts = max((s for s in fused if s <= key), default=0)
-                if key - ts > 230000000:
+                if not ts or clock() - fused[ts][0] > 0.65:
                     continue
             ds = max((s for s in early if s <= key and s in left), default=0)
             ref = min(
@@ -179,14 +180,24 @@ def run():
             source = left[key]
             f = fused[ts][1]
             samples = list(gyro)
+            lag = key - ts
+            local = lag > 230000000
+            if local and (not samples or abs(samples[-1][0] - key) > 120000000):
+                server.state = "等待惯性数据"
+                lock.wait(0.025)
+                continue
             rk = min(right, key=lambda s: abs(s - key), default=0)
-            if key - ds > 430000000 and bf and abs(key - rk) < 5000000:
+            if (local or key - ds > 430000000) and bf and abs(key - rk) >= 5000000:
+                lock.wait_for(lambda: key in right, timeout=0.009)
+                if key in right:
+                    rk = key
+            if (local or key - ds > 430000000) and bf and abs(key - rk) < 5000000:
                 kind = "pair"
                 ds = key
                 pose = f
                 old = source[1]
                 other = right[rk][1]
-            elif ds and key - ds <= 600000000:
+            elif not local and ds and key - ds <= 600000000:
                 kind = "early"
                 dep = early[ds][1]
                 old = left[ds][1]
@@ -205,7 +216,7 @@ def run():
                     server.state = "双目纹理不足"
                     continue
             data = model.predict(
-                key, source[1], ds, dep, pose, old, K, f, samples, prev
+                key, source[1], ds, dep, pose, old, K, f, samples, prev, ts
             )
             if data is None:
                 server.state = "深度无效"
@@ -213,6 +224,7 @@ def run():
             prev = key
             frame = output(model, source, key, ds, data, kind)
             server.state = "在线"
+            frame["poseLag"] = round(lag / 1e6)
             server.publish(frame)
         except Exception:
             server.state = "重置可视化"
