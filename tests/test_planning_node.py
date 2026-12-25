@@ -1080,13 +1080,14 @@ def test_strict_follow_does_not_face_away_from_the_route():
     ends = np.stack([np.full(7, 0.5), np.zeros(7), np.radians(deg)], axis=1)
     offsets = np.array([0.0, 0.1] + [np.nan] * 5)
     arcs, turn = np.arange(7) == 2, np.isin(np.arange(7), (3, 4, 5))
-    def open_from(heading, blocked):
+    def open_from(heading, blocked, stand=False):
         scores = np.where(np.isfinite(offsets) & blocked, np.inf, 0.0)
         out = faces_route(scores, ends, np.radians(heading), offsets, arcs, turn, line,
-                          np.zeros(40), 0.0)
+                          np.zeros(40), 0.0, stand)
         return list(deg[np.isfinite(out)])
     assert open_from(0.0, False) == [0.0, 80.0, 15.0, -75.0, 170.0]
     assert open_from(0.0, True) == [80.0, 170.0]
+    assert open_from(0.0, False, stand=True) == [0.0, 80.0, 170.0]
     assert open_from(30.0, True) == [80.0, 15.0, 170.0]
     assert open_from(179.0, True) == [80.0, 15.0, -75.0, 120.0, 170.0]
 

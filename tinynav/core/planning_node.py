@@ -1380,21 +1380,22 @@ def on_route_only(scores, offsets, arcs, stand):
     return scores
 
 
-def faces_route(scores, ends, start, offsets, arcs, is_turn, line, heads, travel):
+def faces_route(scores, ends, start, offsets, arcs, is_turn, line, heads, travel, stand):
     """Strict follow: `scores` with the forward rows closed that face over 90 deg off the
     way the route runs (a turn in place against the route here, another row where it ends).
-    With no row along the route open, a turn in place may not face further off it than the
-    robot does either: turned away, the camera no longer sees what is on the route, and
-    noise there is never cleared. A robot that is further off already may turn back.
-    `ends` (n, 3) x, y of the camera and heading, `start` the robot's own heading; `offsets`
-    and `arcs` as on_route_only's, `line` and `heads` route_ahead's."""
+    With no row along the route open, or while the robot is to `stand` for what is on it, a
+    turn in place may not face further off it than the robot does either: turned away, the
+    camera no longer sees what is on the route, and noise there is never cleared. A robot
+    that is further off already may turn back.
+    `ends` (n, 3) x, y of the camera and heading, `start` the robot's own heading; `offsets`,
+    `arcs` and `stand` as on_route_only's, `line` and `heads` route_ahead's."""
     k = np.argmin(np.hypot(ends[:, None, 0] - line[:, 0], ends[:, None, 1] - line[:, 1]), axis=1)
     off = np.abs(wrap_angle(ends[:, 2] + travel - heads[np.where(is_turn, 0, k)]))
     here = abs(wrap_angle(start + travel - heads[0]))
     along = np.isfinite(offsets)
     away = (arcs | is_turn | along) & (off > max(here, np.pi / 2) + 1e-3)
     scores = np.where(away, np.inf, scores)
-    if not np.isfinite(scores[along]).any():
+    if stand or not np.isfinite(scores[along]).any():
         scores = np.where(is_turn & (off > here + 1e-3), np.inf, scores)
     return scores
 
@@ -2642,7 +2643,7 @@ class PlanningNode(Node):
                 scores = faces_route(
                     scores, np.stack([*camera_of(ends, *cam), heading_of_pose7(ends)], axis=1),
                     float(heading_of_pose7(trajectories[0, 0])), offsets, arcs, is_turn,
-                    line, heads, self._travel.angle)
+                    line, heads, self._travel.angle, stand)
                 scores = on_route_only(scores, offsets, arcs, stand)
                 if self._turning_back and rem is not None and extra is None:
                     scores = finish_turn_back(scores, carry, self._turn_heading + self._travel.angle, heads)
