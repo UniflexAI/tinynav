@@ -40,6 +40,8 @@ def load_basis(path=None) -> Basis:
     with np.load(path or basis_path()) as z:
         mean = np.ascontiguousarray(z['mean'], dtype=np.float32)
         components = np.ascontiguousarray(z['components'], dtype=np.float32)
+    if mean.ndim != 1 or components.ndim != 2 or components.shape[1] != len(mean) or len(components) > len(mean):
+        raise ValueError(f'a basis is mean (C,) and components (k <= C, C); got {mean.shape} and {components.shape}')
     digest = hashlib.sha256(mean.tobytes() + components.tobytes()).hexdigest()[:12]
     return Basis(digest, mean, components)
 
@@ -78,7 +80,7 @@ class FlexGlueTRT:
         self.matcher = Session(root / f'flexglue_matcher_prescale_cuda_{arch}.plan')
         self._cache = OrderedDict()
         self._basis_path = basis_path(root)
-        self._basis = None  # a Basis once loaded; the exception if it would not load
+        self._basis = None  # a Basis once loaded; why not, if it would not load
         self._warned_basis = False
 
     @property
@@ -88,9 +90,11 @@ class FlexGlueTRT:
             try:
                 self._basis = load_basis(self._basis_path)
             except Exception as e:  # noqa: BLE001 -- a missing, cut-short or malformed file alike
-                self._basis = e
-        if isinstance(self._basis, Exception):
-            raise self._basis
+                self._basis = f'FlexGlue basis {self._basis_path} is unusable: {e!r}'
+        if isinstance(self._basis, str):
+            # A new exception each time: one kept and raised again would hold on to its last
+            # raiser's frames, and the features they read.
+            raise RuntimeError(self._basis)
         return self._basis
 
     def describe(self, image):

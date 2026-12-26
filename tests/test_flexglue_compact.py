@@ -1,8 +1,10 @@
 """The compact FlexGlue map description: its round trip, and which description a match uses.
 No TensorRT: the engines are never built, describe() is stubbed."""
+import gc
 import os
 import tempfile
 import unittest
+import weakref
 
 import numpy as np
 
@@ -189,6 +191,42 @@ class WhichDescription(unittest.TestCase):
             flexglue.load_basis = real
         self.assertEqual(fg.described, 2)
         self.assertEqual(len(loads), 1)
+
+    def test_a_remembered_basis_failure_raises_a_new_exception_each_time(self):
+        fg = _Stub(self.value, os.path.join(self.dir.name, 'missing.npz'))
+        raised = []
+        for _ in range(2):
+            with self.assertRaisesRegex(RuntimeError, 'missing.npz') as caught:
+                fg.basis
+            raised.append(caught.exception)
+        self.assertIsNot(raised[0], raised[1])
+
+    def test_a_missing_basis_keeps_no_record_alive(self):
+        """One exception raised again for every record would hold each raiser's frame, and
+        the features in it, for as long as the matcher lives."""
+        class Features(dict):  # a dict that a weakref can point at
+            pass
+
+        fg = _Stub(self.value, os.path.join(self.dir.name, 'missing.npz'))
+        records = []
+        with self.assertLogs(flexglue.log, 'WARNING'):  # and not a capture that keeps the log's records
+            for _ in range(3):
+                features = Features({COMPACT_KEY: compress_description(self.value, self.basis)})
+                records.append(weakref.ref(features))
+                fg._description(features, np.zeros((4, 4), np.uint8))
+                del features
+        gc.collect()
+        self.assertEqual([r() for r in records], [None] * 3)
+
+    def test_a_basis_of_the_wrong_shape_does_not_load(self):
+        bad = os.path.join(self.dir.name, 'bad.npz')
+        np.savez(bad, mean=np.zeros(256, np.float32), components=np.zeros((32, 128), np.float32))
+        with self.assertRaises(ValueError):
+            load_basis(bad)
+        fg = _Stub(self.value, bad)
+        with self.assertLogs(flexglue.log, 'WARNING'):
+            out = fg._description({COMPACT_KEY: compress_description(self.value, self.basis)}, np.zeros((4, 4), np.uint8))
+        self.assertIs(out, self.value)
 
     def test_add_features_compact_stores_only_the_compact_key(self):
         fg = _Stub(self.value, self.path)
