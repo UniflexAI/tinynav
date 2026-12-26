@@ -14,6 +14,66 @@ from tinynav.core.robot_specs import ROBOT_CONFIG
 # Module-level logger for cases where self.get_logger() is not available
 logger = logging.getLogger(__name__)
 
+
+def stamp_ns(stamp):
+    return stamp.sec * 1_000_000_000 + stamp.nanosec
+
+
+class TurnRatePID:
+    """Bounded trim on the planner's signed in-place yaw rate (rad/s).
+
+    Opt in with --ros-args -p use_turn_rate_pid:=true. Requires the
+    camera-frame gyro from imu_propagator_node on /slam/odometry.
+    """
+
+    kp, ki, kd = 0.32, 0.8, 0.01
+
+    def __init__(self, minimum, maximum):
+        self.minimum = minimum
+        self.maximum = maximum
+        self.reset()
+
+    def reset(self):
+        self.target = 0.0
+        self.bias = 0.0
+        self.stamp = None
+
+    def correct(self, target, path_header, odom, receipt_age):
+        stamp = stamp_ns(odom.header.stamp)
+        plan_stamp = stamp_ns(path_header.stamp)
+        # imu_propagator_node writes camera-frame gyro. Body +z is camera -y.
+        rate = -odom.twist.twist.angular.y
+        if (odom.child_frame_id != 'camera' or odom.header.frame_id != 'world'
+                or path_header.frame_id != 'world' or min(stamp, plan_stamp) <= 0
+                or abs(stamp - plan_stamp) > 200_000_000 or receipt_age > 0.2
+                or not np.isfinite(rate) or abs(rate) > 2 * self.maximum or rate * target <= 0.0):
+            self.reset()
+            return target
+
+        dt = 0.0 if self.stamp is None else (stamp - self.stamp) * 1e-9
+        same_target = self.stamp is not None and abs(target - self.target) <= 1e-6
+        if same_target and dt == 0.0:
+            return self.output
+        if not same_target or not 0.01 <= dt <= 0.2:
+            self.bias = 0.0
+            self.output = target
+        else:
+            # Derivative on measurement. Integrate once per new gyro sample
+            # and only when the error is not driving further into saturation.
+            sign = np.sign(target)
+            low = max(self.minimum, 0.8 * abs(target))
+            high = min(self.maximum, 1.2 * abs(target))
+            error = abs(target) - sign * rate
+            pd = self.kp * error - self.kd * sign * (rate - self.rate) / dt
+            demand = abs(target) + pd + self.bias
+            if not ((demand >= high and error > 0) or (demand <= low and error < 0)):
+                self.bias = np.clip(self.bias + self.ki * error * dt, low - abs(target), high - abs(target))
+            self.output = float(sign * np.clip(abs(target) + pd + self.bias, low, high))
+
+        self.target, self.stamp, self.rate = target, stamp, rate
+        return self.output
+
+
 class CmdVelControlNode(Node):
     def __init__(self):
         super().__init__('cmd_vel_control_node')
@@ -53,6 +113,11 @@ class CmdVelControlNode(Node):
         # Static-friction compensation: very small vx often cannot move the robot.
         self.min_effective_linear_speed = self.robot.min_linear_vel
         self.min_effective_angular_speed = self.robot.min_angular_vel
+        self.turn_pid = None
+        self.in_place = False
+        self.pose_received_at = None
+        if self.declare_parameter('use_turn_rate_pid', False).value:
+            self.turn_pid = TurnRatePID(self.min_effective_angular_speed, self.max_angular_speed)
         self.linear_engage_threshold = 0.04
         self.fixed_reverse_speed = 0.3
         # Hack: if path first segment points far away from robot heading,
@@ -72,6 +137,8 @@ class CmdVelControlNode(Node):
 
     def _on_paused(self, msg: Bool):
         self._paused = msg.data
+        if self._paused and self.turn_pid is not None:
+            self.turn_pid.reset()
         if not self._paused:
             # Reset prev_cmd so resume starts from zero cleanly
             self.prev_cmd = Twist()
@@ -80,6 +147,8 @@ class CmdVelControlNode(Node):
         was_active = self._nav_active
         self._nav_active = bool(msg.data)
         if was_active and not self._nav_active:
+            if self.turn_pid is not None:
+                self.turn_pid.reset()
             self.latest_cmd = Twist()
             self.prev_cmd = Twist()
             self.last_path_update_time = None
@@ -88,6 +157,8 @@ class CmdVelControlNode(Node):
             self.cmd_pub.publish(Twist())
 
     def pose_callback(self, msg):
+        if self.turn_pid is not None and (self.pose is None or msg.header.stamp != self.pose.header.stamp):
+            self.pose_received_at = time.monotonic()
         self.pose = msg
 
     def _clamp_step(self, target: float, current: float, max_delta: float) -> float:
@@ -126,6 +197,8 @@ class CmdVelControlNode(Node):
         # Reverse is a predefined planner vocabulary: straight back at fixed speed.
         # Do not smooth or re-lock it here; just pass it through while stale/paused guards still work.
         if target_cmd.linear.x < 0.0:
+            if self.turn_pid is not None:
+                self.turn_pid.reset()
             out.linear.x = target_cmd.linear.x
             out.angular.z = 0.0
             self.cmd_pub.publish(out)
@@ -155,15 +228,24 @@ class CmdVelControlNode(Node):
             else:
                 out.angular.z = 0.0
 
+        if self.turn_pid is not None:
+            if self.in_place and out.linear.x == 0.0 and out.angular.z != 0.0 and age <= stale_slow_s:
+                out.angular.z = self.turn_pid.correct(
+                    out.angular.z, self.path.header, self.pose, now - self.pose_received_at
+                )
+            else:
+                self.turn_pid.reset()
+
         self.cmd_pub.publish(out)
         self.prev_cmd = out
         
     def path_callback(self, msg):
         if not self._nav_active:
             return
-        if msg is None or self.pose is None:
-            return
-        if len(msg.poses) < 2:
+        if msg is None or self.pose is None or len(msg.poses) < 2:
+            self.in_place = False
+            if self.turn_pid is not None:
+                self.turn_pid.reset()
             return
         self.path = msg
 
@@ -191,6 +273,11 @@ class CmdVelControlNode(Node):
         T_robot_2 = T2 @ self.T_robot_to_camera
         T_robot_2_to_1 = np.linalg.inv(T_robot_1) @ T_robot_2
         p = T_robot_2_to_1[:3, 3]
+        # Only the zero-speed lattice has identical world positions. Its
+        # heading comes from orientation, never from inverse-matrix roundoff.
+        self.in_place = self.turn_pid is not None and np.array_equal(T1[:3, 3], T2[:3, 3])
+        if self.in_place:
+            p = np.zeros(3)
         heading_err = float(np.arctan2(p[1], p[0]))
         # dt must match actual spacing between published Path poses, not raw trajectory dt.
         dt = self.planner_dt * self.path_pose_stride * max(1, step_idx)
