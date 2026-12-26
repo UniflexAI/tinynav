@@ -347,6 +347,12 @@ You can combine multiple extras in one command:
 uv sync --extra unitree --extra 3dgs
 ```
 
+## Unitree planning in Isaac Sim
+
+[Run Go2 or H1 through the planning lab corridor](docs/isaac_unitree.md)
+with Isaac Sim 6.3 and ROS 2 Jazzy. The example feeds measured robot motion
+and synthetic depth to the planner. It needs no Unitree hardware or TensorRT plans.
+
 # Next Steps
 - [ ] **High Optimization NN models**:
       Support real-time perception processing at >= 30fps.

@@ -1,17 +1,42 @@
 """Shared synthetic scene helpers for the planning lab.
 
-Used by the ROS-backed web simulator. Keeps box geometry, camera pose and
+Used by the ROS-backed web simulator and Isaac Sim. Keeps box geometry, camera pose and
 depth rendering in one place so we do not grow a second copy of the same sim.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from tool.simulator.map_volume import MapVolume, raycast_map
+if TYPE_CHECKING:
+    from tool.simulator.map_volume import MapVolume
+
+
+CAMERA_DEFAULTS = {
+    "width": 160,
+    "image_height": 100,
+    "fx": 80.0,
+    "fy": 50.0,
+    "max_range": 8.0,
+    "mount_height": 0.45,
+}
+
+
+def l_corridor_objects() -> list[dict[str, Any]]:
+    """L-shaped corridor shared by the web and Isaac Sim planning examples."""
+    return [
+        box("lower_horizontal_wall", [1.8, -0.85, 0.65], [5.6, 0.3, 1.3]),
+        box("upper_horizontal_wall_before_turn", [1.15, 0.85, 0.65], [4.3, 0.3, 1.3]),
+        box("inside_corner_block", [3.45, 0.85, 0.65], [0.3, 0.3, 1.3]),
+        box("left_vertical_wall_after_turn", [3.15, 2.8, 0.65], [0.3, 3.6, 1.3]),
+        box("right_vertical_wall", [4.85, 2.55, 0.65], [0.3, 5.1, 1.3]),
+        box("entry_left_stub", [-1.05, 0.85, 0.65], [0.8, 0.3, 1.3]),
+        box("entry_right_stub", [-1.05, -0.85, 0.65], [0.8, 0.3, 1.3]),
+        box("far_end_cap", [4.0, 5.25, 0.65], [2.0, 0.3, 1.3]),
+    ]
 
 
 @dataclass
@@ -101,6 +126,8 @@ def render_depth(
     best = np.where(hit_ground, t_ground, best)
 
     if map_volume is not None:
+        from tool.simulator.map_volume import raycast_map
+
         t_map = raycast_map(origin, rays, z_cam, max_range, map_volume)
         best = np.where(np.isfinite(t_map) & (t_map < best), t_map, best)
 

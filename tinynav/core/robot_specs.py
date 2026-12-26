@@ -107,6 +107,14 @@ G1_CONFIG = RobotConfig(
     obstacle=ObstacleConfig(robot_z_bottom=-0.8, robot_z_top=0.6),
 )
 
+# Conservative planning envelope for the Isaac Sim H1 example only.
+H1_CONFIG = RobotConfig(
+    name='h1', shape='square',
+    length=0.5, width=0.7, camera_x=0.15,
+    safety_radius=0.1, max_linear_vel=0.5, max_angular_vel=0.7,
+    obstacle=ObstacleConfig(robot_z_bottom=-0.8, robot_z_top=0.8),
+)
+
 ROBOT_TYPE = os.environ.get("ROBOT_TYPE", "go2").strip().lower()
 try:
     ROBOT_CONFIG = globals()[f"{ROBOT_TYPE.upper()}_CONFIG"]

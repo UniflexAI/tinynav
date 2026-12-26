@@ -22,26 +22,24 @@ from typing import Any
 import cv2
 import numpy as np
 import rclpy
-from cv_bridge import CvBridge
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from geometry_msgs.msg import Twist
-from nav_msgs.msg import OccupancyGrid, Odometry, Path as RosPath
+from nav_msgs.msg import OccupancyGrid, Path as RosPath
 from pydantic import BaseModel
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
-from rclpy.qos import DurabilityPolicy, QoSProfile
-from scipy.spatial.transform import Rotation as R
-from sensor_msgs.msg import CameraInfo, Image, PointCloud
-from std_msgs.msg import Bool
+from sensor_msgs.msg import PointCloud
 
 from tinynav.core.robot_specs import GO2_CONFIG
 from tinynav.core import robot_specs as robot_specs_mod
 from tool.simulator.map_volume import MapVolume
+from tool.simulator.planning_inputs import PlanningInputs
 from tool.simulator.planning_scene import (
+    CAMERA_DEFAULTS,
     SimObject,
-    cam_size,
+    l_corridor_objects,
     footprint_polygon_xy,
     image_u8_payload,
     make_camera_pose_from_config,
@@ -65,33 +63,11 @@ def _default_tinynav_db_path() -> Path:
 
 
 MAPS_ROOT = _default_tinynav_db_path() / "maps"
-CAMERA_DEFAULTS = {
-    "width": 160,
-    "image_height": 100,
-    "fx": 80.0,
-    "fy": 50.0,
-    "max_range": 8.0,
-    "mount_height": 0.45,
-}
 ROBOT_PRESETS = {
     name.removesuffix("_CONFIG").lower(): asdict(getattr(robot_specs_mod, name))
     for name in dir(robot_specs_mod)
     if name.endswith("_CONFIG") and name != "ROBOT_CONFIG"
 }
-
-
-def l_corridor_objects() -> list[dict[str, Any]]:
-    """L-shaped corridor used as the default web-sim planning scene."""
-    return [
-        {"name": "lower_horizontal_wall", "kind": "box", "center": [1.8, -0.85, 0.65], "size": [5.6, 0.3, 1.3]},
-        {"name": "upper_horizontal_wall_before_turn", "kind": "box", "center": [1.15, 0.85, 0.65], "size": [4.3, 0.3, 1.3]},
-        {"name": "inside_corner_block", "kind": "box", "center": [3.45, 0.85, 0.65], "size": [0.3, 0.3, 1.3]},
-        {"name": "left_vertical_wall_after_turn", "kind": "box", "center": [3.15, 2.8, 0.65], "size": [0.3, 3.6, 1.3]},
-        {"name": "right_vertical_wall", "kind": "box", "center": [4.85, 2.55, 0.65], "size": [0.3, 5.1, 1.3]},
-        {"name": "entry_left_stub", "kind": "box", "center": [-1.05, 0.85, 0.65], "size": [0.8, 0.3, 1.3]},
-        {"name": "entry_right_stub", "kind": "box", "center": [-1.05, -0.85, 0.65], "size": [0.8, 0.3, 1.3]},
-        {"name": "far_end_cap", "kind": "box", "center": [4.0, 5.25, 0.65], "size": [2.0, 0.3, 1.3]},
-    ]
 
 
 def _robot_dict(name: str | None = None) -> dict[str, Any]:
@@ -112,17 +88,6 @@ def default_config(robot_name: str | None = None) -> dict[str, Any]:
         "map_name": None,
         "objects": l_corridor_objects(),
     }
-
-
-def odom_from_T(T: np.ndarray, stamp, frame_id: str = "world", child_frame_id: str = "camera") -> Odometry:
-    quat = R.from_matrix(T[:3, :3]).as_quat()
-    msg = Odometry()
-    msg.header.stamp = stamp
-    msg.header.frame_id = frame_id
-    msg.child_frame_id = child_frame_id
-    msg.pose.pose.position.x, msg.pose.pose.position.y, msg.pose.pose.position.z = map(float, T[:3, 3])
-    msg.pose.pose.orientation.x, msg.pose.pose.orientation.y, msg.pose.pose.orientation.z, msg.pose.pose.orientation.w = map(float, quat)
-    return msg
 
 
 def grid_payload(msg: OccupancyGrid, data_u8: np.ndarray) -> dict[str, Any]:
@@ -217,7 +182,7 @@ def map_config_for_path(map_path: str, start_xy: list[float] | None = None, yaw_
 class RosPlanningSimNode(Node):
     def __init__(self):
         super().__init__("tinynav_ros_planning_sim")
-        self.bridge = CvBridge()
+        self.inputs = PlanningInputs(self)
         self.lock = threading.RLock()
         self.config = default_config()
         self.map_volume: MapVolume | None = None
@@ -236,15 +201,6 @@ class RosPlanningSimNode(Node):
         self.collision = False
         self.geom_footprint: list[list[float]] = []
         self.running = True
-
-        self.depth_pub = self.create_publisher(Image, "/slam/depth", 10)
-        self.odom_visual_pub = self.create_publisher(Odometry, "/slam/odometry_visual", 10)
-        self.odom_pub = self.create_publisher(Odometry, "/slam/odometry", 10)
-        self.target_pub = self.create_publisher(Odometry, "/control/target_pose", 10)
-        self.camera_info_pub = self.create_publisher(CameraInfo, "/camera/camera/infra2/camera_info", 10)
-        latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
-        self.nav_active_pub = self.create_publisher(Bool, "/nav/active", latched)
-        self.nav_paused_pub = self.create_publisher(Bool, "/nav/paused", latched)
 
         self.create_subscription(Twist, "/cmd_vel", self.cmd_callback, 10)
         self.create_subscription(RosPath, "/planning/trajectory_path", self.path_callback, 10)
@@ -323,31 +279,6 @@ class RosPlanningSimNode(Node):
         with self.lock:
             self.last_esdf_grid = grid_payload(msg, clearance)
 
-    def publish_camera_info(self, stamp, config: dict[str, Any]) -> None:
-        cam = config["camera"]
-        width, height = cam_size(cam)
-        fx, fy = float(cam["fx"]), float(cam["fy"])
-        cx, cy = (width - 1) / 2.0, (height - 1) / 2.0
-        msg = CameraInfo()
-        msg.header.stamp = stamp
-        msg.header.frame_id = "camera"
-        msg.width, msg.height = width, height
-        msg.k = [fx, 0.0, cx, 0.0, fy, cy, 0.0, 0.0, 1.0]
-        msg.p = [fx, 0.0, cx, 0.0, 0.0, fy, cy, -0.06 * fx, 0.0, 0.0, 1.0, 0.0]
-        self.camera_info_pub.publish(msg)
-
-    def publish_target(self, stamp, config: dict[str, Any]) -> None:
-        target = config.get("target", [4.0, 0.0, 0.0])
-        msg = Odometry()
-        msg.header.stamp = stamp
-        msg.header.frame_id = "world"
-        msg.child_frame_id = "target"
-        msg.pose.pose.position.x = float(target[0])
-        msg.pose.pose.position.y = float(target[1])
-        msg.pose.pose.position.z = float(target[2] if len(target) > 2 else 0.0)
-        msg.pose.pose.orientation.w = 1.0
-        self.target_pub.publish(msg)
-
     def integrate_cmd(self, dt: float) -> None:
         if self.collision:
             self.last_cmd = Twist()
@@ -387,18 +318,7 @@ class RosPlanningSimNode(Node):
         with self.lock:
             self.last_depth = depth
 
-        stamp = self.get_clock().now().to_msg()
-        depth_msg = self.bridge.cv2_to_imgmsg(depth, encoding="32FC1")
-        depth_msg.header.stamp = stamp
-        depth_msg.header.frame_id = "camera"
-        odom_msg = odom_from_T(T_cam, stamp)
-        self.depth_pub.publish(depth_msg)
-        self.odom_visual_pub.publish(odom_msg)
-        self.odom_pub.publish(odom_msg)
-        self.publish_camera_info(stamp, config)
-        self.publish_target(stamp, config)
-        self.nav_active_pub.publish(Bool(data=True))
-        self.nav_paused_pub.publish(Bool(data=False))
+        self.inputs.publish(self.get_clock().now().to_msg(), config, T_cam, depth)
 
     def frame(self) -> dict[str, Any]:
         with self.lock:
