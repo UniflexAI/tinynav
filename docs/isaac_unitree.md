@@ -1,6 +1,6 @@
 # Unitree planning in Isaac Sim
 
-Drive a Unitree Go2 or H1 through the planning lab's L-shaped corridor.
+Drive a Unitree Go2 or H1 in the planning lab's L-shaped corridor.
 Isaac Sim runs its bundled flat-ground locomotion policy. TinyNav chooses
 the path and velocity. A goal two metres ahead makes a short first run.
 
@@ -62,6 +62,11 @@ python -m tinynav.platforms.simulator_control --ros-args \
   -r "/cmd_vel:=/isaac/${ROBOT_TYPE}/cmd_vel"
 ```
 
+Give both nodes time to start before launching the simulator, especially
+on a cold filesystem. From a Jazzy shell in the same ROS domain,
+`ros2 topic info /planning/trajectory_path` should show one publisher and
+one subscription. The planner also compiles Numba kernels on its first frame.
+
 **3. Simulator.** Use a clean shell with Isaac Sim's Python and its bundled
 [ROS 2 bridge](https://docs.isaacsim.omniverse.nvidia.com/6.3.0/installation/install_ros.html).
 Keep the TinyNav virtual environment out of this shell. Set `ISAAC_ROOT`
@@ -96,9 +101,12 @@ line. Arrival uses the same 0.5 m horizontal radius as TinyNav's POIs, measured
 from the control centre. Each goal also requires a nonzero forward or reverse
 command within the last 0.5 s of simulation time.
 A wall overlap, a fallen robot, or the time limit ends the run without
-success. Use `--timeout 150` for more simulation time on a cold start.
+success. Use `--timeout 150` for a longer route. This adjusts simulation
+time only. The startup wait has its own wall-clock limit.
 
-For the L turn, restart all three processes to clear the occupancy grid.
+### Go2 corner example
+
+Restart all three processes with `ROBOT_TYPE=go2` to clear the occupancy grid.
 A local planner can stall when the destination is behind the inside wall.
 Give it a visible intermediate point on the first leg. Each `--via`
 advances at the same arrival radius without stopping the policy.
@@ -107,9 +115,12 @@ advances at the same arrival radius without stopping the policy.
 "${ISAAC_ROOT}/python.sh" tool/simulator/isaac_unitree.py --via 4.3 0 --goal 3.9 4.4 --headless
 ```
 
-If the command count stays at zero, compare the domain and robot names, then check
-`ros2 topic info /isaac/$ROBOT_TYPE/cmd_vel`. The planner compiles its
-Numba kernels on the first frame.
+Use the straight run for H1. In a headless test, H1 kept drifting forward
+as it turned at the Go2 waypoint and its planning footprint touched the
+outer wall. The example stopped and reported failure.
+
+If the command count stays at zero, compare the domain and robot names,
+then check `ros2 topic info /isaac/$ROBOT_TYPE/cmd_vel`.
 
 ## Check without Isaac Sim
 
@@ -124,7 +135,8 @@ python -m pytest -q tests/test_isaac_unitree.py tests/test_sim_collision.py
 With the same isolated domain settings and no other nodes running,
 exercise both routes through ROS, the planner and the controller.
 These checks use an ideal planar drive in place of the learned policy.
-They can verify the ROS loop independently of an Isaac Sim run.
+They check the ROS loop independently of Isaac Sim. The ideal drive does
+not reproduce H1's forward drift during a turn.
 
 ```bash
 ROBOT_TYPE=go2 python -m tests.check_isaac_planning_loop
