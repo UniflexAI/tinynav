@@ -2,6 +2,7 @@
 
 import argparse
 import os
+import sys
 import time
 
 
@@ -11,6 +12,7 @@ def run(app, args):
     import isaacsim.core.experimental.utils.stage as stages
     import isaacsim.core.experimental.utils.transform as transforms
     import numpy as np
+    import omni.replicator.core as rep
     from isaacsim.core.rendering_manager import RenderingManager
     from isaacsim.core.simulation_manager import SimulationManager as physics
 
@@ -29,6 +31,7 @@ def run(app, args):
     stages.create_new_stage()
     stage = stages.get_current_stage()
     aisle(stage)
+    stages.define_prim("/World/PhysicsScene", "PhysicsScene")
     physics.set_physics_sim_device("cpu")
     dt = STEP_NS * 1e-9
     physics.set_physics_dt(dt)
@@ -47,6 +50,7 @@ def run(app, args):
             if not app.is_running():
                 raise RuntimeError("Simulator closed during stage loading")
             app.update()
+        physics.enable_fabric(True)
         kit.play()
         app.update()
         if not np.isclose(physics.get_physics_dt(), dt):
@@ -58,8 +62,15 @@ def run(app, args):
             rot = transforms.quaternion_to_rotation_matrix(quat.numpy()[0]).numpy()
             return xyz.numpy()[0].astype(float), np.asarray(rot).reshape(3, 3)
 
+        # TinyNav uses its first ten accelerometer samples to estimate gravity.
+        # Let the robot land and settle before emitting any sensor timestamps.
+        rest = np.zeros(3, dtype=np.float32)
+        for _ in range(round(2 / dt)):
+            physics.step(update_fabric=True)
+            runner.step(dt, rest)
         start, _ = pose()
         paired = frames = 0
+        min_up = min_z = float("inf")
         reference = None
         changed = [False, False]
         next_step = time.monotonic()
@@ -67,14 +78,19 @@ def run(app, args):
             if not kit.is_playing():
                 RenderingManager.render()
                 continue
-            for j in range(FRAME_STEPS):
+            for _ in range(FRAME_STEPS):
                 if not args.unpaced:
                     # Do not replay a long backlog at full speed after a rendering stall.
                     now = time.monotonic()
                     next_step = max(now - .05, next_step + dt)
                     time.sleep(max(0., next_step - now))
-                physics.step(update_fabric=j == FRAME_STEPS - 1)
+                physics.step(update_fabric=True)
                 position, rotation = pose()
+                if args.smoke:
+                    min_up = min(min_up, rotation[2, 2])
+                    min_z = min(min_z, position[2])
+                    if not (rotation[2, 2] > .9 and position[2] > .11):
+                        raise RuntimeError(f"Lost upright posture at tick {bridge.tick}")
                 bridge.step(position, rotation)
                 rclpy.spin_once(bridge, timeout_sec=0.)
                 command = bridge.command()
@@ -82,8 +98,16 @@ def run(app, args):
                     # Direct simulation input only. Never publish a velocity command.
                     command[:] = (.4 if 20 <= frames < 70 else 0., 0., 0.)
                 runner.step(dt, command)
+            if args.smoke and frames == 19:
+                # End of the zero-command phase, before the first forward input.
+                drift = np.linalg.norm(position[:2] - start[:2])
+                if not (position[2] > .2 and drift < .5):
+                    raise RuntimeError(f"Unexpected standing pose: z={position[2]:.3f}, drift={drift:.3f}")
+                standing = position.copy()
             rig.move(position, rotation)
-            RenderingManager.render()
+            # Drain pending frames before reading RGB. Advancing the timeline here
+            # would introduce physics ticks missing from the IMU stream.
+            rep.orchestrator.step(delta_time=0., pause_timeline=False, wait_for_render=True)
             frames += 1
             rgb = [sensor.get_data("rgb")[0] for sensor in cameras]
             if all(x is not None for x in rgb):
@@ -104,7 +128,7 @@ def run(app, args):
             elif frames >= 20:
                 raise RuntimeError("Missing stereo output after warm-up")
             if frames % 20 == 0:
-                print(f"Go2 t={bridge.tick * dt:.2f}s  pairs={paired}  base={position.round(3)}", flush=True)
+                print(f"Go2 t={bridge.tick * dt:.2f}s  pairs={paired}  base={position.round(3)} upright={rotation[2, 2]:.4f}", flush=True)
         if args.frames and frames != args.frames:
             raise RuntimeError("Simulator closed before the requested frame count")
         if args.smoke:
@@ -112,9 +136,10 @@ def run(app, args):
                 raise RuntimeError("Smoke test stopped before receiving enough camera pairs")
             if not all(changed):
                 raise RuntimeError("Frozen camera during the motion check")
-            if position[0] - start[0] < .2 or position[2] < .2:
-                raise RuntimeError("Expected upright Go2 and forward travel of at least 0.2 m")
-            print(f"Go2 smoke passed: {paired} image pairs, dx={position[0] - start[0]:.3f} m")
+            dx = position[0] - standing[0]
+            if not .45 < dx < 2.:
+                raise RuntimeError(f"Unexpected forward displacement: {dx:.3f} m")
+            print(f"Go2 smoke passed: {paired} pairs, dx={dx:.3f} m, min_z={min_z:.3f} m, min_up={min_up:.4f}")
     finally:
         if bridge is not None:
             bridge.destroy_node()
@@ -135,6 +160,7 @@ def main():
     if args.frames < 0:
         parser.error("--frames must be nonnegative")
     os.environ.setdefault("ROS_DOMAIN_ID", "47")
+    os.environ.setdefault("ROS_DISTRO", "jazzy")
     if args.smoke:
         args.frames = 100
         os.environ.pop("ROS_LOCALHOST_ONLY", None)
@@ -150,7 +176,13 @@ def main():
     try:
         run(app, args)
     finally:
-        app.close()
+        # The fast Kit shutdown terminates Python, including on a failed smoke test.
+        if sys.exc_info()[0] is not None:
+            import traceback
+            traceback.print_exc()
+            app.close(exit_code=1)
+        else:
+            app.close()
 
 
 if __name__ == "__main__":
