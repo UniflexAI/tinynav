@@ -21,6 +21,7 @@ Keep physical robots and other velocity publishers off this DDS domain.
 Set these in **both** environments, including each TinyNav terminal.
 
 ```bash
+export ROS_DISTRO=jazzy
 export ROS_DOMAIN_ID=47
 export ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST
 export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
@@ -31,49 +32,83 @@ The commands assume both processes share the local network namespace.
 Use the same RMW implementation and domain in a host-network container.
 Do not source an incompatible Python or ROS distribution in the Isaac shell.
 
-## Start the simulator
+## Check the simulator
 
-Set `ISAACSIM_ROOT` to the installation directory. Start with the isolated
-five-second test. The launcher requests zero render delay, CPU physics at
-200 Hz and RTX camera rendering at 20 Hz. Headless mode still needs an RTX GPU.
+For the standalone installation, set `ISAACSIM_ROOT` to the installation
+directory and select its Python launcher in the Isaac shell.
 
 ```bash
-"$ISAACSIM_ROOT/python.sh" -m tool.simulator.isaac_go2 --headless --smoke
+ISAAC_PYTHON="$ISAACSIM_ROOT/python.sh"
+```
+
+For the pip installation, activate the Isaac Sim virtual environment and
+use its bundled Jazzy libraries in the Isaac shell.
+
+```bash
+ISAAC_PKG="$VIRTUAL_ENV/lib/python3.12/site-packages/isaacsim"
+export LD_LIBRARY_PATH="$ISAAC_PKG/exts/isaacsim.ros2.core/jazzy/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+ISAAC_PYTHON="$VIRTUAL_ENV/bin/python"
+```
+
+Start with the isolated five-second test. Headless mode still needs an RTX
+GPU. The policy first settles for two seconds with no sensor messages so
+TinyNav can estimate gravity from a stationary IMU. During capture, ten
+5 ms CPU physics steps precede each stereo pair. The launcher waits for the
+current pose to render without advancing the timeline.
+
+```bash
+"$ISAAC_PYTHON" -m tool.simulator.isaac_go2 --headless --smoke
 ```
 
 This run turns off DDS discovery, passes a short forward command directly
 to the simulated policy, then stops. It should print `Go2 smoke passed` after
-100 render steps, at least 81 image pairs and at least 20 cm forward travel.
-The test checks the published mono8 images after warm-up. Blank, duplicate
-or frozen views, early exit and a low final body height fail the check.
-It does not publish velocity commands.
+100 render steps and at least 81 image pairs. Following the Isaac Sim Go2
+tests, check base height (> 20 cm) and drift (< 50 cm) at rest, then
+forward displacement (45-200 cm) relative to the stationary position.
+The body crouches during locomotion. Every physics tick checks that the
+body stays above 11 cm with its up axis within 26 degrees of vertical.
+Blank, duplicate or frozen mono8 views after warm-up and early exit also
+fail the check.
 
-For navigation, leave this running in its own shell. Use `--headless` to omit
-the viewer or `--frames N` to bound a run. Real-time pacing is on by default.
-Use `--unpaced` only with subscribers that can keep up.
+## Drive to a goal
 
-```bash
-"$ISAACSIM_ROOT/python.sh" -m tool.simulator.isaac_go2
-```
-
-## Connect TinyNav
-
-Use the normal TinyNav development environment with its TensorRT engines,
-native bindings and patched message filters. Start each line separately.
-Do not start Gazebo or the standalone camera info publisher on the same domain.
+Prepare the normal TinyNav environment with its TensorRT engines, native
+bindings and patched message filters. Run each command in a separate TinyNav
+shell with the variables above. Leave Gazebo and the standalone camera
+info publisher off this domain.
 
 ```bash
 uv run python tinynav/core/perception_node.py
 uv run python tinynav/core/planning_node.py
 uv run python tinynav/platforms/simulator_control.py
-rviz2 -d docs/vis.rviz
 ```
 
-Inspect the left and right images, then check for `/slam/depth`,
-`/slam/odometry_visual`, `/planning/trajectory_path` and `/cmd_vel` in that
-order. If the first topics are silent, compare the ROS domain, discovery
-range and middleware between shells. If the images arrive but SLAM does
-not start, check the right calibration, IMU and local model setup.
+Start the simulator in the Isaac shell. Omit `--headless` for a viewer.
+Use `--frames N` to bound a run. The default limits speed to real time.
+Use `--unpaced` only with subscribers that can keep up.
+
+```bash
+"$ISAAC_PYTHON" -m tool.simulator.isaac_go2 --headless
+```
+
+Check that `/slam/depth` and `/slam/odometry_visual` are updating. Once
+odometry is stable, send one target from another TinyNav shell on this
+isolated domain. This example asks the robot to turn left into the aisle.
+
+```bash
+ros2 topic pub --once /control/target_pose nav_msgs/msg/Odometry '{header: {frame_id: world}, pose: {pose: {position: {x: 1.10, y: 0.55, z: 0.0}, orientation: {w: 1.0}}}}'
+```
+
+Watch `/planning/occupancy_grid`, `/planning/trajectory_path` and `/cmd_vel`.
+You can inspect the scene with `rviz2 -d docs/vis.rviz`. The planner may make
+small corrections near the goal. Stop the simulator and all three nodes
+before starting a new trial.
+
+If both cameras are silent, compare the ROS domain, discovery range and
+middleware between shells. If the images arrive but SLAM does not start,
+check the right calibration, IMU and local model setup. The input rate is
+20 pairs per simulated second. Processing throughput depends on the GPU
+shared by rendering and perception.
 
 | Topic | Direction from Isaac | Contract |
 | --- | --- | --- |
