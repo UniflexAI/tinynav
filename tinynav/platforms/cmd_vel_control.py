@@ -10,6 +10,7 @@ import numpy as np
 import logging
 import time
 from tinynav.core.robot_specs import ROBOT_CONFIG
+from tinynav.platforms.yaw_mpc import preview_yaw
 
 # Module-level logger for cases where self.get_logger() is not available
 logger = logging.getLogger(__name__)
@@ -18,6 +19,7 @@ class CmdVelControlNode(Node):
     def __init__(self):
         super().__init__('cmd_vel_control_node')
         self.robot = ROBOT_CONFIG
+        self.use_yaw_mpc = self.declare_parameter("use_yaw_mpc", False).value
         self.logger = self.get_logger()  # Use ROS2 logger
         self.cmd_pub = self.create_publisher(Twist, '/cmd_vel', 10)
         self.pose_sub = self.create_subscription(Odometry, '/slam/odometry', self.pose_callback, 10)
@@ -158,6 +160,34 @@ class CmdVelControlNode(Node):
         self.cmd_pub.publish(out)
         self.prev_cmd = out
         
+    def _preview_yaw(self, path, target, dt, vx, nominal):
+        odom = self.pose
+        if not path.header.frame_id or path.header.frame_id != odom.header.frame_id:
+            return nominal
+        now, start = odom.header.stamp, path.header.stamp
+        age = now.sec - start.sec + (now.nanosec - start.nanosec) * 1e-9
+        if not 0.0 <= age <= self.path_stale_slow_s:
+            return nominal
+
+        # Odometry tracks the camera. Planning publishes control-center positions
+        # with camera orientations, starting *after* the first integration step.
+        pose = odom.pose.pose
+        p, q = pose.position, pose.orientation
+        quat = np.array([q.x, q.y, q.z, q.w])
+        if not np.isfinite(quat).all() or not 0.99 <= np.linalg.norm(quat) <= 1.01:
+            return nominal
+        camera = R.from_quat(quat).as_matrix()
+        center = np.array([p.x, p.y, p.z]) - camera @ self.robot.cam_offset_3d
+        world_to_body = (camera @ self.T_robot_to_camera[:3, :3]).T
+        x, y, _ = world_to_body @ (target[:3, 3] - center)
+        forward = world_to_body @ target[:3, 0]
+        heading = np.arctan2(forward[1], forward[0])
+        horizon = dt + self.planner_dt - age
+        return preview_yaw(
+            (x, y, heading), vx, horizon, nominal,
+            self.min_effective_angular_speed, self.max_angular_speed,
+        )
+
     def path_callback(self, msg):
         if not self._nav_active:
             return
@@ -219,6 +249,8 @@ class CmdVelControlNode(Node):
         elif vx > 0.0 and abs(heading_err) > 0.45:
             vx = 0.0
             vyaw = float(np.clip(1.6 * heading_err, -0.6, 0.6))
+        elif self.use_yaw_mpc and vx >= self.min_effective_linear_speed and vx > 0.0:
+            vyaw = self._preview_yaw(msg, T_robot_2, dt, vx, vyaw)
 
         vyaw = float(np.clip(vyaw, -self.max_angular_speed, self.max_angular_speed))
 
