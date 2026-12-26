@@ -137,9 +137,14 @@ class CmdVelControlNode(Node):
                 and target_cmd.linear.x >= self.min_effective_linear_speed
                 and abs(target_cmd.angular.z) < self.min_effective_angular_speed
             ):
-                target_cmd.linear.x = self.speed_pid.correct(
-                    target_cmd.linear.x, self.prev_cmd.linear.x, now, self.path.header.stamp
+                requested = target_cmd.linear.x
+                corrected = self.speed_pid.correct(
+                    requested, self.prev_cmd.linear.x, now, self.path.header.stamp
                 )
+                # Leave enough ramp time to shed any boost by the last
+                # nominal timer tick before stale-path slowdown.
+                remaining = max(0.0, stale_slow_s - age - 1.0 / self.cmd_rate_hz)
+                target_cmd.linear.x = min(corrected, requested + self.max_linear_acc * remaining)
             else:
                 self.speed_pid.clear_correction()
 

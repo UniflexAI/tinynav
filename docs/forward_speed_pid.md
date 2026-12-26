@@ -50,6 +50,13 @@ existing command and planner timeout logic in charge. The PID is designed
 for steady speed bias. Short paths, rapidly changing commands and long
 odometry delays can leave it inactive.
 
+Clearing the integral alone cannot undo extra speed on the last tick.
+At 12 Hz the 0.6 m/s^2 ramp can remove only 0.05 m/s per tick. If a new
+path is late, the timer limits positive feedback to the speed it can
+shed before stale-path slowdown, reserving one nominal tick. This keeps
+the existing acceleration limit. Irregular timer intervals can still
+change the exact stopping time.
+
 ## Reproduce the comparison
 
 ```bash

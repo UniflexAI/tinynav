@@ -219,3 +219,28 @@ def test_stall_and_stale_path_clear_positive_correction(controller):
     clock.t += 0.6
     node.cmd_timer_callback()
     assert node.speed_pid.reference is None and sent[-1].linear.x < 0.3
+
+
+@pytest.mark.parametrize('period, slow_tick', [(0.10, 5), (0.12, 6)])
+def test_late_path_starts_slowdown_without_residual_boost(controller, period, slow_tick):
+    node, clock, sent = controller
+    drive(controller, 0.7)
+    assert sent[-1].linear.x > 0.6
+    x = node.pose.pose.pose.position.x - node.robot.camera_x
+    plan = path(x, 0.5)
+    plan.header.stamp = node.pose.header.stamp
+    node.path_callback(plan)
+    node.path_period_ema = period
+
+    # Odometry keeps arriving, but there is no replacement path.
+    dt = 1 / node.cmd_rate_hz
+    speeds = [sent[-1].linear.x]
+    for tick in range(1, slow_tick + 1):
+        clock.t += dt
+        node.pose_callback(odom(clock.t, x + 0.4 * tick * dt, node.robot))
+        node.cmd_timer_callback()
+        speeds.append(sent[-1].linear.x)
+    step = node.max_linear_acc * dt
+    assert np.max(np.abs(np.diff(speeds))) <= step + 1e-8
+    assert speeds[-2:] == pytest.approx([0.5, 0.5 - step])
+    assert node.speed_pid.reference is None
