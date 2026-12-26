@@ -69,8 +69,13 @@ def controller(monkeypatch, request):
         rclpy.try_shutdown()
 
 
-def drive(controller, gain, repeat_resume=False, position_noise=0.0):
-    """Six seconds at 0.5 m/s, a 12 Hz timer, a 6 Hz planner and a 180 ms lag."""
+def cruise_target(node):
+    # Leave room for up to 25% positive feedback, even on slower presets.
+    return min(0.5, node.max_forward_speed / 1.25)
+
+
+def drive(controller, gain, repeat_resume=False, position_noise=0.0, target=0.5):
+    """Six seconds with a 12 Hz timer, a 6 Hz planner and a 180 ms lag."""
     node, clock, sent = controller
     x = speed = 0.0
     dt = 1 / 12
@@ -84,7 +89,7 @@ def drive(controller, gain, repeat_resume=False, position_noise=0.0):
         measured = x + rng.normal(0, position_noise)
         node.pose_callback(odom(clock.t, measured, node.robot))
         if i % 2 == 0:
-            plan = path(measured, 0.5)
+            plan = path(measured, target)
             plan.header.stamp = node.pose.header.stamp
             node.path_callback(plan)
         node.cmd_timer_callback()
@@ -101,16 +106,28 @@ def drive(controller, gain, repeat_resume=False, position_noise=0.0):
 @pytest.mark.parametrize('gain', [0.7, 1.0, 1.25])
 def test_speed_tracking(controller, gain):
     node, _, sent = controller
-    speeds = drive(controller, gain)
-    mae = np.mean(np.abs(speeds[24:] - 0.5))
-    print(f'gain={gain} pid={node.speed_pid is not None} cruise_mae={mae:.5f}')
+    target = cruise_target(node)
+    speeds = drive(controller, gain, target=target)
+    mae = np.mean(np.abs(speeds[24:] - target))
+    print(f'target={target} gain={gain} pid={node.speed_pid is not None} cruise_mae={mae:.5f}')
     if node.speed_pid:
-        assert mae < {0.7: 0.08, 1.0: 0.01, 1.25: 0.04}[gain]
+        assert mae < target * {0.7: 0.16, 1.0: 0.02, 1.25: 0.08}[gain]
     else:
-        assert mae == pytest.approx(abs(gain - 1) * 0.5, abs=0.001)
+        assert mae == pytest.approx(abs(gain - 1) * target, abs=0.001)
     commands = np.array([m.linear.x for m in sent])
-    assert np.all((commands >= 0) & (commands <= 0.62 + 1e-8))
+    ceiling = min(node.max_forward_speed, target + 0.12, 1.25 * target)
+    assert np.all((commands >= 0) & (commands <= ceiling + 1e-8))
     assert np.max(np.diff(commands)) <= node.max_linear_acc / 12 + 1e-8
+
+
+def test_drive_at_speed_limit_cannot_accumulate_positive_feedback(controller):
+    node, _, sent = controller
+    limit = node.max_forward_speed
+    speeds = drive(controller, 0.7, target=limit)
+    assert speeds[-1] == pytest.approx(0.7 * limit, abs=1e-5)
+    assert max(msg.linear.x for msg in sent) == pytest.approx(limit)
+    assert node.speed_pid.reference == pytest.approx(limit)
+    assert node.speed_pid.integral == pytest.approx(0.0, abs=1e-8)
 
 
 @pytest.mark.parametrize('controller', [False, True], indirect=True)
@@ -129,8 +146,9 @@ def test_noise_on_unbiased_drive(controller):
 
 def test_command_guards(controller):
     node, clock, sent = controller
-    drive(controller, 0.7)
-    assert sent[-1].linear.x > 0.55
+    target = cruise_target(node)
+    drive(controller, 0.7, target=target)
+    assert sent[-1].linear.x > target + 0.05
     node._on_paused(Bool(data=True))
     node.cmd_timer_callback()
     assert sent[-1].linear.x == 0 and node.speed_pid.speed is None
@@ -208,9 +226,10 @@ def test_robot_speed_limits(target, gain):
 
 def test_delayed_measurements_cannot_boost_a_new_plan(controller):
     node, clock, sent = controller
-    drive(controller, 0.7)
-    assert node.speed_pid.integral > 0
-    plan = path(0, 0.5)
+    target = cruise_target(node)
+    drive(controller, 0.7, target=target)
+    assert node.speed_pid.integral > 1e-6
+    plan = path(0, target)
     plan.header.stamp = odom(clock.t + 1.0, 0).header.stamp
     node.path_callback(plan)
     node.cmd_timer_callback()
@@ -220,14 +239,15 @@ def test_delayed_measurements_cannot_boost_a_new_plan(controller):
 
 def test_stall_and_stale_path_clear_positive_correction(controller):
     node, clock, sent = controller
-    drive(controller, 0.7)
-    assert node.speed_pid.integral > 0
+    target = cruise_target(node)
+    drive(controller, 0.7, target=target)
+    assert node.speed_pid.integral > 1e-6
     clock.t += 0.1
     stationary = node.pose
     stationary.header.stamp.nanosec += 100_000_000
     node.pose_callback(stationary)
     node.cmd_timer_callback()
-    assert node.speed_pid.integral == 0 and sent[-1].linear.x <= 0.56 + 1e-8
+    assert node.speed_pid.integral == 0 and sent[-1].linear.x <= target + 0.06 + 1e-8
     clock.t += 0.6
     node.cmd_timer_callback()
     assert node.speed_pid.reference is None and sent[-1].linear.x < 0.3
@@ -236,10 +256,11 @@ def test_stall_and_stale_path_clear_positive_correction(controller):
 @pytest.mark.parametrize('period, slow_tick', [(0.10, 5), (0.12, 6)])
 def test_late_path_starts_slowdown_without_residual_boost(controller, period, slow_tick):
     node, clock, sent = controller
-    drive(controller, 0.7)
-    assert sent[-1].linear.x > 0.6
+    target = cruise_target(node)
+    drive(controller, 0.7, target=target)
+    assert sent[-1].linear.x > 1.2 * target
     x = node.pose.pose.pose.position.x - node.robot.camera_x
-    plan = path(x, 0.5)
+    plan = path(x, target)
     plan.header.stamp = node.pose.header.stamp
     node.path_callback(plan)
     node.path_period_ema = period
@@ -249,12 +270,12 @@ def test_late_path_starts_slowdown_without_residual_boost(controller, period, sl
     speeds = [sent[-1].linear.x]
     for tick in range(1, slow_tick + 1):
         clock.t += dt
-        node.pose_callback(odom(clock.t, x + 0.4 * tick * dt, node.robot))
+        node.pose_callback(odom(clock.t, x + 0.8 * target * tick * dt, node.robot))
         node.cmd_timer_callback()
         speeds.append(sent[-1].linear.x)
     step = node.max_linear_acc * dt
     assert np.max(np.abs(np.diff(speeds))) <= step + 1e-8
-    assert speeds[-2:] == pytest.approx([0.5, 0.5 - step])
+    assert speeds[-2:] == pytest.approx([target, target - step])
     assert node.speed_pid.reference is None
 
 

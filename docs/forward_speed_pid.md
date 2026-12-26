@@ -65,13 +65,20 @@ ROBOT_TYPE=go2 python -m pytest -q -s tests/test_forward_speed_pid.py
 
 The test advances the real node's timer with a manual clock and captures
 commands in memory. A first-order drive with a 180 ms lag tracks a
-0.5 m/s request for six seconds. The test prints mean absolute speed error
+0.5 m/s request for six seconds on Go2. The test prints mean absolute speed error
 over the last four seconds, with feedback off and on. The noise case adds
 5 mm of position noise (standard deviation) to an otherwise unbiased drive.
 Feedback can increase the error in this case, since it also responds to
 odometry noise. The response model does not cover slip on uneven terrain
 or pose drift. The gains are for simulation and have not been tuned on
 hardware.
+
+The tracking and positive feedback tests reserve room to raise the command
+by 25%. They use the smaller of 0.5 m/s and 80% of the preset's maximum.
+For example, a 0.5 m/s limit gives a 0.4 m/s test target. A separate test
+requests the full limit with drive gain 0.7. The output must stay within
+the limit, the drive must settle at 70% of it and the integral must not
+accumulate a positive correction.
 
 Two timing checks cover the cases in issues #302 and #304. The first
 delays alternate odometry callbacks by up to 59 ms on a 60 ms sensor
