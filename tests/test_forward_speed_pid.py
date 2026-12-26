@@ -161,6 +161,18 @@ def test_camera_offset_and_high_rate_samples():
     assert pid.correct(0.5, 0.5, t, odom(t, 0).header.stamp) == 0.5
 
 
+@pytest.mark.parametrize('delay', [0.0, 0.040, 0.059])
+def test_speed_uses_sensor_time_when_callbacks_arrive_in_pairs(delay):
+    pid = ForwardSpeedPID(GO2_CONFIG)
+    for i in range(41):
+        t = i * 0.060
+        msg = odom(t, 0.6 * t)
+        msg.header.stamp.sec += 1_700_000_000
+        pid.observe(msg, 20 + t + (i % 2) * delay)
+        if i >= 21:
+            assert pid.speed == pytest.approx(0.6, abs=1e-7)
+
+
 def test_duplicate_stale_and_discontinuous_odometry():
     pid = ForwardSpeedPID(GO2_CONFIG)
     for i in range(21):
@@ -244,3 +256,22 @@ def test_late_path_starts_slowdown_without_residual_boost(controller, period, sl
     assert np.max(np.abs(np.diff(speeds))) <= step + 1e-8
     assert speeds[-2:] == pytest.approx([0.5, 0.5 - step])
     assert node.speed_pid.reference is None
+
+
+@pytest.mark.parametrize('controller', [False, True], indirect=True)
+def test_late_turn_uses_existing_timer_limits(controller):
+    # Start from a settled turning command, then withhold further paths.
+    node, clock, sent = controller
+    node.latest_cmd.linear.x = node.prev_cmd.linear.x = 0.5
+    node.latest_cmd.angular.z = node.prev_cmd.angular.z = 0.4
+    node.last_path_update_time = clock.t
+    node.path_period_ema = 0.12
+    for _ in range(10):
+        clock.t += 1 / node.cmd_rate_hz
+        node.cmd_timer_callback()
+    # At 0.5 s yaw halves immediately while linear speed ramps down.
+    # G1's minimum yaw rate also suppresses the 0.2 rad/s command.
+    slow_yaw = 0.2 if node.min_effective_angular_speed <= 0.2 else 0.0
+    for tick, vx, wz in [(5, 0.5, 0.4), (6, 0.45, slow_yaw), (10, 0.25, 0.0)]:
+        cmd = sent[tick - 1]
+        assert (cmd.linear.x, cmd.angular.z) == pytest.approx((vx, wz))

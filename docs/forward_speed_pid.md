@@ -72,3 +72,11 @@ Feedback can increase the error in this case, since it also responds to
 odometry noise. The response model does not cover slip on uneven terrain
 or pose drift. The gains are for simulation and have not been tuned on
 hardware.
+
+Two timing checks cover the cases in issues #302 and #304. The first
+delays alternate odometry callbacks by up to 59 ms on a 60 ms sensor
+interval. The speed estimate should stay at 0.6 m/s. The second starts
+with a steady turn and stops refreshing the path. At the sixth 12 Hz
+tick, Go2 publishes 0.45 m/s and 0.2 rad/s with feedback either on or
+off. Yaw changes immediately while the linear speed ramps down, so the
+commanded turn radius can increase during slowdown.
