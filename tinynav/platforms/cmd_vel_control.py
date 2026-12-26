@@ -1,5 +1,6 @@
 import rclpy
 from rclpy.node import Node
+from rclpy.executors import ExternalShutdownException
 from geometry_msgs.msg import Twist
 from nav_msgs.msg import Path
 from nav_msgs.msg import Odometry
@@ -238,13 +239,15 @@ class CmdVelControlNode(Node):
         T2 = msg2np(self.path.poses[step_idx])
         T_robot_1 = T1 @ self.T_robot_to_camera
         T_robot_2 = T2 @ self.T_robot_to_camera
-        T_robot_2_to_1 = np.linalg.inv(T_robot_1) @ T_robot_2
-        p = T_robot_2_to_1[:3, 3]
-        heading_err = float(np.arctan2(p[1], p[0]))
+        # Subtract first so a stop or pivot has exactly zero displacement.
+        # Even a tiny negative roundoff here would request full reverse.
+        world_to_first = T_robot_1[:3, :3].T
+        p = world_to_first @ (T_robot_2[:3, 3] - T_robot_1[:3, 3])
+        heading_err = float(np.arctan2(p[1], p[0])) if p[0] or p[1] else 0.0
         # dt must match actual spacing between published Path poses, not raw trajectory dt.
         dt = self.planner_dt * self.path_pose_stride * max(1, step_idx)
         linear_velocity_vec = p / dt
-        r = R.from_matrix(T_robot_2_to_1[:3, :3])
+        r = R.from_matrix(world_to_first @ T_robot_2[:3, :3])
         angular_velocity_vec = r.as_rotvec() / dt
 
         raw_vx = float(linear_velocity_vec[0])
@@ -284,7 +287,8 @@ class CmdVelControlNode(Node):
         )
 
     def destroy_node(self):
-        self.logger.info("Destroying cmd_vel_control connection.")
+        if rclpy.ok():
+            self.logger.info("Destroying cmd_vel_control connection.")
         super().destroy_node()
         
 def main(args=None):
@@ -299,12 +303,15 @@ def main(args=None):
     node = CmdVelControlNode()
     try:
         rclpy.spin(node)
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, ExternalShutdownException):
         pass
+    except RuntimeError as exc:
+        # SIGTERM can invalidate the context while Jazzy builds a wait set.
+        if rclpy.ok() or "context is not valid" not in str(exc):
+            raise
     finally:
         node.destroy_node()
-        if rclpy.ok():
-            rclpy.shutdown()
+        rclpy.try_shutdown()
         
 if __name__ == '__main__':
     main()
