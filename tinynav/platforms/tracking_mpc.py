@@ -61,10 +61,10 @@ class Tracker:
             ramps.append(current)
         return np.stack(ramps, axis=1)
 
-    def _rates(self, speed, heading, goal, yaw, feed, weight):
+    def _rates(self, speed, basis, goal, yaw, feed, weight):
         # Linearize the midpoint positions with respect to each future turn rate.
         # All speed candidates share the same reference and integration matrices.
-        travel = speed * np.exp(1j * heading)
+        travel = speed * basis
         error = travel @ self.integral.T - goal
         jac = self.integral @ (1j * travel[:, :, None] * self.mid)
         transpose = jac.conj().transpose(0, 2, 1)
@@ -83,11 +83,7 @@ class Tracker:
     def choose(self, here, first, second, elapsed, first_dt, previous, nominal, feed):
         planner_dt, stride = self.planner_dt, self.stride
         position, angle = here
-        u = (elapsed + self.times - planner_dt) / (planner_dt * stride)
-        reference, yaw = arc(first, second, u)
-        goal = (reference - position) * np.exp(-1j * angle)
-        initial = first[1] - angle
-        yaw = yaw - first[1] + atan2(sin(initial), cos(initial))
+        origin, start_angle = arc(first, second, -1 / stride)
         # The original forward command is a chord projected onto the first heading.
         # Recover the planner's speed for an arc sampled after each steering step.
         duration = planner_dt * stride
@@ -96,10 +92,21 @@ class Tracker:
         # At 0.75 rad/s the current lattice loses just under 12% to projection.
         nominal = np.clip(cruise, nominal, min(self.robot.max_linear_vel, 1.12 * nominal))
         speed = self._speeds(previous, nominal, first_dt)
+        # The planner uses right-end Euler steps. Replaying their position
+        # error on every replan would steer even an on-track vehicle.
+        half = 0.5 * feed * elapsed
+        current = origin + nominal * elapsed * np.sinc(half / np.pi) * np.exp(1j * (start_angle + half))
+        offset = (current - position) * np.exp(-1j * angle)
+        initial = start_angle + 2 * half - angle
+        relative = atan2(sin(initial), cos(initial))
+        yaw = relative + self.times * feed
         heading = feed * (self.times - 0.5 * self.dt)
+        # Match progress to the attainable ramp before asking yaw to correct a lag.
+        basis = np.sinc(0.5 * feed * self.dt / np.pi) * np.exp(1j * heading)
+        goal = offset + self.integral @ (speed[-1] * basis) * np.exp(1j * relative)
         # Keep the heading closer to the plan as the available turn margin shrinks.
         weight = self.heading_cost + 0.94 * (feed / self.robot.max_angular_vel)**4
-        rates = self._rates(speed, heading, goal, yaw, feed, weight)
+        rates = self._rates(speed, basis, goal, yaw, feed, weight)
 
         # Re-score the bounded inputs using exact constant-twist steps.
         turn = rates @ self.integral.T
