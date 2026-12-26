@@ -164,6 +164,20 @@ def test_invalid_data_requires_new_plan(node, fault):
     assert tick(n) == (0, 0)
 
 
+@pytest.mark.parametrize("tracking", [False, True])
+def test_turn_and_stop_away_from_world_origin(node, tracking):
+    if not tracking:
+        node.tracker = None
+    for yaw, w in [(0.01, 0.4), (0.5, -0.4), (1.0, 0.0), (1.3, 0.4)]:
+        state = (1 + 0.5j, yaw)
+        measure(node, state, node.now)
+        publish_path(node, state, v=0, w=w)
+        assert tick(node) == pytest.approx((0, w))
+    measure(node, state, node.now)
+    publish_path(node, state, v=-0.3)
+    assert tick(node) == pytest.approx((-0.3, 0))
+
+
 def test_planner_overrides_pause_and_teleop(node):
     from std_msgs.msg import Bool
     n = node
