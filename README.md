@@ -34,6 +34,24 @@
 
 We’ve launched our bounty program! Check the [list](https://docs.google.com/spreadsheets/d/1fyFSkiyfSGVeO8uW97gS7-gIt9qTbGIpYaMcHcjPF4Q/edit?usp=sharing) to see how you can contribute and the reward values for each task.
 
+## Optional forward arc PID
+
+The default controller applies the planned yaw rate while forward speed ramps up.
+To track the planned turning radius during acceleration, start the control node
+with the following option in place of the usual control process.
+
+```bash
+uv run python -m tinynav.platforms.cmd_vel_control --ros-args -p use_arc_rate_pid:=true
+```
+
+On forward arcs, the node scales yaw with the limited forward command and trims it
+using world velocity and camera gyro from TinyNav's `/slam/odometry`. Missing or
+invalid feedback, including stamps older than 200 ms, leaves only geometric scaling.
+Yaw remains between the platform minimum and the requested rate in the planned
+direction. This limits compensation for slow yaw actuators. Check your platform
+before enabling it. In the Jazzy environment, run `python -m unittest tests.test_arc_rate_pid`
+and `python -m tests.benchmark_arc_rate` for CPU checks on synthetic inputs.
+
 ## Optional FlexGlue matcher
 
 Mapping and relocalization use LightGlue by default. To use FlexGlue, build both
