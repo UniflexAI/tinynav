@@ -1,5 +1,6 @@
 """CPU-only closed-loop checks. Exercise timer output but never send robot commands."""
 import os
+from itertools import product
 from cmath import exp
 from math import pi
 from types import SimpleNamespace
@@ -182,7 +183,7 @@ def test_planner_overrides_pause_and_teleop(node):
     n.cmd_pub.publish.assert_not_called()
 
 
-def follow(n, state, v, w, track, delay=0, ticks=60, warm=True, gain=1.0):
+def follow(n, state, v, w, track, delay=0, ticks=60, warm=True, gain=1.0, replan=False):
     """Replay one shared moving reference through both versions of the ROS timer."""
     from geometry_msgs.msg import Twist
     tracker = n.tracker
@@ -192,11 +193,17 @@ def follow(n, state, v, w, track, delay=0, ticks=60, warm=True, gain=1.0):
     n.last_path_update_time = None
     n.last_cmd_pub_time = n.now - DT
     n.path_period_ema = 0.12
+    history = []
+    lag = round(delay / DT)
+    if replan:
+        assert abs(delay - lag * DT) < 1e-9
+        history = [walk(state, v * warm, w, -k * DT * warm) for k in range(lag, 0, -1)]
     log = []
     for k in range(ticks):
+        history.append(state)
         measure(n, state, n.now)
         if k % 2 == 0:
-            start = walk((0j, 0), v, w, k * DT - delay)
+            start = history[-lag - 1] if replan else walk((0j, 0), v, w, k * DT - delay)
             publish_path(n, start, v, w, delay)
         forward, rate = tick(n)
         assert 0 <= forward <= n.max_forward_speed
@@ -248,6 +255,22 @@ def test_replayed_sensor_time_does_not_use_wall_clock(node):
     assert w < 0
 
 
+def test_replan_at_nominal_rate(node):
+    x = follow(node, (0j, 0.0), 0.67, -0.32, True, delay=DT, replan=True)
+    np.testing.assert_allclose(x[:, 4], -0.32, atol=1e-5)
+    np.testing.assert_allclose(x[:, 3], 0.67, atol=1e-5)
+
+
+def pair(node, start, speed, yaw, delay, warm, gain, replan=False):
+    scores = []
+    for active in (False, True):
+        z = follow(node, start, speed, yaw, active, delay, warm=warm, gain=gain, replan=replan)
+        x, y, angle = np.mean(z[:, :3]**2, axis=0)
+        scores.append([np.sqrt(x + y), np.sqrt(angle), np.mean(abs(np.diff(z[:, 4])))])
+        node.cmd_pub.publish.reset_mock()
+    return scores
+
+
 @pytest.mark.skipif(os.getenv("TINYNAV_TRACKING_BENCH") != "1", reason="opt-in 360 paired rollouts")
 def test_paired_rollouts(node):
     rng = np.random.default_rng(463012)
@@ -259,17 +282,26 @@ def test_paired_rollouts(node):
         start = complex(*rng.uniform(-0.30, 0.30, 2)), rng.uniform(-0.31, 0.31)
         gain = rng.uniform(0.70, 1.24)
         warm = bool(rng.integers(2))
-        row = []
-        for active in (False, True):
-            z = follow(node, start, speed, rate, active, lag, warm=warm, gain=gain)
-            x, y, angle = np.mean(z[:, :3]**2, axis=0)
-            row.append([np.sqrt(x + y), np.sqrt(angle), np.mean(abs(np.diff(z[:, 4])))])
-            node.cmd_pub.publish.reset_mock()
-        scores.append(row)
+        scores.append(pair(node, start, speed, rate, lag, warm, gain))
+    report(scores)
+
+
+@pytest.mark.skipif(os.getenv("TINYNAV_TRACKING_BENCH") != "1", reason="opt-in 270 replanning pairs")
+def test_reanchored_rollouts(node):
+    scores = []
+    rates = (-0.75, -3 * 0.75 / 7, 0, 3 * 0.75 / 7, 0.75)
+    grid = product((2 / 6, 4 / 6, 1.0), rates, (0, 1, 2), (0.80, 1.0, 1.12), (True, False))
+    for speed, yaw, delay, gain, warm in grid:
+        scores.append(pair(node, (0j, 0), speed, yaw, delay * DT, warm, gain, replan=True))
+    report(scores)
+
+
+def report(scores):
     data = np.array(scores)
     diff = data[:, 1, 0] - data[:, 0, 0]
     print("Mean position RMSE, heading RMSE, absolute yaw command step")
     print("Default", data[:, 0].mean(axis=0))
     print("Tracker", data[:, 1].mean(axis=0))
-    print("Lower position RMSE", int((diff < 0).sum()), "of", len(diff), "worst increase", diff.max())
+    print("Lower position RMSE", int((diff < -1e-8).sum()), "of", len(diff),
+          "worse", int((diff > 1e-8).sum()), "worst increase", diff.max())
     assert diff.mean() < 0
