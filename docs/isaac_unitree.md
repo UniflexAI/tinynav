@@ -62,11 +62,22 @@ python -m tinynav.platforms.simulator_control --ros-args \
 **3. Simulator.** Use a clean shell with Isaac Sim's Python and its bundled
 [ROS 2 bridge](https://docs.isaacsim.omniverse.nvidia.com/6.3.0/installation/install_ros.html).
 Keep the TinyNav virtual environment out of this shell. Set `ISAAC_ROOT`
-to the directory containing Isaac Sim's `python.sh`. For a pip installation,
-replace `"${ISAAC_ROOT}/python.sh"` with the Isaac Sim environment's `python`.
+to the directory containing Isaac Sim's `python.sh`. For a pip installation
+use the Isaac Sim environment's `python` in place of `"${ISAAC_ROOT}/python.sh"`
+and use the following command to locate its extensions.
+
+```bash
+# Only for a pip installation
+ISAAC_ROOT="$(python -c 'import importlib.util as u, pathlib; print(pathlib.Path(u.find_spec("isaacsim").origin).parent)')"
+```
+
+In the simulator terminal only, expose the bundled Jazzy libraries
+**before** starting Kit. Otherwise the bridge check can fail to load
+`libament_index_cpp.so`, followed by a missing `rclpy` error.
 
 ```bash
 export ROS_DISTRO=jazzy
+export LD_LIBRARY_PATH="${ISAAC_ROOT}/exts/isaacsim.ros2.core/jazzy/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
 "${ISAAC_ROOT}/python.sh" tool/simulator/isaac_unitree.py --goal 2 0 --headless
 ```
 
