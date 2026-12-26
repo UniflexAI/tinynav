@@ -10,6 +10,7 @@ import numpy as np
 import logging
 import time
 from tinynav.core.robot_specs import ROBOT_CONFIG
+from tinynav.platforms.forward_speed_pid import ForwardSpeedPID
 
 # Module-level logger for cases where self.get_logger() is not available
 logger = logging.getLogger(__name__)
@@ -18,6 +19,8 @@ class CmdVelControlNode(Node):
     def __init__(self):
         super().__init__('cmd_vel_control_node')
         self.robot = ROBOT_CONFIG
+        use_pid = self.declare_parameter('forward_speed_pid', False).value
+        self.speed_pid = ForwardSpeedPID(self.robot) if use_pid else None
         self.logger = self.get_logger()  # Use ROS2 logger
         self.cmd_pub = self.create_publisher(Twist, '/cmd_vel', 10)
         self.pose_sub = self.create_subscription(Odometry, '/slam/odometry', self.pose_callback, 10)
@@ -71,7 +74,11 @@ class CmdVelControlNode(Node):
         self.cmd_timer = self.create_timer(1.0 / self.cmd_rate_hz, self.cmd_timer_callback)
 
     def _on_paused(self, msg: Bool):
+        if self._paused == msg.data:
+            return
         self._paused = msg.data
+        if self.speed_pid:
+            self.speed_pid.reset()
         if not self._paused:
             # Reset prev_cmd so resume starts from zero cleanly
             self.prev_cmd = Twist()
@@ -80,6 +87,8 @@ class CmdVelControlNode(Node):
         was_active = self._nav_active
         self._nav_active = bool(msg.data)
         if was_active and not self._nav_active:
+            if self.speed_pid:
+                self.speed_pid.reset()
             self.latest_cmd = Twist()
             self.prev_cmd = Twist()
             self.last_path_update_time = None
@@ -89,6 +98,8 @@ class CmdVelControlNode(Node):
 
     def pose_callback(self, msg):
         self.pose = msg
+        if self.speed_pid and self._nav_active and not self._paused:
+            self.speed_pid.observe(msg, time.monotonic())
 
     def _clamp_step(self, target: float, current: float, max_delta: float) -> float:
         return float(np.clip(target - current, -max_delta, max_delta) + current)
@@ -119,6 +130,18 @@ class CmdVelControlNode(Node):
         elif age > stale_slow_s:
             target_cmd.linear.x *= 0.3
             target_cmd.angular.z *= 0.5
+
+        if self.speed_pid:
+            if (
+                age <= stale_slow_s
+                and target_cmd.linear.x >= self.min_effective_linear_speed
+                and abs(target_cmd.angular.z) < self.min_effective_angular_speed
+            ):
+                target_cmd.linear.x = self.speed_pid.correct(
+                    target_cmd.linear.x, self.prev_cmd.linear.x, now, self.path.header.stamp
+                )
+            else:
+                self.speed_pid.clear_correction()
 
         out = Twist()
         out.linear.y = 0.0
