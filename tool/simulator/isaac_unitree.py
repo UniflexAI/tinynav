@@ -49,7 +49,9 @@ class Navigation:
         self.elapsed = 0.0
         self.last_frame = -math.inf
         self.result = None
-        node.create_subscription(Twist, f"/isaac/{robot.name}/cmd_vel", self.receive, 1)
+        self.idle_speed = 0.0
+        self.command_topic = f"/isaac/{robot.name}/cmd_vel"
+        node.create_subscription(Twist, self.command_topic, self.receive, 1)
 
     def receive(self, msg):
         vx, wz = msg.linear.x, msg.angular.z
@@ -57,7 +59,7 @@ class Navigation:
             self.command.fill(0)
             return
         vmax, wmax = self.robot.max_linear_vel, self.robot.max_angular_vel
-        vx = max(-vmax if self.robot.supports_reverse else 0.0, min(vmax, vx))
+        vx = max(-vmax if self.robot.supports_reverse else 0.0, min(vmax, vx) - self.idle_speed)
         self.command[:] = (vx, 0, max(-wmax, min(wmax, wz)))
         self.last_command = self.elapsed
         if abs(vx) > 1e-5:
@@ -83,6 +85,15 @@ class Navigation:
             raise RuntimeError("Invalid articulation pose")
         if 1 - 2 * (i * i + j * j) < 0.5:
             raise RuntimeError("Robot has fallen")
+        if (
+            self.robot.name == "h1"
+            and self.last_frame == -math.inf
+            and not self.commands_received
+            and self.elapsed >= 1
+        ):
+            # H1 starts at the origin facing +X. Estimate creep during the
+            # zero-command settling period, before any turn or waypoint.
+            self.idle_speed = max(0.0, min(self.robot.max_linear_vel, x / self.elapsed))
         yaw = math.degrees(math.atan2(2 * (w * k + i * j), 1 - 2 * (j * j + k * k)))
         if robot_hits_objects([x, y], yaw, vars(self.robot), self.walls):
             self.result = "footprint touched a wall"
@@ -109,12 +120,31 @@ class Navigation:
         self.last_frame = self.elapsed
 
 
-def wait_for_planner(app, timeline, node, nav):
+def wait_for_graph(app, node, command_topic, timeout):
+    """Let slow ROS processes start before playing the physics timeline."""
+    import rclpy
+
+    deadline = time.monotonic() + timeout
+    while app.is_running() and rclpy.ok():
+        if (
+            node.count_publishers("/planning/trajectory_path")
+            and node.count_subscribers("/planning/trajectory_path")
+            and node.count_publishers(command_topic)
+        ):
+            return True
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"ROS planner or controller missing. Check the ROS domain and {command_topic}")
+        app.update()
+        time.sleep(0.1)
+    return False
+
+
+def wait_for_planner(app, timeline, node, nav, remaining=4.0):
     """Hold physics during startup but pump Kit and ROS. Retry with a fresh frame."""
     import rclpy
 
     timeline.pause()
-    retry = time.monotonic() + 4.0
+    retry = time.monotonic() + min(4.0, remaining)
     while not nav.commands_received and time.monotonic() < retry:
         if not app.is_running() or not rclpy.ok():
             return
@@ -183,6 +213,9 @@ def run(app, args):
 
     handle = SimulationManager.register_callback(physics_step, IsaacEvents.POST_PHYSICS_STEP)
     try:
+        print(f"Waiting for the planner and {nav.command_topic}", flush=True)
+        if not wait_for_graph(app, node, nav.command_topic, args.startup_timeout):
+            return 1
         timeline.play()
         start = time.monotonic()
         waiting_since = None
@@ -198,7 +231,10 @@ def run(app, args):
             if not SimulationManager.is_simulating():
                 break
             rclpy.spin_once(node, timeout_sec=0.0)
-            if nav.elapsed >= 1.0 and nav.elapsed - nav.last_frame >= 0.12 - 1e-8:
+            # While waiting for the first plan, advance just one Kit update
+            # per retry. The planner requires a fresh, increasing stamp.
+            frame_period = 0.12 if nav.commands_received else policy.physics_dt
+            if nav.elapsed >= 1.0 and nav.elapsed - nav.last_frame >= frame_period - 1e-8:
                 p, q = policy.articulation.get_world_poses()
                 position = p.numpy().reshape(3)
                 nav.observe(position, q.numpy().reshape(4))
@@ -217,10 +253,14 @@ def run(app, args):
                 if not nav.commands_received:
                     if waiting_since is None:
                         waiting_since = time.monotonic()
-                        print("Waiting for the first controller command", flush=True)
-                    if time.monotonic() - waiting_since >= 120:
-                        raise RuntimeError("No controller command received in 120 s")
-                    wait_for_planner(app, timeline, node, nav)
+                        print(
+                            f"Waiting for the first controller command (idle speed {nav.idle_speed:.3f} m/s)",
+                            flush=True,
+                        )
+                    remaining = args.startup_timeout - (time.monotonic() - waiting_since)
+                    if remaining <= 0:
+                        raise RuntimeError(f"No controller command received in {args.startup_timeout:g} s")
+                    wait_for_planner(app, timeline, node, nav, remaining)
                     # Do not catch up all the wall time spent compiling the planner.
                     start = time.monotonic() - nav.elapsed
             # Give external ROS processes wall time even on a fast GPU.
@@ -247,11 +287,16 @@ def main():
         help="intermediate world XY, repeat in travel order",
     )
     parser.add_argument("--timeout", type=float, default=90.0, help="simulation seconds")
+    parser.add_argument(
+        "--startup-timeout", type=float, default=300.0, help="wall seconds each for discovery and first plan"
+    )
     parser.add_argument("--headless", action="store_true")
     args = parser.parse_args()
     coords = [v for pt in [*args.via, args.goal] for v in pt]
     if not all(map(math.isfinite, [*coords, args.timeout])) or args.timeout <= 1:
         parser.error("Use finite goal coordinates and a timeout greater than one second")
+    if not math.isfinite(args.startup_timeout) or args.startup_timeout <= 0:
+        parser.error("Use a finite positive startup timeout")
     if os.getenv("ROBOT_TYPE", "go2") not in ("go2", "h1"):
         parser.error("Set ROBOT_TYPE to go2 or h1")
     if not os.getenv("ROS_DOMAIN_ID", "").isdigit() or int(os.environ["ROS_DOMAIN_ID"]) == 0:
@@ -269,7 +314,11 @@ def main():
     if args.headless:
         config.update(renderer="MinimalRendering", minimal_shading_mode=4, disable_viewport_updates=True)
     app = SimulationApp(config)
-    result = run(app, args)
+    try:
+        result = run(app, args)
+    except RuntimeError as exc:
+        print(f"Simulation stopped: {exc}", file=sys.stderr, flush=True)
+        result = 1
     # Kit's fast shutdown can terminate Python inside close().
     app.close(exit_code=result)
     return result

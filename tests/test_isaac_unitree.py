@@ -34,6 +34,32 @@ def test_default_domain_rejected_before_starting_kit(monkeypatch):
         isaac_unitree.main()
 
 
+def test_discovery_failure_closes_kit_with_failure_status(monkeypatch, capsys):
+    exit_codes = []
+    app = SimpleNamespace(close=lambda exit_code: exit_codes.append(exit_code))
+    monkeypatch.setitem(sys.modules, "isaacsim", SimpleNamespace(SimulationApp=lambda config: app))
+    monkeypatch.setattr(sys, "argv", ["example", "--startup-timeout", "25"])
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    monkeypatch.setenv("ROS_DOMAIN_ID", "92")
+    monkeypatch.setenv("ROBOT_TYPE", "h1")
+
+    def fail(app, args):
+        assert args.startup_timeout == 25
+        raise RuntimeError("ROS planner missing")
+
+    monkeypatch.setattr(isaac_unitree, "run", fail)
+    assert isaac_unitree.main() == 1
+    assert exit_codes == [1] and "ROS planner missing" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "nan", "inf"])
+def test_invalid_startup_timeout_rejected(monkeypatch, value):
+    monkeypatch.setattr(sys, "argv", ["example", "--startup-timeout", value])
+    monkeypatch.setenv("ROS_DOMAIN_ID", "92")
+    with pytest.raises(SystemExit, match="2"):
+        isaac_unitree.main()
+
+
 def test_usd_collisions_match_depth_geometry():
     pytest.importorskip("pxr.Usd")
     from pxr import Usd, UsdGeom, UsdPhysics
@@ -214,3 +240,58 @@ def test_startup_hold_pumps_ros_and_resumes_for_a_fresh_frame(ros, monkeypatch, 
     assert clock.playing and nav.elapsed == 0.0
     assert nav.commands_received == int(reply)
     assert 0 < clock.now < 1 if reply else 4 <= clock.now < 4.1
+
+
+@pytest.mark.parametrize("robot, expected", [(GO2_CONFIG, 0.25), (H1_CONFIG, 0.16)])
+def test_policy_drift_during_settling_is_not_added_to_turn_speed(ros, robot, expected):
+    from geometry_msgs.msg import Twist
+
+    nav = Navigation(ros, robot, [2.0, 0.0])
+    nav.advance(1.0)
+    nav.observe([0.09, 0.0, 1.0], [1, 0, 0, 0])
+    turn = Twist()
+    turn.linear.x, turn.angular.z = 0.25, 0.5
+    ros.send(turn)
+    np.testing.assert_allclose(nav.advance(0.12), [expected, 0.0, 0.5])
+    nav.observe([0.12, 0.0, 1.0], [1, 0, 0, 0])
+    ros.send(turn)
+    np.testing.assert_allclose(nav.advance(0.12), [expected, 0.0, 0.5])
+
+
+def test_compensation_cannot_reverse_or_count_idle_drift_as_driving(ros):
+    from geometry_msgs.msg import Twist
+
+    nav = Navigation(ros, H1_CONFIG, [2.0, 0.0])
+    nav.advance(1.0)
+    nav.observe([0.09, 0.0, 1.0], [1, 0, 0, 0])
+    msg = Twist()
+    msg.linear.x, msg.angular.z = 0.05, 0.5
+    ros.send(msg)
+    np.testing.assert_allclose(nav.advance(0.12), [0.0, 0.0, 0.5])
+    nav.observe([1.6, 0.0, 1.0], [1, 0, 0, 0])
+    assert nav.result == "entered goal without a recent drive command"
+
+
+@pytest.mark.parametrize("available", [True, False])
+def test_cold_ros_graph_wait_is_separate_from_physics(monkeypatch, available):
+    import rclpy
+
+    clock = SimpleNamespace(now=0.0)
+    app = SimpleNamespace(is_running=lambda: True, update=lambda: None)
+    node = SimpleNamespace(
+        count_publishers=lambda topic: int(topic == "/planning/trajectory_path" or (available and clock.now > 2)),
+        count_subscribers=lambda topic: int(topic == "/planning/trajectory_path"),
+    )
+
+    def tick(dt):
+        clock.now += dt
+
+    monkeypatch.setattr(isaac_unitree, "time", SimpleNamespace(monotonic=lambda: clock.now, sleep=tick))
+    monkeypatch.setattr(rclpy, "ok", lambda: True)
+    if available:
+        assert isaac_unitree.wait_for_graph(app, node, "/isaac/h1/cmd_vel", 3.0)
+        assert 2 <= clock.now < 3
+    else:
+        with pytest.raises(RuntimeError, match="ROS"):
+            isaac_unitree.wait_for_graph(app, node, "/isaac/h1/cmd_vel", 3.0)
+        assert 3 <= clock.now < 3.2
