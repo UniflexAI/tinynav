@@ -11,6 +11,8 @@ import sys
 import time
 from pathlib import Path
 
+COMMAND_TTL = 0.5
+
 
 def build_corridor(stage, walls):
     from pxr import Gf, UsdGeom, UsdPhysics
@@ -42,6 +44,7 @@ class Navigation:
         self.goal = next(self.route)
         self.command = np.zeros(3, dtype=np.float32)
         self.last_command = -math.inf
+        self.last_drive = -math.inf
         self.commands_received = 0
         self.elapsed = 0.0
         self.last_frame = -math.inf
@@ -54,13 +57,16 @@ class Navigation:
             self.command.fill(0)
             return
         vmax, wmax = self.robot.max_linear_vel, self.robot.max_angular_vel
-        self.command[:] = (max(-vmax, min(vmax, vx)), 0, max(-wmax, min(wmax, wz)))
+        vx = max(-vmax if self.robot.supports_reverse else 0.0, min(vmax, vx))
+        self.command[:] = (vx, 0, max(-wmax, min(wmax, wz)))
         self.last_command = self.elapsed
+        if abs(vx) > 1e-5:
+            self.last_drive = self.elapsed
         self.commands_received += 1
 
     def advance(self, dt):
         self.elapsed += dt
-        if self.elapsed - self.last_command > 0.5 or self.result:
+        if self.elapsed - self.last_command > COMMAND_TTL or self.result:
             self.command.fill(0)
         return self.command
 
@@ -81,11 +87,16 @@ class Navigation:
         if robot_hits_objects([x, y], yaw, vars(self.robot), self.walls):
             self.result = "footprint touched a wall"
         elif math.dist((x, y), self.goal) < 0.5:  # XY radius used by map_node.poi_reached
-            waypoint = next(self.route, None)
-            if waypoint is None:
-                self.result = "reached"
+            # The H1 policy can drift even at zero requested velocity.
+            if self.elapsed - self.last_drive > COMMAND_TTL:
+                self.result = "entered goal without a recent drive command"
             else:
-                self.goal = waypoint
+                waypoint = next(self.route, None)
+                if waypoint is None:
+                    self.result = "reached"
+                else:
+                    self.goal = waypoint
+                    self.last_drive = -math.inf
         if self.result:
             self.command.fill(0)
 
@@ -96,6 +107,20 @@ class Navigation:
         sec, ns = divmod(round(self.elapsed * 1e9), 10**9)
         self.inputs.publish(Time(sec=sec, nanosec=ns), self.config, pose, depth, active=self.result is None)
         self.last_frame = self.elapsed
+
+
+def wait_for_planner(app, timeline, node, nav):
+    """Hold physics during startup but pump Kit and ROS. Retry with a fresh frame."""
+    import rclpy
+
+    timeline.pause()
+    retry = time.monotonic() + 4.0
+    while not nav.commands_received and time.monotonic() < retry:
+        if not app.is_running() or not rclpy.ok():
+            return
+        app.update()
+        rclpy.spin_once(node, timeout_sec=0.04)
+    timeline.play()
 
 
 def run(app, args):
@@ -160,6 +185,7 @@ def run(app, args):
     try:
         timeline.play()
         start = time.monotonic()
+        waiting_since = None
         report_at = 1.0
         while app.is_running() and rclpy.ok():
             app.update()
@@ -188,6 +214,15 @@ def run(app, args):
                     report_at = nav.elapsed + 5
                 if done:
                     return 0 if nav.result == "reached" else 1
+                if not nav.commands_received:
+                    if waiting_since is None:
+                        waiting_since = time.monotonic()
+                        print("Waiting for the first controller command", flush=True)
+                    if time.monotonic() - waiting_since >= 120:
+                        raise RuntimeError("No controller command received in 120 s")
+                    wait_for_planner(app, timeline, node, nav)
+                    # Do not catch up all the wall time spent compiling the planner.
+                    start = time.monotonic() - nav.elapsed
             # Give external ROS processes wall time even on a fast GPU.
             time.sleep(max(0.0, nav.elapsed - (time.monotonic() - start)))
         return 1

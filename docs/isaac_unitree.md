@@ -11,6 +11,9 @@ steps. It uses the same level virtual camera and box raycaster as the web
 planning lab. The USD collision boxes and depth renderer share the eight
 wall definitions. The camera is 0.45 m above the floor for both robots.
 The H1 footprint is an approximate planning envelope for this example.
+Its bundled `Isaac/Samples/Policies/h1/physx_env.yaml` specifies a forward
+speed range of 0 to 1 m/s. The planner omits the reverse manoeuvre for H1
+and the policy input clips negative speeds to zero. Go2 retains reverse.
 
 The planner gets a metric `32FC1` image and the matching optical pose on
 `/slam/depth` and `/slam/odometry_visual`. The two stamps are identical.
@@ -82,9 +85,16 @@ export LD_LIBRARY_PATH="${ISAAC_ROOT}/exts/isaacsim.ros2.core/jazzy/lib${LD_LIBR
 ```
 
 Omit `--headless` to see the scene. The policy runs on the physics clock.
-The first second allows the robot to settle. Look for a rising command count,
-a decreasing distance and a final `reached` line. Arrival uses the same
-0.5 m horizontal radius as TinyNav's POIs, measured from the control centre.
+The first second allows the robot to settle. A walking policy can drift even
+when commanded to stand still. While waiting for the first command, the
+simulator pauses physics for up to four seconds per sensor frame to let ROS
+discover the nodes and the planner compile. If no command arrives within
+about two minutes of wall time, check the controller and topic remap.
+
+Look for a rising command count, a decreasing distance and a final `reached`
+line. Arrival uses the same 0.5 m horizontal radius as TinyNav's POIs, measured
+from the control centre. Each goal also requires a nonzero forward or reverse
+command within the last 0.5 s of simulation time.
 A wall overlap, a fallen robot, or the time limit ends the run without
 success. Use `--timeout 150` for more simulation time on a cold start.
 

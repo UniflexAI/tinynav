@@ -126,6 +126,23 @@ def test_command_lifetime_and_goal_stop(ros, robot):
     assert not nav.advance(0.01).any()
 
 
+@pytest.mark.parametrize("robot, speed", [(GO2_CONFIG, -0.3), (H1_CONFIG, 0.0)])
+def test_planner_and_policy_agree_on_reverse(ros, robot, speed, monkeypatch):
+    from geometry_msgs.msg import Twist
+
+    from tinynav.core import planning_node
+
+    monkeypatch.setattr(planning_node, "ROBOT_CONFIG", robot)
+    _, params = planning_node.generate_trajectories(np.zeros(3), np.array([0.0, 0.0, 0.0, 1.0]))
+    assert np.min(params[:, 0]) == pytest.approx(speed)
+    nav = Navigation(ros, robot, [2.0, 0.0])
+    msg = Twist()
+    msg.linear.x = -0.3
+    msg.angular.z = 0.4
+    ros.send(msg)
+    np.testing.assert_allclose(nav.advance(0.1), [speed, 0.0, 0.4])
+
+
 def test_stop_on_collision_or_fall(ros):
     nav = Navigation(ros, GO2_CONFIG, [2.0, 0.0])
     nav.observe([1.0, -0.65, 0.5], [1, 0, 0, 0])
@@ -138,11 +155,62 @@ def test_stop_on_collision_or_fall(ros):
 
 
 def test_waypoint_handoff_keeps_navigation_active(ros):
+    from geometry_msgs.msg import Twist
+
     nav = Navigation(ros, H1_CONFIG, [3.9, 4.4], via=[[4.3, 0.0]])
     nav.observe([0, 0, 1], [1, 0, 0, 0])
     assert ros["/control/target_pose"].last.pose.pose.position.x == 4.3
+    cmd = Twist()
+    cmd.linear.x = 0.4
+    ros.send(cmd)
     nav.observe([4.0, 0, 1], [1, 0, 0, 0])
     assert nav.result is None and ros["/nav/active"].last.data
     assert ros["/control/target_pose"].last.pose.pose.position.y == 4.4
+    ros.send(cmd)
     nav.observe([4.0, 4.3, 1], [1, 0, 0, 0])
     assert nav.result == "reached" and not ros["/nav/active"].last.data
+
+
+@pytest.mark.parametrize("mode", ["absent", "zero", "stale"])
+def test_policy_drift_cannot_pass_a_goal(ros, mode):
+    from geometry_msgs.msg import Twist
+
+    nav = Navigation(ros, H1_CONFIG, [2.0, 0.0])
+    if mode == "stale":
+        motion = Twist()
+        motion.linear.x = 0.4
+        ros.send(motion)
+        nav.advance(0.6)
+    if mode != "absent":
+        ros.send(Twist())
+    nav.observe([1.6, 0, 1.0], [1, 0, 0, 0])
+    assert nav.result and nav.result != "reached"
+    assert not ros["/nav/active"].last.data
+
+
+@pytest.mark.parametrize("reply", [False, True])
+def test_startup_hold_pumps_ros_and_resumes_for_a_fresh_frame(ros, monkeypatch, reply):
+    import rclpy
+    from geometry_msgs.msg import Twist
+
+    clock = SimpleNamespace(now=0.0, playing=True)
+    nav = Navigation(ros, H1_CONFIG, [2.0, 0.0])
+
+    def spin(node, timeout_sec):
+        assert not clock.playing
+        clock.now += timeout_sec
+        if reply:
+            ros.send(Twist())
+
+    timeline = SimpleNamespace(
+        pause=lambda: setattr(clock, "playing", False),
+        play=lambda: setattr(clock, "playing", True),
+    )
+    app = SimpleNamespace(is_running=lambda: True, update=lambda: None)
+    monkeypatch.setattr(rclpy, "ok", lambda: True)
+    monkeypatch.setattr(rclpy, "spin_once", spin)
+    monkeypatch.setattr(isaac_unitree, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    isaac_unitree.wait_for_planner(app, timeline, ros, nav)
+    assert clock.playing and nav.elapsed == 0.0
+    assert nav.commands_received == int(reply)
+    assert 0 < clock.now < 1 if reply else 4 <= clock.now < 4.1

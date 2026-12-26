@@ -308,6 +308,8 @@ def generate_trajectories(init_p, init_q):
         max_linear_vel=ROBOT_CONFIG.max_linear_vel,
         max_angular_vel=ROBOT_CONFIG.max_angular_vel,
     )
+    if not ROBOT_CONFIG.supports_reverse:
+        return trajectories, params
     vocab_trajs, vocab_params = generate_predefined_trajectory_vocabularies(init_p=init_p, init_q=init_q)
     trajectories = np.concatenate([trajectories, vocab_trajs], axis=0)
     params = np.concatenate([params, vocab_params], axis=0)
@@ -631,7 +633,7 @@ class PlanningNode(Node):
         with Timer(name='pub', text="[{name}] Elapsed time: {milliseconds:.0f} ms"):
             front_clearance = self._front_obstacle_dist(T, obstacle_mask)
             threshold = self.reverse_exit_threshold if self.reverse_engaged else self.reverse_enter_threshold
-            should_reverse = front_clearance <= threshold
+            should_reverse = ROBOT_CONFIG.supports_reverse and front_clearance <= threshold
             self.reverse_engaged = should_reverse
 
             top_k = 1
