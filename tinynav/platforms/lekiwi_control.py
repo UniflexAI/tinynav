@@ -8,9 +8,19 @@ import math
 from scipy.spatial.transform import Rotation as R
 import numpy as np
 
+
 class LeKiwiControlNode(Node):
     def __init__(self):
         super().__init__('lekiwi_control')
+
+        self.last_path = None
+        self.mpc = None
+        if self.declare_parameter("use_lekiwi_mpc", False).value:
+            from tinynav.core.robot_specs import ROBOT_CONFIG
+            from tinynav.platforms.lekiwi_mpc import LeKiwiMPC
+
+            self.mpc = LeKiwiMPC(ROBOT_CONFIG.max_linear_vel, ROBOT_CONFIG.max_angular_vel)
+            self.create_timer(0.05, self._check_path_timeout)
 
         self.get_logger().info("Configuring LeKiwi.")
         self.robot_config = LeKiwiConfig()
@@ -20,7 +30,11 @@ class LeKiwiControlNode(Node):
         self.cmd_pub = self.create_publisher(Twist, '/lekiwi_control/cmd_vel', 10)
         self.create_subscription(Path, '/planning/trajectory_path', self.path_callback, 10)
 
-        self.last_path = None
+    def _check_path_timeout(self):
+        if self.mpc.expired(self.get_clock().now().nanoseconds):
+            stop = Twist()
+            self._send_lekiwi_cmd(stop)
+            self.cmd_pub.publish(stop)
 
     def _send_lekiwi_cmd(self, msg):
         data = {
@@ -36,6 +50,13 @@ class LeKiwiControlNode(Node):
 
     def path_callback(self, msg):
         self.last_path = msg
+        if self.mpc is not None:
+            cmd = Twist()
+            cmd.linear.x, cmd.angular.z = self.mpc.update(msg, self.get_clock().now().nanoseconds)
+            self._send_lekiwi_cmd(cmd)
+            self.cmd_pub.publish(cmd)
+            return
+
         # Publish the planned velocity
         ## calculate diff between current time, and last path time
         if self.last_path is None:
