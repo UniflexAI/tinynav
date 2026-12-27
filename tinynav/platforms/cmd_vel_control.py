@@ -10,6 +10,7 @@ import numpy as np
 import logging
 import time
 from tinynav.core.robot_specs import ROBOT_CONFIG
+from tinynav.platforms.turn_rate_pid import TurnRatePID
 
 # Module-level logger for cases where self.get_logger() is not available
 logger = logging.getLogger(__name__)
@@ -53,6 +54,14 @@ class CmdVelControlNode(Node):
         # Static-friction compensation: very small vx often cannot move the robot.
         self.min_effective_linear_speed = self.robot.min_linear_vel
         self.min_effective_angular_speed = self.robot.min_angular_vel
+        self.turn_pid = None
+        if self.declare_parameter('use_turn_rate_pid', False).value:
+            self.turn_pid = TurnRatePID(
+                self.min_effective_angular_speed, self.max_angular_speed,
+                self.declare_parameter('turn_rate_kp', 0.35).value,
+                self.declare_parameter('turn_rate_ki', 0.8).value,
+                self.declare_parameter('turn_rate_kd', 0.015).value,
+            )
         self.linear_engage_threshold = 0.04
         self.fixed_reverse_speed = 0.3
         # Hack: if path first segment points far away from robot heading,
@@ -71,6 +80,9 @@ class CmdVelControlNode(Node):
         self.cmd_timer = self.create_timer(1.0 / self.cmd_rate_hz, self.cmd_timer_callback)
 
     def _on_paused(self, msg: Bool):
+        if self.turn_pid is not None and msg.data:
+            self.turn_pid.reset()
+            self.latest_cmd = Twist()
         self._paused = msg.data
         if not self._paused:
             # Reset prev_cmd so resume starts from zero cleanly
@@ -80,6 +92,8 @@ class CmdVelControlNode(Node):
         was_active = self._nav_active
         self._nav_active = bool(msg.data)
         if was_active and not self._nav_active:
+            if self.turn_pid is not None:
+                self.turn_pid.reset()
             self.latest_cmd = Twist()
             self.prev_cmd = Twist()
             self.last_path_update_time = None
@@ -89,6 +103,22 @@ class CmdVelControlNode(Node):
 
     def pose_callback(self, msg):
         self.pose = msg
+        if self.turn_pid is None or not self._nav_active or self._paused:
+            return
+        if self.turn_pid.target == 0 or (self.turn_pid.target is None and self.last_path_update_time is not None):
+            return
+        q = msg.pose.pose.orientation
+        stamp = msg.header.stamp
+        now = time.monotonic()
+        try:
+            rotation = R.from_quat([q.x, q.y, q.z, q.w]).as_matrix()
+        except ValueError:
+            if self.turn_pid.target is None:
+                self.turn_pid.reset()
+            else:
+                self.turn_pid.request(0.0)
+            return
+        self.turn_pid.observe(stamp.sec * 1_000_000_000 + stamp.nanosec, rotation, now)
 
     def _clamp_step(self, target: float, current: float, max_delta: float) -> float:
         return float(np.clip(target - current, -max_delta, max_delta) + current)
@@ -113,6 +143,11 @@ class CmdVelControlNode(Node):
         target_cmd = Twist()
         target_cmd.linear.x = self.latest_cmd.linear.x
         target_cmd.angular.z = self.latest_cmd.angular.z
+        if self.turn_pid is not None and self.turn_pid.target is not None:
+            # Do not integrate through a stale plan or replay the last turn after a pause.
+            if age > stale_slow_s:
+                self.turn_pid.request(0.0)
+            target_cmd.angular.z = self.turn_pid.command(now)
         if age > stale_stop_s:
             target_cmd.linear.x = 0.0
             target_cmd.angular.z = 0.0
@@ -160,6 +195,8 @@ class CmdVelControlNode(Node):
         
     def path_callback(self, msg):
         if not self._nav_active:
+            return
+        if self.turn_pid is not None and self._paused:
             return
         if msg is None or self.pose is None:
             return
@@ -221,6 +258,17 @@ class CmdVelControlNode(Node):
             vyaw = float(np.clip(1.6 * heading_err, -0.6, 0.6))
 
         vyaw = float(np.clip(vyaw, -self.max_angular_speed, self.max_angular_speed))
+
+        if self.turn_pid is not None:
+            # The zero-speed lattice repeats its world position exactly. Test it
+            # before a roundoff-sized local displacement can be treated as reverse.
+            if np.array_equal(T1[:3, 3], T2[:3, 3]):
+                vx = 0.0
+                vyaw = float(angular_velocity_vec[2])
+                self.turn_pid.request(vyaw)
+                vyaw = self.turn_pid.target
+            else:
+                self.turn_pid.reset()
 
         # Store the latest target command directly. Smoothing is intentionally kept
         # only in cmd_timer_callback via acceleration limiting, so planner/control
