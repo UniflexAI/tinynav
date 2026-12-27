@@ -8,6 +8,7 @@ __pycache__/
 
 # tensorrt engine
 *.plan
+*.calib
 
 # Distribution / packaging
 .Python
