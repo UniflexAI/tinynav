@@ -11,6 +11,9 @@
 ARCH      := $(shell uname -m)
 TRTEXEC   ?= trtexec
 PYTHON    ?= $(if $(wildcard ../../.venv/bin/python),../../.venv/bin/python,python3)
+PRECISION ?= int8
+SUPERPOINT_PRECISION ?= $(PRECISION)
+RETINIFY_PRECISION   ?= $(PRECISION)
 SIGLIP_IMAGE_SHAPES ?=
 SIGLIP_TEXT_SHAPES ?=
 
@@ -31,6 +34,8 @@ LIGHTGLUE_ENGINE  := $(basename $(LIGHTGLUE_ONNX))_$(ARCH).plan
 # - Retinify: one profile, min/max shapes for RealSense (480x848) and Looper (640x544).
 SUPERPOINT_ENGINE := $(basename $(SUPERPOINT_ONNX))_$(ARCH).plan
 RETINIFY_ENGINE   := $(basename $(RETINIFY_ONNX))_$(ARCH).plan
+SUPERPOINT_CALIB  := superpoint_int8_$(ARCH).calib
+RETINIFY_CALIB    := retinify_int8_$(ARCH).calib
 FOUNDATION_STEREO_ENGINE := $(basename $(FOUNDATION_STEREO_ONNX))_$(ARCH).plan
 SIGLIP_IMAGE_ENGINE := $(basename $(SIGLIP_IMAGE_ONNX))_$(ARCH).plan
 SIGLIP_TEXT_ENGINE  := $(basename $(SIGLIP_TEXT_ONNX))_$(ARCH).plan
@@ -40,7 +45,7 @@ FLEX_MATCH := flexglue_matcher_prescale_cuda_$(ARCH).plan
 
 ENGINES := $(DINO_ENGINE) $(LIGHTGLUE_ENGINE) $(SUPERPOINT_ENGINE) $(RETINIFY_ENGINE) $(SIGLIP_IMAGE_ENGINE) $(SIGLIP_TEXT_ENGINE)
 
-.PHONY: flexglue help all dinov2 superpoint lightglue retinify foundation_stereo siglip clean
+.PHONY: flexglue help all dinov2 superpoint lightglue retinify foundation_stereo siglip calibrate clean
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z0-9_-]+:.*?## .*$$' $(MAKEFILE_LIST) | \
@@ -86,7 +91,27 @@ $(LIGHTGLUE_ENGINE): $(LIGHTGLUE_ONNX) Makefile
         --layerPrecisions="/backbone/self_attn.0/inner_attn/Einsum:fp16","/backbone/self_attn.0/inner_attn_1/Einsum:fp16" \
         --fp16
 
+calibrate: $(SUPERPOINT_CALIB) $(RETINIFY_CALIB) ## Generate INT8 calibration caches
+
+$(SUPERPOINT_CALIB): $(SUPERPOINT_ONNX) calibrate_int8.py
+	$(PYTHON) calibrate_int8.py superpoint $< $@
+
+$(RETINIFY_CALIB): $(RETINIFY_ONNX) calibrate_int8.py
+	$(PYTHON) calibrate_int8.py retinify $< $@
+
 # SuperPoint: one plan, dynamic (RealSense 240x424 + Looper 320x272).
+# Keep final detector/descriptor heads (Conv_30, Conv_435) in FP16 under INT8 quantization.
+ifeq ($(SUPERPOINT_PRECISION),int8)
+$(SUPERPOINT_ENGINE): $(SUPERPOINT_ONNX) $(SUPERPOINT_CALIB) Makefile
+	$(TRTEXEC) --onnx=$< --saveEngine=$@ --calib=$(SUPERPOINT_CALIB) \
+        --outputIOFormats=fp32:chw,fp32:chw,fp16:chw,bool:chw \
+        --minShapes=image:1x1x240x272,keypoint_threshold:1x1 \
+        --optShapes=image:1x1x320x424,keypoint_threshold:1x1 \
+        --maxShapes=image:1x1x320x424,keypoint_threshold:1x1 \
+        --precisionConstraints=prefer \
+        --layerPrecisions=Conv_30:fp16,Conv_435:fp16 \
+        --fp16 --int8
+else
 $(SUPERPOINT_ENGINE): $(SUPERPOINT_ONNX) Makefile
 	$(TRTEXEC) --onnx=$< --saveEngine=$@ \
         --outputIOFormats=fp32:chw,fp32:chw,fp16:chw,bool:chw \
@@ -94,9 +119,22 @@ $(SUPERPOINT_ENGINE): $(SUPERPOINT_ONNX) Makefile
         --optShapes=image:1x1x320x424 \
         --maxShapes=image:1x1x320x424 \
         --fp16
+endif
 
 # Retinify: one plan, one profile; min/max shapes cover RealSense (480x848) and Looper (640x544).
-$(RETINIFY_ENGINE): $(RETINIFY_ONNX)
+# Keep final continuous disparity output convolutions in FP16 under INT8 quantization.
+RETINIFY_OUT_FP16 := RETINIFY/model/disparity_refinement/conv_out/Conv:fp16,RETINIFYfilter_/Conv:fp16,RETINIFYfilter_/Conv_1:fp16,RETINIFYfilter_/Conv_2:fp16
+ifeq ($(RETINIFY_PRECISION),int8)
+$(RETINIFY_ENGINE): $(RETINIFY_ONNX) $(RETINIFY_CALIB) Makefile
+	$(TRTEXEC) --onnx=$< --saveEngine=$@ --calib=$(RETINIFY_CALIB) \
+        --minShapes=left:1x480x544x1,right:1x480x544x1 \
+        --optShapes=left:1x640x544x1,right:1x640x544x1 \
+        --maxShapes=left:1x640x848x1,right:1x640x848x1 \
+        --precisionConstraints=prefer \
+        --layerPrecisions='$(RETINIFY_OUT_FP16)' \
+        --fp16 --int8
+else
+$(RETINIFY_ENGINE): $(RETINIFY_ONNX) Makefile
 	$(TRTEXEC) --onnx=$< --saveEngine=$@ \
         --minShapes=left:1x480x544x1,right:1x480x544x1 \
         --optShapes=left:1x640x544x1,right:1x640x544x1 \
@@ -104,6 +142,7 @@ $(RETINIFY_ENGINE): $(RETINIFY_ONNX)
         --precisionConstraints=obey \
         --layerPrecisions='/cost_volume/Unsqueeze:fp16,/cost_volume/post_process/conv_block3/conv_block3.0/BatchNormalization:fp32,/cost_volume/post_process/norm/norm.0/BatchNormalization:fp32,/disparity_refinement/disp_block3/disp_block3.2/block/block.0/BatchNormalization:fp32,/disparity_refinement/disp_block3/disp_block3.2/block/block.1/Relu:fp32,/disparity_refinement/disp_block5/disp_block5.9/bn/block/block.0/BatchNormalization:fp32,/disparity_refinement/disp_block5/disp_block5.9/bn/block/block.1/Relu:fp32,/disparity_refinement/disp_block5/disp_block5.10/block/block.0/BatchNormalization:fp32,/disparity_refinement/disp_block5/disp_block5.10/block/block.1/Relu:fp32,/disparity_refinement/upsample2_conv/upsample2_conv.0/BatchNormalization:fp32' \
         --fp16
+endif
 
 # foundation_stereo.onnx export settings:
 #   --valid_iters 4
@@ -120,5 +159,5 @@ $(SIGLIP_TEXT_ENGINE): $(SIGLIP_TEXT_ONNX)
         $(if $(SIGLIP_TEXT_SHAPES),--shapes=$(SIGLIP_TEXT_SHAPES),) --fp16
 
 
-clean: ## Remove generated TensorRT plans for this architecture
-	rm -f *_$(ARCH).plan
+clean: ## Remove generated TensorRT plans and calibration caches for this architecture
+	rm -f *_$(ARCH).plan *_$(ARCH).calib
