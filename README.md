@@ -415,3 +415,14 @@ Thanks to our sponsor(s) for supporting the development of this project:
 
 **Looper Robotics** - https://looper-robotics.com/
 
+### Control bounty: should a PID/MPC replay score the published arc during a late plan?
+
+Do you want the [PID/MPC comparison](https://github.com/UniflexAI/tinynav#bounties) to include commands after [the publish timer](https://github.com/UniflexAI/tinynav/blob/e1a94d6a140163b9ce352ea00859fec60ad7fa9d/tinynav/platforms/cmd_vel_control.py#L96-L159) applies its limits?
+
+To enable scoring the published arc, set the environment variable `SCORE_PUBLISHED_ARC` to `true`.
+
+Example:
+```bash
+export SCORE_PUBLISHED_ARC=true
+python tinynav/platforms/cmd_vel_control.py
+```
