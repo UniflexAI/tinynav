@@ -34,6 +34,9 @@ from codetiming import Timer
 from tinynav.core.math_utils import rotvec_to_matrix, quat_to_matrix, matrix_to_quat, msg2np, wrap_angle
 from tinynav.core.robot_specs import ROBOT_CONFIG, ObstacleConfig
 
+# Suqian turn limit (rad/s), scoped to DWA and its yaw feedforward.
+PLANNER_MAX_YAW_RATE = min(0.6, float(ROBOT_CONFIG.max_angular_vel))
+
 # === Helper functions ===
 @njit(cache=True)
 def run_raycasting_loopy(depth_image, T_cam_to_world, grid_shape, fx, fy, cx, cy, origin, step, resolution, filter_ground = False):
@@ -1604,7 +1607,7 @@ class PlanningNode(Node):
         """(trajectories, params, durations, is_turn): the lattice, rotate-then-go and
         the reverse vocabulary, all held to the longest so they stack. `extra_turn`
         (rad) is one more rotate-then-go delta, the last of the turn rows."""
-        dt, w = self._traj_dt, ROBOT_CONFIG.max_angular_vel
+        dt, w = self._traj_dt, PLANNER_MAX_YAW_RATE
         lattice, lattice_params = generate_trajectory_library_3d(
             init_p=init_p, init_q=init_q,
             max_linear_vel=v_allow,
@@ -1697,7 +1700,7 @@ class PlanningNode(Node):
             # what is left of it (the 15 deg grid has no row for a half-done turn), a
             # lattice row as itself, and a finished turn as its straight go.
             rem = None if self._turn_heading is None else turn_remainder(
-                init_q, self._turn_heading, ROBOT_CONFIG.max_angular_vel * self._traj_dt)
+                init_q, self._turn_heading, PLANNER_MAX_YAW_RATE * self._traj_dt)
             trajectories, params, durations, is_turn = self.generate_trajectories(
                 init_p, init_q, v_allow, rem)
             if rem is not None:
@@ -1737,7 +1740,7 @@ class PlanningNode(Node):
                 speeds = np.unique(params[straight,0])
                 steps = int(round(3.0/self._traj_dt)) + 1
                 along, ap = generate_route_rows(init_p, init_q, line, heads, ROUTE_OFFSETS,
-                    speeds, float(ROBOT_CONFIG.max_angular_vel), self._traj_dt, steps,
+                    speeds, float(PLANNER_MAX_YAW_RATE), self._traj_dt, steps,
                     0., reach, *cam)
                 live = ap[:,0] > 0.
                 offsets = np.r_[np.full(len(params), np.nan), np.tile(ROUTE_OFFSETS,len(speeds))[live]]
@@ -1833,7 +1836,7 @@ class PlanningNode(Node):
             sel = select_by_time(
                 params[:, 0], yaws, scores, arrive_ts, end_remainings, end_devs,
                 end_heading_errs, end_goal_errs, end_goal_dxys, here_arrived, has_route,
-                should_reverse, v_nom, float(ROBOT_CONFIG.max_angular_vel),
+                should_reverse, v_nom, float(PLANNER_MAX_YAW_RATE),
                 carrot_rem, durations, carry, self._last_yaw, stand_still=route_blocked)
             self._last_offset = float(offsets[sel]) if strict and np.isfinite(offsets[sel]) else None
             self._turning_back = bool(strict and is_turn[sel] and (self._turning_back or
@@ -1867,7 +1870,7 @@ class PlanningNode(Node):
             sel_traj = trajectories[sel]
             sel_vx = float(params[sel][0])
 
-            sel_omega = _yaw_rate(sel_traj)
+            sel_omega = float(np.clip(_yaw_rate(sel_traj), -PLANNER_MAX_YAW_RATE, PLANNER_MAX_YAW_RATE))
 
             # `turn_ok` is the one the log line could not answer: how many vx=0 rows
             # were collision-free when the gate banned every non-reverse row.
