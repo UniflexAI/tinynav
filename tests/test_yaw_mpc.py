@@ -140,6 +140,9 @@ class ControllerTest(unittest.TestCase):
 
     def test_unusable_odometry(self):
         node = self.node
+        node.pose.header.stamp = NS(sec=10, nanosec=899000000)
+        self.assertEqual(self.command(), self.command(False))
+        node.pose.header.stamp = NS(sec=11, nanosec=0)
         node.pose.header.frame_id = "other"
         self.assertEqual(self.command(), self.command(False))
         node.pose.header.frame_id = "world"
@@ -148,6 +151,44 @@ class ControllerTest(unittest.TestCase):
         node.pose.header.stamp.sec = 11
         node.pose.pose.pose.orientation.w = 0
         self.assertEqual(self.command(), self.command(False))
+
+    def test_bends_in_world_frame(self):
+        # World Z up, robot facing +Y. Optical axes are +X, -Z, +Y.
+        def world_pose(x, y, yaw):
+            p = pose(x, 0)
+            p.position.y = y
+            c, s = math.cos(yaw / 2) / math.sqrt(2), math.sin(yaw / 2) / math.sqrt(2)
+            p.orientation = NS(x=-c, y=-s, z=s, w=c)
+            return p
+
+        node = self.node
+        node.robot.cam_offset_3d = np.array([0.03, 0.0, 0.2])
+        node.pose.pose.pose = world_pose(4.03, -1.8, 0)
+        # Path starts at 10.9 s and its second sample is for 12.0 s.
+        node.pose.header.stamp = NS(sec=11, nanosec=150000000)
+        for sign in (-1, 1):
+            with self.subTest(sign=sign):
+                self.path.poses[0].pose = world_pose(4, -2.09, 0)
+                self.path.poses[1].pose = world_pose(4 - sign * 0.16, -1.49, sign * 0.25)
+                with patch.object(self.module, "preview_yaw", wraps=preview_yaw) as mpc:
+                    vx, yaw = self.command()
+                mpc.assert_called_once()
+                goal, speed, horizon, nominal, *_ = mpc.call_args.args
+                np.testing.assert_allclose(goal, (0.51, sign * 0.16, sign * 0.25))
+                self.assertAlmostEqual(speed, 0.6)
+                self.assertAlmostEqual(horizon, 0.85)
+                self.assertAlmostEqual(nominal, sign * 0.25)
+                self.assertAlmostEqual(vx, speed)
+                self.assertGreater(sign * yaw, 0.25)
+                # The first tick must keep the yaw correction while limiting speed.
+                node.prev_cmd.linear.x = 0.2
+                node.last_cmd_pub_time = node.last_path_update_time
+                tick = node.last_cmd_pub_time + 1 / node.cmd_rate_hz
+                with patch.object(self.module, "time", monotonic=lambda: tick):
+                    node.cmd_timer_callback()
+                out = node.cmd_pub.publish.call_args.args[0]
+                self.assertAlmostEqual(out.linear.x, 0.2 + node.max_linear_acc / node.cmd_rate_hz)
+                self.assertAlmostEqual(out.angular.z, yaw)
 
     def test_special_commands(self):
         for x, z in ((0, -0.5), (0, 0.06), (-1, 0.66), (1, 0.07)):
