@@ -23,6 +23,16 @@ class TestSimulatorYawMPC(unittest.TestCase):
         self.assertLess(u, self.RATE)
         self.assertLessEqual(cost(u), min(cost(self.RATE * i / 1000) for i in range(1001)))
 
+    def test_uses_actual_interval_between_plans(self):
+        for ms in (10, 50, 200, 250):
+            with self.subTest(ms=ms):
+                self.mpc.reset()
+                self.mpc.update(0, 0.0, 0.5, self.RATE)
+                dt = ms / 1000
+                # The new straight plan starts exactly on the old turn.
+                u = self.mpc.update(ms * 1_000_000, self.RATE * dt, 0.5, 0.0)
+                self.assertAlmostEqual(u, self.RATE * 0.25**2 / (5 * dt**2 + 0.25**2))
+
     def test_no_overshoot_or_reversal(self):
         self.mpc.update(0, 0.0, 0.5, self.RATE)
         # A large deficit would ask for more than the previous command.
@@ -63,7 +73,7 @@ class TestSimulatorYawMPC(unittest.TestCase):
         self.assertAlmostEqual(turn(math.pi - 0.001, 1_800_000_000_000_000_000), expected)
 
     def test_discontinuities_use_the_planner_rate(self):
-        for stamp, heading in [(0, 0.0), (-1, 0.0), (300_000_000, 0.0), (self.STEP, 0.5)]:
+        for stamp, heading in [(0, 0.0), (-1, 0.0), (1_000_000, 0.0), (300_000_000, 0.0), (self.STEP, 0.5)]:
             with self.subTest(stamp=stamp, heading=heading):
                 self.mpc.reset()
                 self.mpc.update(0, 0.0, 0.5, self.RATE)

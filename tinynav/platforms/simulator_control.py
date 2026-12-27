@@ -1,3 +1,8 @@
+"""Follow simulator plans with optional small-turn smoothing.
+
+Append --ros-args -p sim_yaw_mpc:=true to the simulator control command
+at startup. This affects forward motion on planar TinyNav paths only.
+"""
 
 import rclpy
 from rclpy.node import Node
@@ -61,9 +66,9 @@ class SimulatorControlNode(Node):
         cmd.angular.z = float(np.clip(angular_velocity_vec[2], -self.max_angular_speed, self.max_angular_speed))
 
         if self.yaw_mpc is not None:
-            if msg.header.frame_id == "world" and T1[2, 2] > 0.99:
-                # Planner pose 0 is already one integration step ahead of the
-                # header time. Recover the measured heading at that time.
+            if msg.header.frame_id == "world" and T1[2, 2] > 0.99 and T2[2, 2] > 0.99:
+                # The planner integrates once before saving pose 0. Undo that
+                # step to compare headings at the start of successive plans.
                 heading = np.arctan2(T1[1, 0], T1[0, 0]) - self.planner_dt * cmd.angular.z
                 stamp = msg.header.stamp
                 stamp_ns = stamp.sec * 1_000_000_000 + stamp.nanosec
