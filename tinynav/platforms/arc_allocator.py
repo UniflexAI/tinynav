@@ -5,6 +5,7 @@ from math import isfinite
 
 
 _PLANS = tuple(product((0, 1), repeat=3))
+_MAX_DT = 0.2
 
 
 class ArcAllocator:
@@ -19,7 +20,7 @@ class ArcAllocator:
         self.hold = False
 
     def step(self, rate, speed, target, minimum, acceleration, dt):
-        if not (0 < dt <= 0.2 and 0 < speed <= target and 0 < abs(rate)
+        if not (0 < dt <= _MAX_DT and 0 < speed <= target and 0 < abs(rate)
                 and minimum > 0 and acceleration > 0
                 and all(map(isfinite, (rate, speed, target, minimum, acceleration)))):
             self.reset()
@@ -29,8 +30,9 @@ class ArcAllocator:
         if self.direction != sign:
             self.reset()
         self.direction = sign
-        # Account for the previous command over its actual hold time.
-        bound = minimum * dt * 2
+        # Bound by the longest two-tick hold so a short tick cannot erase
+        # angle accumulated during a longer one.
+        bound = minimum * _MAX_DT * 2
         self.error = max(-bound, min(bound, self.error + (self.request - self.last) * dt))
         self.request = rate * (speed / target)
         if abs(self.request) >= minimum:

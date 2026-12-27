@@ -36,6 +36,22 @@ class TestYaw(unittest.TestCase):
             previous = tracker.step(rate, 0.5, 0.5, 0.3, 0.6, dt)
             self.assertLess(abs(error), 0.06)
 
+    def test_alternating_ticks_preserve_angle(self):
+        nominal = 0.75 * 2 / 7
+        # One ULP can change which two-tick plan wins a tie.
+        near = math.nextafter(nominal, 0.0)
+        for rate in (nominal, -nominal, near, -near):
+            for ticks in ((0.04, 0.13), (0.13, 0.04)):
+                with self.subTest(rate=rate, ticks=ticks):
+                    tracker = ArcAllocator()
+                    previous = tracker.step(rate, 0.5, 0.5, 0.3, 0.6, ticks[0])
+                    error = 0.0
+                    for dt in (ticks * 180)[1:]:
+                        error += (rate - previous) * dt
+                        previous = tracker.step(rate, 0.5, 0.5, 0.3, 0.6, dt)
+                        self.assertAlmostEqual(tracker.error, error)
+                        self.assertLess(abs(error), 0.05)
+
     def test_exit_deadband(self):
         tracker = ArcAllocator()
         outputs = [tracker.step(0.6, i / 20, 1.0, 0.3, 0.6, 1 / 12)
