@@ -96,3 +96,11 @@ async def run_check(path: Path, request: Request):
 async def check_bag(bag_name: str, request: Request):
     root = Path(os.environ.get('TINYNAV_DB_PATH', '/tinynav/tinynav_db')) / 'rosbags'
     return await run_check(checked_bag(root, bag_name), request)
+
+from ..dataset_validator import validate_dataset, generate_report
+
+@app.post('/validate-dataset')
+def validate_dataset_endpoint(dataset_path: str):
+    validation_results = validate_dataset(dataset_path)
+    report = generate_report(validation_results)
+    return {'report': report}
