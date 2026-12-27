@@ -143,3 +143,7 @@ app/backend/
   gray, occupied cells are dark, unknown cells are medium gray.
 - **POI storage**: POIs are read from and written to `{map_path}/pois.json`,
   which is the same format used by `tool/poi_editor.py`.
+
+## MCAP Support
+
+The `check_camera_bag.py` utility now supports MCAP recordings in addition to SQLite .db3 recordings. This allows for more flexible data validation and synchronization checks.
