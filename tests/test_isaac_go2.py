@@ -304,3 +304,35 @@ def test_usd_scene_projection():
                 actual = np.array([(x + 1.) * WIDTH / 2., (1. - y) * HEIGHT / 2.])
                 expected = p @ np.append(optical, 1.)
                 np.testing.assert_allclose(actual, expected[:2] / expected[2], rtol=0., atol=1e-5)
+
+
+@pytest.mark.parametrize("robot, layers", [("go2", 10), ("isaac_h1", 36)])
+def test_planner_vertical_coverage(monkeypatch, robot, layers):
+    from tinynav.core import planning_node as planner, robot_specs
+
+    config = robot_specs.ISAAC_H1_CONFIG if robot == "isaac_h1" else robot_specs.GO2_CONFIG
+    monkeypatch.setattr(planner, "ROBOT_CONFIG", config)
+    monkeypatch.setenv("ROS_AUTOMATIC_DISCOVERY_RANGE", "OFF")
+    rclpy.init(args=[])
+    try:
+        node = planner.PlanningNode()
+        try:
+            assert node.occupancy_grid.shape == (100, 100, layers)
+            if robot == "isaac_h1":
+                # A flat crate face 2 m away. The top sits 18 cm below the lens.
+                # A 10-layer window clips it before the 20 cm wall-span test.
+                pose = np.eye(4)
+                pose[:3, :3] = BODY_FROM_OPTICAL
+                depth = np.zeros((HEIGHT, WIDTH), dtype=np.float32)
+                depth[278:445, 180:390] = 2.
+                # Each frame contributes at most 0.1. Occupancy must exceed 0.1.
+                for _ in range(2):
+                    node.update_occupancy_grid(depth, pose, FOCAL_PX, FOCAL_PX, WIDTH/2, HEIGHT/2)
+                mask = planner.build_obstacle_map(node.occupancy_grid, node.origin,
+                                                  node.resolution, 0., config.obstacle)
+                assert mask[90, 60]  # 2 m forward, 0.5 m left
+                assert not mask[:80].any()
+        finally:
+            node.destroy_node()
+    finally:
+        rclpy.shutdown()

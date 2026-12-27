@@ -89,7 +89,7 @@ In the Isaac shell, choose one target in meters in TinyNav's world frame.
 # Go2
 "$ISAAC_PYTHON" -m tool.simulator.isaac_go2 --headless --goal 1.10 0.55
 # H1, with ROBOT_TYPE=isaac_h1 in every shell
-"$ISAAC_PYTHON" -m tool.simulator.isaac_go2 --headless --goal 1.60 0.35
+"$ISAAC_PYTHON" -m tool.simulator.isaac_go2 --headless --goal 1.20 0.20
 ```
 
 `--goal` waits for recent `/slam/odometry_visual` at or after two simulated
@@ -100,6 +100,16 @@ as the map node does on arrival. Both events use `nav_msgs/msg/Odometry`.
 The radii approximate half the shortest straight rollout in the default
 trajectory library. They are acceptance thresholds, not bounds on the
 true final error. The policy can keep stepping and the robot can coast.
+
+For a harder H1 trial use `--goal 3.95 0.50 --frames 720`. The direct
+route crosses the first crate. The planner needs to turn right and then
+left using the depth map. This is a single local goal without waypoints.
+On H1 the lens is about 98 cm above the floor. The usual ten 5 cm layers
+only extend 25 cm down, clipping most of the 80 cm crate before the
+20 cm wall-span check. This preset uses 36 layers to cover its configured
+height band. Other presets keep ten. Watch `/planning/obstacle_mask`
+while it runs. Goals close to a crate can trigger reverse requests that
+H1 cannot execute.
 
 To send targets yourself, omit `--goal` and wait for odometry and depth.
 The bridge then neither sends nor clears targets.

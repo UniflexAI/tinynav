@@ -15,6 +15,7 @@ class ObstacleConfig:
     occ_threshold: float = 0.1
     min_wall_span_m: float = 0.2
     dilation_cells: int = 2
+    grid_layers: int = 10  # Z cells centred on the lens at 5 cm resolution.
 
 
 @dataclass
@@ -114,7 +115,9 @@ ISAAC_H1_CONFIG = RobotConfig(
     camera_x=0.2, camera_y=0.0,
     safety_radius=0.15,
     max_linear_vel=0.6, max_angular_vel=0.5,
-    obstacle=ObstacleConfig(robot_z_bottom=-0.8, robot_z_top=0.85),
+    # A 50 cm grid centred at the H1 camera misses low obstacles before
+    # the vertical span test. Store the full band, with room for rounding.
+    obstacle=ObstacleConfig(robot_z_bottom=-0.8, robot_z_top=0.85, grid_layers=36),
 )
 
 ROBOT_TYPE = os.environ.get("ROBOT_TYPE", "go2").strip().lower()
