@@ -8,6 +8,7 @@ and a reverse gate. With no route available it falls back to distance-to-goal.
 """
 
 
+from array import array
 import heapq
 import json
 import rclpy
@@ -686,6 +687,206 @@ def select_by_time(vx, yaw, scores, arrive_t, end_rem, end_dev, end_rerr, end_ge
     return int(tied[np.lexsort((t[tied], flips, motion))[0]])
 
 
+# Strict route rows from TinyNav 897caaae, using this rig’s existing ESDF scorer.
+ROTATE_STEP = float(np.deg2rad(np.diff(ROTATE_DEG).min()))
+#: The rows along the route: how far to its side each runs (m, left positive). They end
+#: where the nav driver leads the robot back onto it (pilot's REPLAN_OFF_M).
+_BESIDE = np.array([0.05, 0.1, 0.15, 0.2, 0.3, 0.4, 0.5])
+ROUTE_OFFSETS = np.concatenate([-_BESIDE[::-1], [0.0], _BESIDE])
+#: They steer for a point this far ahead on it (s), and no nearer than this (m). Shorter
+#: chases the gait's sway: at 1.5 s the robot started twice the turns.
+ROUTE_AIM_S = 2.5
+ROUTE_AIM_MIN_M = 0.4
+#: The spacing of the line they follow.
+ROUTE_STEP_M = 0.05
+
+@njit(cache=True)
+def advance(pose7, turn, metres, travel):
+    """`pose7` moved on in place: the body turns `turn` rad left about the camera's own
+    vertical, then goes `metres` the way it travels, `travel` rad left of the way it
+    points. The height stays."""
+    s, c = np.sin(-0.5 * turn), np.cos(0.5 * turn)
+    x, y, z, w = pose7[3], pose7[4], pose7[5], pose7[6]
+    x, y, z, w = x * c - z * s, y * c + w * s, z * c + x * s, w * c - y * s
+    pose7[3], pose7[4], pose7[5], pose7[6] = x, y, z, w
+    right, ahead = -np.sin(travel) * metres, np.cos(travel) * metres
+    pose7[0] += right * (1.0 - 2.0 * (y * y + z * z)) + ahead * 2.0 * (x * z + w * y)
+    pose7[1] += right * 2.0 * (x * y + w * z) + ahead * 2.0 * (y * z - w * x)
+
+
+@njit(cache=True)
+def pose7_of(p, q):
+    """The trajectory row entry of a position and a quaternion."""
+    pose7 = np.empty(7)
+    pose7[:3], pose7[3:] = p, q
+    return pose7
+
+
+def route_ahead(route_xy, xy, target_xy, reach):
+    """The route from abreast of `xy` on, `reach` metres at most, as points every
+    ROUTE_STEP_M and the way it runs at each. Of a route that passes here twice it is the
+    pass that leads to `target_xy`, a point of the route ahead of the robot."""
+    route = np.asarray(route_xy, dtype=float)
+    arc = np.concatenate([[0.0], np.cumsum(np.hypot(*np.diff(route, axis=0).T))])
+    off = np.hypot(*(route - np.asarray(xy, dtype=float)).T)
+    to_target = np.hypot(*(route - np.asarray(target_xy, dtype=float)).T)
+    k = int(np.argmin(off))
+    for j in np.flatnonzero(to_target <= to_target.min() + ROUTE_STEP_M):
+        i0 = int(np.searchsorted(arc, arc[j] - 2 * reach))
+        i = i0 + int(np.argmin(off[i0:j + 1]))
+        if off[i] <= off[k] + ROUTE_STEP_M:
+            k = i
+            break
+    s = np.arange(0.0, min(reach, arc[-1] - arc[k]) + ROUTE_STEP_M, ROUTE_STEP_M) + arc[k]
+    at = lambda d: np.stack([np.interp(d, arc, route[:, c]) for c in (0, 1)], axis=1)
+    # The way it runs over 0.3 m: a capture's points carry the gait's sway.
+    run = at(s + 0.15) - at(s - 0.15)
+    return at(s), np.arctan2(run[:, 1], run[:, 0])
+
+
+@njit(cache=True)
+def generate_route_rows(init_p, init_q, line, heads, offsets, speeds, turn_max, dt, num_steps,
+                        travel, reach, cam_x, cam_y, cam_z):
+    """Per speed, per offset: drive so that the camera runs along `line` (route_ahead's)
+    that far to its left, turning at `turn_max` at most, holding at its end or after
+    `reach` metres. Returns (trajectories, params), offsets the fastest index; params are
+    (speed, mean turn rate over the first half second) in the lattice's omega convention,
+    speed 0 where the line is already at its end."""
+    n, m = len(speeds) * len(offsets), len(line)
+    trajectories = np.empty((n, num_steps, 7))
+    params = np.empty((n, 2))
+    half = min(int(round(0.5 / dt)), num_steps - 1)
+    r = 0
+    for v in speeds:
+        aim = max(v * ROUTE_AIM_S, ROUTE_AIM_MIN_M)
+        for off in offsets:
+            pose, k, moves = pose7_of(init_p, init_q), 0, False
+            for i in range(num_steps):
+                x, y = camera_of(pose, cam_x, cam_y, cam_z)
+                near = (line[k, 0] - x) ** 2 + (line[k, 1] - y) ** 2
+                for j in range(k + 1, min(m, k + 1 + int(1.0 / ROUTE_STEP_M))):
+                    d = (line[j, 0] - x) ** 2 + (line[j, 1] - y) ** 2
+                    if d < near:
+                        near, k = d, j
+                if k < m - 1 and (i + 1) * v * dt <= reach + 1e-9:
+                    j = min(k + int(aim / ROUTE_STEP_M), m - 1)
+                    dx = line[j, 0] - np.sin(heads[j]) * off - x
+                    dy = line[j, 1] + np.cos(heads[j]) * off - y
+                    away, w = (dx * dx + dy * dy) ** 0.5, 0.0
+                    if away > 0.1:                      # nearer, its bearing is noise
+                        err = wrapped(np.arctan2(dy, dx) - heading_of_pose7(pose) - travel)
+                        w = (2.0 * v * np.sin(min(max(err, -np.pi / 2), np.pi / 2))
+                             / max(away, aim))
+                        w = min(max(w, -turn_max), turn_max)
+                    advance(pose, w * dt, v * dt, travel)
+                    moves = True
+                trajectories[r, i] = pose
+            turned = heading_of_pose7(trajectories[r, half]) - heading_of_pose7(trajectories[r, 0])
+            params[r, 0] = v if moves else 0.0
+            params[r, 1] = -wrapped(turned) / (half * dt)
+            r += 1
+    return trajectories, params
+
+
+@njit(cache=True)
+def wrapped(a):
+    """`math_utils.wrap_angle` in njit form."""
+    return np.arctan2(np.sin(a), np.cos(a))
+
+
+@njit(cache=True)
+def camera_of(pose7, cam_x, cam_y, cam_z):
+    """The camera's world xy at a trajectory pose, which is the control centre's: `cam_*`
+    is the body offset of camera_to_robot_center."""
+    qx, qy, qz, qw = pose7[3], pose7[4], pose7[5], pose7[6]
+    return (pose7[0] + (1.0 - 2.0 * (qy * qy + qz * qz)) * cam_x
+            + 2.0 * (qx * qy - qz * qw) * cam_y + 2.0 * (qx * qz + qy * qw) * cam_z,
+            pose7[1] + 2.0 * (qx * qy + qz * qw) * cam_x
+            + (1.0 - 2.0 * (qx * qx + qz * qz)) * cam_y + 2.0 * (qy * qz - qx * qw) * cam_z)
+
+
+def on_route_only(scores, offsets, arcs, stand):
+    """Strict follow: `scores` with the `arcs` (the lattice's moving rows) closed while a
+    row along the route is open, so what is on the route is passed at the least offset
+    that clears it; with none open they are what goes round it. A robot that is to `stand`
+    for it goes neither way: it comes up to it on the route itself. `offsets` is how far
+    beside the route each row runs, nan for one that does not run along it."""
+    if stand:
+        return np.where(arcs | (np.abs(offsets) > 0.0), np.inf, scores)
+    if np.isfinite(scores[np.isfinite(offsets)]).any():
+        return np.where(arcs, np.inf, scores)
+    return scores
+
+
+def faces_route(scores, ends, start, offsets, arcs, is_turn, line, heads, travel, stand):
+    """Strict follow: `scores` with the forward rows closed that face over 90 deg off the
+    way the route runs (a turn in place against the route here, another row where it ends).
+    With no row along the route open, or while the robot is to `stand` for what is on it, a
+    turn in place may not face further off it than the robot does either: turned away, the
+    camera no longer sees what is on the route, and noise there is never cleared. A robot
+    that is further off already may turn back.
+    `ends` (n, 3) x, y of the camera and heading, `start` the robot's own heading; `offsets`,
+    `arcs` and `stand` as on_route_only's, `line` and `heads` route_ahead's."""
+    k = np.argmin(np.hypot(ends[:, None, 0] - line[:, 0], ends[:, None, 1] - line[:, 1]), axis=1)
+    off = np.abs(wrap_angle(ends[:, 2] + travel - heads[np.where(is_turn, 0, k)]))
+    here = abs(wrap_angle(start + travel - heads[0]))
+    along = np.isfinite(offsets)
+    away = (arcs | is_turn | along) & (off > max(here, np.pi / 2) + 1e-3)
+    scores = np.where(away, np.inf, scores)
+    if stand or not np.isfinite(scores[along]).any():
+        scores = np.where(is_turn & (off > here + 1e-3), np.inf, scores)
+    return scores
+
+
+def finish_turn_back(scores, carry, to, heads):
+    """Strict follow, turning back: `scores` with every row closed but `carry`, what is left
+    of the turn, while it is clear. Driving on before it ends, the robot swings to the far
+    side of the route, as wide as speed / turn rate. `to` is the way it will travel then:
+    not kept once the route ahead (`heads`) runs nowhere within ROTATE_STEP of it."""
+    if not np.isfinite(scores[carry]) or np.abs(wrap_angle(to - heads)).min() >= ROTATE_STEP:
+        return scores
+    return np.where(np.arange(len(scores)) == carry, scores, np.inf)
+
+
+@njit(cache=True)
+def swings_past(trajectories, rows, line, limit, cam_x, cam_y, cam_z):
+    """Per row, whether the camera comes further than `limit` from every point of `line`;
+    False for those not in `rows`, which are not looked at."""
+    past = np.zeros(len(trajectories), dtype=np.bool_)
+    for r in range(len(trajectories)):
+        if not rows[r]:
+            continue
+        for i in range(trajectories.shape[1]):
+            x, y = camera_of(trajectories[r, i], cam_x, cam_y, cam_z)
+            near = False
+            for j in range(len(line)):
+                if (x - line[j, 0]) ** 2 + (y - line[j, 1]) ** 2 <= limit * limit:
+                    near = True
+                    break
+            if not near:
+                past[r] = True
+                break
+    return past
+
+
+def within_route(scores, trajectories, offsets, arcs, is_turn, line, head, cam, travel):
+    """Strict follow: `scores` with the rows closed that swing further off the route than its
+    outermost row runs, or than the robot is already. A row along the route is named for where
+    it steers to: turning onto the route at speed it swings as wide as speed / turn rate.
+    The lattice's rows (`arcs`) go round what is on the route, so theirs are closed only while
+    the robot faces over 90 deg off it. Nothing is closed unless a turn in place that ends
+    along the route is clear: with no room for one, the wide way round is the way."""
+    ends = np.abs(wrap_angle(heading_of_pose7(trajectories[:, -1].T) + travel - head))
+    if not np.isfinite(scores[is_turn & (ends < ROTATE_STEP / 2 + 1e-3)]).any():
+        return scores
+    cx, cy = camera_of(trajectories[:, 0].T, *cam)
+    off = np.hypot(cx[:, None] - line[:, 0], cy[:, None] - line[:, 1]).min()
+    here = abs(wrap_angle(float(heading_of_pose7(trajectories[0, 0])) + travel - head))
+    rows = (np.isfinite(offsets) | (arcs & (here > np.pi / 2))) & np.isfinite(scores)
+    wide = swings_past(trajectories, rows, line, max(off, ROUTE_OFFSETS[-1]) + ROUTE_STEP_M, *cam)
+    return np.where(wide, np.inf, scores)
+
+
 def carried_row(params, is_turn, vx, omega):
     """Index of this frame's lattice or reverse row that is last frame's (vx, omega)
     choice, or -1. A constant (vx, omega) row is the same motion from any pose, so
@@ -1130,6 +1331,11 @@ class PlanningNode(Node):
         # stands still instead of going around. Off when the stream is stale.
         self.declare_parameter('strict_follow_ttl_s', 3.0)
         self._strict_follow_ttl_ns = int(float(self.get_parameter('strict_follow_ttl_s').value) * 1e9)
+        self._strict_stand = True
+        self._strict_stand_stamp_ns = None
+        self.create_subscription(Bool, '/planning/strict_stand', self.strict_stand_callback, 10)
+        self._turning_back = False
+        self._last_offset = None
         self._strict_follow = False
         self._strict_follow_stamp_ns = None
         self.create_subscription(Bool, '/planning/strict_follow', self.strict_follow_callback, 10)
@@ -1178,6 +1384,10 @@ class PlanningNode(Node):
     def stop_pose_callback(self, msg):
         self._stop_xy = np.array([msg.pose.pose.position.x, msg.pose.pose.position.y])
         self._stop_stamp_ns = self.get_clock().now().nanoseconds
+
+    def strict_stand_callback(self, msg):
+        self._strict_stand = bool(msg.data)
+        self._strict_stand_stamp_ns = self.get_clock().now().nanoseconds
 
     def strict_follow_callback(self, msg):
         self._strict_follow = bool(msg.data)
@@ -1352,7 +1562,7 @@ class PlanningNode(Node):
         msg.info.origin.position.y = self.origin[1]
         msg.info.origin.position.z = self.origin[2] + self.grid_shape[2] * self.resolution / 2
         msg.info.origin.orientation.w = 1.0
-        msg.data = np.where(mask, 100, 0).astype(np.int8).ravel(order="F").tolist()
+        msg.data = array("b", np.where(mask, np.int8(100), np.int8(0)).tobytes(order="F"))
         self.obstacle_mask_pub.publish(msg)
 
 
@@ -1365,7 +1575,8 @@ class PlanningNode(Node):
             new_center = target_center
             new_origin = new_center - np.array(self.grid_shape) * self.resolution / 2
             self.occupancy_grid, self.origin = roll_occupancy_grid(self.occupancy_grid, self.origin, new_origin, self.resolution)
-        new_occ = run_raycasting_loopy(depth, T, self.grid_shape, fx, fy, cx, cy, self.origin, self.step, self.resolution)
+        raycast = getattr(self, '_front_raycast', run_raycasting_loopy)
+        new_occ = raycast(depth, T, self.grid_shape, fx, fy, cx, cy, self.origin, self.step, self.resolution)
         self.occupancy_grid *= 0.99
         # The camera cannot see under the body, so no ray ever clears those cells;
         # decay them faster, but not to zero at once, so a real obstacle there still reads.
@@ -1451,7 +1662,8 @@ class PlanningNode(Node):
         if self.K is None:
             return
         with Timer(name='preprocess', text="[{name}] Elapsed time: {milliseconds:.0f} ms"):
-            depth = self.bridge.imgmsg_to_cv2(depth_msg, desired_encoding='32FC1')
+            encoding = 'passthrough' if depth_msg.encoding == '32FC1' else '32FC1'
+            depth = self.bridge.imgmsg_to_cv2(depth_msg, desired_encoding=encoding)
             T,_ = msg2np(odom_msg)
             fx, fy = self.K[0, 0], self.K[1, 1]
             cx, cy = self.K[0, 2], self.K[1, 2]
@@ -1505,24 +1717,38 @@ class PlanningNode(Node):
             rem_here = (remaining_map[xi, yi] if 0 <= xi < remaining_map.shape[0]
                         and 0 <= yi < remaining_map.shape[1] else 1e3)
             _, _, half_w = ROBOT_CONFIG.footprint_from_control()
-            # Strict follow: an obstacle on the route as far as the carrot aims DWA at
-            # map_node's stop pose instead, so it does not start round it early; one as far
-            # as the stop pose stands the robot. Off when either stream is stale.
-            strict = (self._strict_follow and has_route
-                      and self._signal_fresh(self._strict_follow_stamp_ns, self._strict_follow_ttl_ns)
-                      and self._signal_fresh(self._stop_stamp_ns, self._strict_follow_ttl_ns))
-            aim_stop = strict and route_blocked_ahead(ESDF_map, path_dist_map, remaining_map,
-                                                      rem_here, carrot_rem, half_w)
-            route_blocked = False
-            if aim_stop:
-                stop_rem = route_left_at(route_xy, self._stop_xy)
-                route_blocked = route_blocked_ahead(ESDF_map, path_dist_map, remaining_map,
-                                                    rem_here, stop_rem, half_w)
-                target = np.array([self._stop_xy[0], self._stop_xy[1], target[2]])
-                carrot_rem = stop_rem
-            # One value for the log and the gate topic: 0 the carrot, 1 the stop pose,
-            # 2 standing.
-            follow = 2 if route_blocked else int(aim_stop)
+            strict = (self._strict_follow and has_route and
+                      self._signal_fresh(self._strict_follow_stamp_ns, self._strict_follow_ttl_ns))
+            blocked = strict and route_blocked_ahead(ESDF_map, path_dist_map, remaining_map,
+                                                     rem_here, carrot_rem, half_w)
+            stand = blocked and (self._strict_stand or not self._signal_fresh(
+                self._strict_stand_stamp_ns, self._strict_follow_ttl_ns))
+            stop_fresh = self._signal_fresh(self._stop_stamp_ns, self._strict_follow_ttl_ns)
+            route_blocked = stand and (not stop_fresh or route_blocked_ahead(
+                ESDF_map, path_dist_map, remaining_map, rem_here,
+                route_left_at(route_xy, self._stop_xy), half_w))
+            follow = 2 if route_blocked else int(blocked)
+            if strict:
+                reach = (min(self.grid_shape[:2]) / 2 - 2) * self.resolution
+                line, heads = route_ahead(route_xy, T[:2, 3], target[:2],
+                                          reach + max(v_allow * ROUTE_AIM_S, ROUTE_AIM_MIN_M))
+                cam = ROBOT_CONFIG.cam_offset_3d.astype(float)
+                straight = (np.abs(params[:,1]) < 1e-9) & (params[:,0] > 0.) & ~is_turn
+                speeds = np.unique(params[straight,0])
+                steps = int(round(3.0/self._traj_dt)) + 1
+                along, ap = generate_route_rows(init_p, init_q, line, heads, ROUTE_OFFSETS,
+                    speeds, float(ROBOT_CONFIG.max_angular_vel), self._traj_dt, steps,
+                    0., reach, *cam)
+                live = ap[:,0] > 0.
+                offsets = np.r_[np.full(len(params), np.nan), np.tile(ROUTE_OFFSETS,len(speeds))[live]]
+                if live.any():
+                    trajectories = np.concatenate([trajectories, _hold_to(along[live], trajectories.shape[1])])
+                    params = np.concatenate([params, ap[live]])
+                    durations = np.r_[durations, np.minimum(3., reach/ap[live,0])]
+                    is_turn = np.r_[is_turn, np.zeros(live.sum(), dtype=bool)]
+                    if rem is None and self._last_offset is not None:
+                        carry = int(np.nanargmin(np.abs(offsets-self._last_offset)
+                                                + .001*np.abs(params[:,0]-self.last_param[0])))
 
         with Timer(name='traj score', text="[{name}] Elapsed time: {milliseconds:.0f} ms"):
             (scores, occ_points, path_costs, end_remainings, end_heading_errs, arrive_ts,
@@ -1537,6 +1763,19 @@ class PlanningNode(Node):
                                            self.reverse_engaged)
             self.reverse_engaged = should_reverse
             scores = admit_reverse(scores, params, should_reverse)
+
+            if strict:
+                arcs = (params[:,0] > 0.) & ~is_turn & ~np.isfinite(offsets)
+                scores = within_route(scores, trajectories, offsets, arcs, is_turn, line,
+                                      heads[0], cam, 0.)
+                ends = trajectories[:, -1].T
+                scores = faces_route(scores,
+                    np.stack([*camera_of(ends, *cam), heading_of_pose7(ends)], axis=1),
+                    float(heading_of_pose7(trajectories[0,0])), offsets, arcs, is_turn,
+                    line, heads, 0., stand)
+                scores = on_route_only(scores, offsets, arcs, stand)
+                if self._turning_back and rem is not None:
+                    scores = finish_turn_back(scores, carry, self._turn_heading, heads)
 
             _world_heading = heading_of_pose7
 
@@ -1596,6 +1835,9 @@ class PlanningNode(Node):
                 end_heading_errs, end_goal_errs, end_goal_dxys, here_arrived, has_route,
                 should_reverse, v_nom, float(ROBOT_CONFIG.max_angular_vel),
                 carrot_rem, durations, carry, self._last_yaw, stand_still=route_blocked)
+            self._last_offset = float(offsets[sel]) if strict and np.isfinite(offsets[sel]) else None
+            self._turning_back = bool(strict and is_turn[sel] and (self._turning_back or
+                abs(wrap_angle(float(heading_of_pose7(trajectories[0,0]))-heads[0])) > np.pi/2))
             self.last_param = params[sel]
             self._last_yaw = float(yaws[sel])
             self._turn_heading = float(heading_of_pose7(trajectories[sel][-1])) if is_turn[sel] else None
@@ -1639,7 +1881,7 @@ class PlanningNode(Node):
                 'n_traj': int(len(trajectories)),
                 'sel_vx': round(sel_vx, 3),
                 'sel_omega': round(sel_omega, 3),
-                'follow': follow,
+                'follow': follow, 'offset': self._last_offset,
             })))
 
             self.publish_selected_path(trajectories, [sel], depth_msg.header)
