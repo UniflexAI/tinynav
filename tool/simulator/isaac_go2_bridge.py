@@ -1,10 +1,11 @@
-"""ROS 2 boundary of the Isaac Sim Go2 example. No Kit import or hardware driver."""
+"""ROS 2 boundary of the Isaac Sim Unitree example. No Kit import or hardware driver."""
 
 from collections import deque
 
 import numpy as np
 from builtin_interfaces.msg import Time
 from geometry_msgs.msg import Twist
+from nav_msgs.msg import Odometry
 from rclpy.node import Node
 from rosgraph_msgs.msg import Clock
 from scipy.spatial.transform import Rotation
@@ -12,7 +13,7 @@ from sensor_msgs.msg import CameraInfo, Image, Imu
 from std_msgs.msg import Header
 
 
-STEP_NS = 5_000_000  # 200 Hz, the bundled Go2 policy's training rate
+STEP_NS = 5_000_000  # 200 Hz, both bundled policies
 FRAME_STEPS = 10
 WIDTH, HEIGHT, FOCAL_PX = 848, 480, 424.0
 BASELINE = 0.051
@@ -53,11 +54,23 @@ def mono8(frame):
     return gray.astype(np.uint8).tobytes()
 
 
-class Go2Bridge(Node):
+def policy_input(command, robot):
+    """Map the bounded Twist to a new simulation policy input for H1."""
+    if robot == "go2":
+        return command
+    if robot != "isaac_h1":
+        raise ValueError(f"Unsupported Isaac robot: {robot!r}")
+    # The 6.3 PhysX H1 policy creeps forward at zero. Trim the setpoint
+    # only at the policy boundary, including when the ROS command expires.
+    forward = np.clip(command[0], 0., .6) - .15
+    return np.array([forward, 0., np.clip(command[2], -.5, .5)], dtype=np.float32)
+
+
+class IsaacBridge(Node):
     """One physical pose sample per tick. All timestamps use simulation time."""
 
-    def __init__(self, **kwargs):
-        super().__init__('isaac_go2_bridge', **kwargs)
+    def __init__(self, robot='go2', goal=None, **kwargs):
+        super().__init__('isaac_h1_bridge' if robot == 'isaac_h1' else 'isaac_go2_bridge', **kwargs)
         self._clock_pub = self.create_publisher(Clock, '/clock', 10)
         self._imu_pub = self.create_publisher(Imu, '/camera/camera/imu', 100)
         self._info = [calibration(False), calibration(True)]
@@ -69,6 +82,44 @@ class Go2Bridge(Node):
         self._last_pair = -1
         self.tick = 0
         self.create_subscription(Twist, '/cmd_vel', self._receive, 1)
+
+        if goal is not None:
+            self._goal = np.asarray(goal, dtype=float)
+            # About half the shortest straight rollout: 3 s at vmax / 6.
+            self._radius = .15 if robot == "isaac_h1" else .25
+            self._sent = False
+            self._target_pub = self.create_publisher(Odometry, '/control/target_pose', 1)
+            self._clear_pub = self.create_publisher(Odometry, '/mapping/poi_change', 1)
+            self.create_subscription(Odometry, '/slam/odometry_visual', self._check_goal, 1)
+
+    def _check_goal(self, msg):
+        # Only TinyNav odometry can complete this goal. Use the planner's
+        # control center, not the lens or the simulator's ground truth.
+        if self._goal is None or msg.header.frame_id != 'world':
+            return
+        stamp_ns = msg.header.stamp.sec * 1_000_000_000 + msg.header.stamp.nanosec
+        if stamp_ns < 2_000_000_000 or not 0 <= self.tick * STEP_NS - stamp_ns < 500_000_000:
+            return
+        p, q = msg.pose.pose.position, msg.pose.pose.orientation
+        quat = [q.x, q.y, q.z, q.w]
+        if not np.isfinite([p.x, p.y, *quat]).all() or np.linalg.norm(quat) < 1e-6:
+            return
+        event = Odometry(header=Header(frame_id='world', stamp=msg.header.stamp))
+        event.pose.pose.orientation.w = 1.
+        if not self._sent:
+            if not self._target_pub.get_subscription_count() or not self._clear_pub.get_subscription_count():
+                return
+            event.pose.pose.position.x, event.pose.pose.position.y = self._goal.tolist()
+            self._target_pub.publish(event)
+            self._sent = True
+            self.get_logger().info(f"Sent simulation target {self._goal} m")
+            return
+        forward = Rotation.from_quat(quat).as_matrix()[:2, 2]
+        center = np.array([p.x, p.y]) - LEFT[0] * forward
+        if np.linalg.norm(center - self._goal) < self._radius:
+            self._clear_pub.publish(event)
+            self._goal = None
+            self.get_logger().info(f"Within {self._radius:.2f} m in estimated XY. Cleared planner target.")
 
     def _receive(self, msg):
         values = [msg.linear.x, msg.linear.y, msg.angular.z]
@@ -91,7 +142,7 @@ class Go2Bridge(Node):
         if rotation.shape != (3, 3) or position.shape != (3,) or not (
             np.isfinite(rotation).all() and np.isfinite(position).all()
         ):
-            raise ValueError("Invalid Go2 pose")
+            raise ValueError("Invalid robot pose")
         self.tick += 1
         self._clock_pub.publish(Clock(clock=stamp(self.tick)))
         self._poses.append((position + rotation @ LEFT, rotation @ BODY_FROM_OPTICAL))

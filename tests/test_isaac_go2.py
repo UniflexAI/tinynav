@@ -1,4 +1,4 @@
-"""CPU tests for the Isaac Go2 topic contract. No simulator assets or GPU needed."""
+"""CPU tests for the Isaac Unitree topic contract. No simulator assets or GPU needed."""
 
 import time
 
@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 import rclpy
 from geometry_msgs.msg import Twist
+from nav_msgs.msg import Odometry
 from rclpy.context import Context
 from rclpy.executors import SingleThreadedExecutor
 from rclpy.node import Node
@@ -14,18 +15,19 @@ from scipy.spatial.transform import Rotation
 from sensor_msgs.msg import Image, Imu, CameraInfo
 
 from tool.simulator.isaac_go2_bridge import (
-    BASELINE, BODY_FROM_OPTICAL, CAMERAS, FOCAL_PX, Go2Bridge,
-    HEIGHT, LEFT, RIGHT, STEP_NS, TOPICS, WIDTH, calibration, mono8, stamp,
+    BASELINE, BODY_FROM_OPTICAL, CAMERAS, FOCAL_PX, IsaacBridge,
+    HEIGHT, LEFT, RIGHT, STEP_NS, TOPICS, WIDTH, calibration, mono8, policy_input, stamp,
 )
 
 
 @pytest.fixture
-def rig(monkeypatch):
+def rig(monkeypatch, request):
     monkeypatch.delenv("ROS_LOCALHOST_ONLY", raising=False)
     monkeypatch.setenv("ROS_AUTOMATIC_DISCOVERY_RANGE", "OFF")
     context = Context()
     rclpy.init(args=[], context=context)
-    bridge = Go2Bridge(context=context)
+    robot, goal = getattr(request, "param", ("go2", None))
+    bridge = IsaacBridge(robot, context=context, goal=goal)
     peer = Node('isaac_go2_test', context=context)
     executor = SingleThreadedExecutor(context=context)
     executor.add_node(bridge)
@@ -156,17 +158,69 @@ def test_velocity_limits_and_expiry(rig):
         bridge.step([0., 0., float('nan')], np.eye(3))
     assert bridge.tick == 80
 
-def test_tinynav_control_loop(monkeypatch):
+
+@pytest.mark.parametrize("rig", [("go2", (0., 1.)), ("isaac_h1", (0., 1.))], indirect=True)
+def test_optional_goal_in_odometry_frame(rig):
+    bridge, peer, wait = rig
+    targets, clears = [], []
+    peer.create_subscription(Odometry, '/control/target_pose', targets.append, 1)
+    peer.create_subscription(Odometry, '/mapping/poi_change', clears.append, 1)
+    pub = peer.create_publisher(Odometry, '/slam/odometry_visual', 1)
+    wait(lambda: pub.get_subscription_count() and bridge._target_pub.get_subscription_count()
+         and bridge._clear_pub.get_subscription_count())
+    msg = Odometry()
+    msg.header.frame_id = 'world'
+    q = msg.pose.pose.orientation
+    yaw = Rotation.from_euler('z', np.pi / 2).as_matrix()
+    q.x, q.y, q.z, q.w = Rotation.from_matrix(yaw @ BODY_FROM_OPTICAL).as_quat().tolist()
+    bridge.tick = 400
+    msg.header.stamp = stamp(bridge.tick)
+    pub.publish(msg)
+    wait(lambda: targets)
+    assert targets[0].pose.pose.position.y == 1.0
+    # The lens is within either radius. The control center is 30 cm short.
+    msg.pose.pose.position.y = .9
+    bridge._check_goal(msg)
+    msg.pose.pose.position.y = 1.0 if bridge.get_name() == "isaac_go2_bridge" else 1.1
+    msg.header.stamp = stamp(299)
+    bridge._check_goal(msg)
+    assert bridge._goal is not None
+    msg.header.stamp = stamp(400)
+    pub.publish(msg)
+    wait(lambda: clears)
+    assert bridge._goal is None and len(targets) == len(clears) == 1
+
+
+def test_h1_trim_and_limits():
+    from tinynav.core.robot_specs import ISAAC_H1_CONFIG as config
+
+    np.testing.assert_allclose(LEFT[:2], [config.camera_x, config.camera_y])
+    desired = np.array([1., .4, -.75], dtype=np.float32)
+    np.testing.assert_allclose(policy_input(desired, "isaac_h1"),
+                               [config.max_linear_vel - .15, 0., -config.max_angular_vel])
+    np.testing.assert_allclose(policy_input(-desired, "isaac_h1"), [-.15, 0., .5])
+    np.testing.assert_allclose(policy_input(desired, "go2"), [1., .4, -.75])
+    np.testing.assert_allclose(policy_input(np.zeros(3), "isaac_h1"), [-.15, 0., 0.])
+    with pytest.raises(ValueError):
+        policy_input(desired, "unknown")
+
+
+@pytest.mark.parametrize("robot", ["go2", "isaac_h1"])
+def test_tinynav_control_loop(monkeypatch, robot):
     """Real TinyNav controller, local DDS domain, synthetic poses, no hardware."""
     from geometry_msgs.msg import PoseStamped
     from nav_msgs.msg import Path
-    from tinynav.platforms.simulator_control import SimulatorControlNode
+    from tinynav.core import robot_specs
+    from tinynav.platforms import simulator_control
+
+    config = robot_specs.ISAAC_H1_CONFIG if robot == "isaac_h1" else robot_specs.GO2_CONFIG
+    monkeypatch.setattr(simulator_control, "ROBOT_CONFIG", config)
 
     monkeypatch.delenv("ROS_LOCALHOST_ONLY", raising=False)
     monkeypatch.setenv("ROS_AUTOMATIC_DISCOVERY_RANGE", "OFF")
     rclpy.init(args=[])
-    controller = SimulatorControlNode()
-    bridge = Go2Bridge()
+    controller = simulator_control.SimulatorControlNode()
+    bridge = IsaacBridge(robot)
     planner = Node("test_local_plan")
     executor = SingleThreadedExecutor()
     for node in (controller, bridge, planner):
@@ -214,6 +268,8 @@ def test_tinynav_control_loop(monkeypatch):
         for _ in range(40):
             bridge.step(position, rotation)
         assert not bridge.command().any()
+        rest = [-.15, 0., 0.] if robot == "isaac_h1" else [0., 0., 0.]
+        np.testing.assert_allclose(policy_input(bridge.command(), robot), rest)
     finally:
         executor.shutdown()
         for node in (controller, bridge, planner):

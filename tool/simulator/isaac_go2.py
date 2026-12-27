@@ -1,6 +1,7 @@
 """Run with Isaac Sim 6.3 Python from the repository root. See docs/isaac_go2.md."""
 
 import argparse
+import math
 import os
 import sys
 import time
@@ -23,9 +24,10 @@ def run(app, args):
 
     import rclpy
     from isaacsim.robot.policy.examples.bundled.go2 import get_go2_spec
+    from isaacsim.robot.policy.examples.bundled.h1 import get_h1_spec
     from isaacsim.robot.policy.examples.runtime import RobotPolicyRunner
     from isaacsim.sensors.experimental.rtx import CameraSensor, RtxCamera
-    from tool.simulator.isaac_go2_bridge import FRAME_STEPS, HEIGHT, STEP_NS, WIDTH, Go2Bridge
+    from tool.simulator.isaac_go2_bridge import FRAME_STEPS, HEIGHT, STEP_NS, WIDTH, IsaacBridge, policy_input
     from tool.simulator.isaac_go2_scene import Rig, aisle
 
     stages.create_new_stage()
@@ -35,12 +37,15 @@ def run(app, args):
     physics.set_physics_sim_device("cpu")
     dt = STEP_NS * 1e-9
     physics.set_physics_dt(dt)
-    runner = RobotPolicyRunner(get_go2_spec(), prim_path="/World/Go2", position=[0., 0., .47])
+    h1 = args.robot == "isaac_h1"
+    name = "H1" if h1 else "Go2"
+    spec = get_h1_spec() if h1 else get_go2_spec()
+    runner = RobotPolicyRunner(spec, prim_path=f"/World/{name}", position=[0., 0., 1.05 if h1 else .47])
     bridge = None
     cameras = []
     rclpy.init(args=[])
     try:
-        bridge = Go2Bridge()
+        bridge = IsaacBridge(args.robot, goal=args.goal)
         runner.spawn()
         rig = Rig(stage)
         for path in rig.paths:
@@ -54,8 +59,9 @@ def run(app, args):
         kit.play()
         app.update()
         if not np.isclose(physics.get_physics_dt(), dt):
-            raise RuntimeError("Go2 expects a 5 ms physics step")
-        runner.restart_from_default_state(np.zeros(3, dtype=np.float32))
+            raise RuntimeError(f"{name} expects a 5 ms physics step")
+        rest = policy_input(np.zeros(3, dtype=np.float32), args.robot)
+        runner.restart_from_default_state(rest)
 
         def pose():
             xyz, quat = runner.articulation.get_world_poses()
@@ -64,8 +70,9 @@ def run(app, args):
 
         # TinyNav uses its first ten accelerometer samples to estimate gravity.
         # Let the robot land and settle before emitting any sensor timestamps.
-        rest = np.zeros(3, dtype=np.float32)
-        for _ in range(round(2 / dt)):
+        # H1 keeps stepping. Start near a low lateral acceleration phase.
+        settle = 3.4 if h1 else 2.
+        for _ in range(round(settle / dt)):
             physics.step(update_fabric=True)
             runner.step(dt, rest)
         start, _ = pose()
@@ -89,7 +96,7 @@ def run(app, args):
                 if args.smoke:
                     min_up = min(min_up, rotation[2, 2])
                     min_z = min(min_z, position[2])
-                    if not (rotation[2, 2] > .9 and position[2] > .11):
+                    if not (rotation[2, 2] > .9 and position[2] > (.65 if h1 else .11)):
                         raise RuntimeError(f"Lost upright posture at tick {bridge.tick}")
                 bridge.step(position, rotation)
                 rclpy.spin_once(bridge, timeout_sec=0.)
@@ -97,13 +104,15 @@ def run(app, args):
                 if args.smoke:
                     # Direct simulation input only. Never publish a velocity command.
                     command[:] = (.4 if 20 <= frames < 70 else 0., 0., 0.)
-                runner.step(dt, command)
+                runner.step(dt, policy_input(command, args.robot))
             if args.smoke and frames == 19:
                 # End of the zero-command phase, before the first forward input.
                 drift = np.linalg.norm(position[:2] - start[:2])
-                if not (position[2] > .2 and drift < .5):
+                if not (position[2] > (.75 if h1 else .2) and drift < (.12 if h1 else .5)):
                     raise RuntimeError(f"Unexpected standing pose: z={position[2]:.3f}, drift={drift:.3f}")
                 standing = position.copy()
+            if args.smoke and frames == 79:
+                braking = position.copy()
             rig.move(position, rotation)
             # Drain pending frames before reading RGB. Advancing the timeline here
             # would introduce physics ticks missing from the IMU stream.
@@ -128,7 +137,7 @@ def run(app, args):
             elif frames >= 20:
                 raise RuntimeError("Missing stereo output after warm-up")
             if frames % 20 == 0:
-                print(f"Go2 t={bridge.tick * dt:.2f}s  pairs={paired}  base={position.round(3)} upright={rotation[2, 2]:.4f}", flush=True)
+                print(f"{name} t={bridge.tick * dt:.2f}s  pairs={paired}  base={position.round(3)} upright={rotation[2, 2]:.4f}", flush=True)
         if args.frames and frames != args.frames:
             raise RuntimeError("Simulator closed before the requested frame count")
         if args.smoke:
@@ -139,7 +148,10 @@ def run(app, args):
             dx = position[0] - standing[0]
             if not .45 < dx < 2.:
                 raise RuntimeError(f"Unexpected forward displacement: {dx:.3f} m")
-            print(f"Go2 smoke passed: {paired} pairs, dx={dx:.3f} m, min_z={min_z:.3f} m, min_up={min_up:.4f}")
+            tail = np.linalg.norm(position[:2] - braking[:2])
+            if h1 and not tail < .12:
+                raise RuntimeError(f"H1 still moving after stop: {tail:.3f} m in the last second")
+            print(f"{name} smoke passed: {paired} pairs, dx={dx:.3f} m, tail={tail:.3f} m, min_z={min_z:.3f} m, min_up={min_up:.4f}")
     finally:
         if bridge is not None:
             bridge.destroy_node()
@@ -156,7 +168,14 @@ def main():
     parser.add_argument("--frames", type=int, default=0, help="Stop after N render steps (default: run until closed)")
     parser.add_argument("--unpaced", action="store_true", help="Run as fast as possible instead of limiting to 1x")
     parser.add_argument("--smoke", action="store_true", help="Isolated 5 s motion and stereo check")
+    parser.add_argument("--goal", type=float, nargs=2, metavar=("X", "Y"),
+                        help="Send one goal in TinyNav world coordinates and clear it on approach")
     args, _ = parser.parse_known_args()
+    if args.goal is not None and (args.smoke or not all(map(math.isfinite, args.goal))):
+        parser.error("--goal needs finite coordinates and cannot be combined with --smoke")
+    args.robot = os.environ.get("ROBOT_TYPE", "go2").strip().lower()
+    if args.robot not in ("go2", "isaac_h1"):
+        parser.error("Set ROBOT_TYPE to go2 or isaac_h1 in both environments")
     if args.frames < 0:
         parser.error("--frames must be nonnegative")
     os.environ.setdefault("ROS_DOMAIN_ID", "47")

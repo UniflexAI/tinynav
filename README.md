@@ -276,9 +276,9 @@ The script automates the entire demo workflow:
 
 ✨ With these steps, you’ll have the full TinyNav system up and running in minutes.
 
-### Unitree Go2 simulation
+### Unitree simulation
 
-[Run Go2 in Isaac Sim](docs/isaac_go2.md) with stereo images, IMU and the TinyNav ROS 2 controller.
+[Run Unitree Go2 or H1 in Isaac Sim](docs/isaac_go2.md) with stereo images, IMU and the TinyNav ROS 2 controller.
 
 # Developer Guide
 
