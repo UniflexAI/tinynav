@@ -7,8 +7,9 @@ from scipy.spatial.transform import Rotation
 
 class ArcRatePID:
     # Gains operate on yaw rate error (rad/s). Times are in seconds.
-    kp, ki, kd = 0.5, 0.6, 0.015
+    kp, ki, kd = 0.7, 1.2, 0.015
     derivative_tau = 0.12
+    trim_tau = 0.08
     max_age_ns = 200_000_000
 
     def __init__(self):
@@ -73,7 +74,12 @@ class ArcRatePID:
             if (err > 0 and effort < min(bound, limit - base)) or (
                     err < 0 and effort > max(-bound, min_yaw - base)):
                 self.integral = float(np.clip(self.integral + self.ki * err * dt, -bound, bound))
-            self.correction = float(np.clip(pd + self.integral, -bound, bound))
+            # Tight arcs magnify speed noise. Smooth the trim in sample time,
+            # leaving the geometric response and stale-path handling immediate.
+            trim = float(np.clip(pd + self.integral, -bound, bound))
+            if dt > 0.0:
+                trim = self.correction + dt / (self.trim_tau + dt) * (trim - self.correction)
+            self.correction = float(np.clip(trim, -bound, bound))
             self.stamp, self.error = stamp, err
 
         return math.copysign(float(np.clip(base + self.correction, min_yaw, limit)), yaw)

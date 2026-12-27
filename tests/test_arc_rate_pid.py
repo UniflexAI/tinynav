@@ -50,12 +50,14 @@ class TestArcRatePID(unittest.TestCase):
         self.pid.set_segment(4 * math.sin(0.25), 0.5)  # 2 m radius
 
     def test_sample_clock_and_windup(self):
+        trim = 0.06 * self.pid.kp
         for i in range(12):
             ns = 1_000_000_000 + 80_000_000 * i
             msg = odometry(ns, 0.6, 0.24)
             self.pid.set_segment(4 * math.sin(0.25), 0.5)
             yaw = self.pid.command(0.6, 0.5, 0.1, msg, ns)
-            self.assertAlmostEqual(yaw, 0.3 + 0.06 * (0.5 + i * 0.08 * 0.6))
+            trim += 0.5 * (0.06 * (self.pid.kp + i * 0.08 * self.pid.ki) - trim)
+            self.assertAlmostEqual(yaw, 0.3 + trim)
             self.assertEqual(yaw, self.pid.command(0.6, 0.5, 0.1, msg, ns + 1))
         integral = self.pid.integral
         for i in range(20):
@@ -65,7 +67,18 @@ class TestArcRatePID(unittest.TestCase):
         self.assertEqual(self.pid.integral, integral)
         self.pid.set_segment(4 * math.sin(0.25), -0.5)
         self.assertEqual(self.pid.integral, 0.0)
-        self.assertAlmostEqual(self.pid.command(0.6, -0.5, 0.1, odometry(ns, 0.6, -0.4), ns), -0.25)
+        self.assertAlmostEqual(self.pid.command(0.6, -0.5, 0.1, odometry(ns, 0.6, -0.4), ns), -0.23)
+
+    def test_tight_arc_filters_speed_noise_and_discards_old_trim(self):
+        self.pid.set_segment(0.5 * math.sin(0.25), 0.5)  # 0.25 m radius
+        rates = []
+        for i in range(20):
+            ns = 1_000_000_000 + i * 80_000_000
+            msg = odometry(ns, 0.1 + (-1) ** i * 0.01, 0.4)
+            rates.append(self.pid.command(0.1, 0.5, 0.1, msg, ns))
+        self.assertLess(np.ptp(rates[5:]), 0.04)
+        self.assertAlmostEqual(self.pid.command(0.1, 0.5, 0.1, msg, ns + 200_000_001), 0.4)
+        self.assertEqual(self.pid.correction, 0.0)
 
     def test_bad_feedback_falls_back_to_geometry(self):
         ns = 1_000_000_000
