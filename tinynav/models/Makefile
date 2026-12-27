@@ -10,7 +10,7 @@
 
 ARCH      := $(shell uname -m)
 TRTEXEC   ?= trtexec
-PYTHON    ?= $(if $(wildcard ../../.venv/bin/python),../../.venv/bin/python,python3)
+PYTHON    ?= $(or $(wildcard ../../.venv/bin/python),$(wildcard /opt/venv/bin/python),python3)
 PRECISION ?= int8
 SUPERPOINT_PRECISION ?= $(PRECISION)
 RETINIFY_PRECISION   ?= $(PRECISION)
