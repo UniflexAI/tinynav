@@ -10,11 +10,18 @@ import numpy as np
 import logging
 import time
 from tinynav.core.robot_specs import ROBOT_CONFIG
+from tinynav.platforms.velocity_pid import MAX_SAMPLE_GAP, VelocityPID, body_rates
 
 # Module-level logger for cases where self.get_logger() is not available
 logger = logging.getLogger(__name__)
 
 class CmdVelControlNode(Node):
+    """Pass --ros-args -p use_velocity_pid:=true to track rates from /slam/odometry.
+
+    The default uses the planner command alone. With feedback enabled, invalid
+    or stale odometry falls back to that command. Reverse stays open loop.
+    """
+
     def __init__(self):
         super().__init__('cmd_vel_control_node')
         self.robot = ROBOT_CONFIG
@@ -53,6 +60,11 @@ class CmdVelControlNode(Node):
         # Static-friction compensation: very small vx often cannot move the robot.
         self.min_effective_linear_speed = self.robot.min_linear_vel
         self.min_effective_angular_speed = self.robot.min_angular_vel
+        self.use_velocity_pid = self.declare_parameter('use_velocity_pid', False).value
+        self.speed_pid = VelocityPID(self.min_effective_linear_speed, self.max_forward_speed)
+        self.yaw_pid = VelocityPID(self.min_effective_angular_speed, self.max_angular_speed)
+        self.odom_stamp = None
+        self.odom_received = 0.0
         self.linear_engage_threshold = 0.04
         self.fixed_reverse_speed = 0.3
         # Hack: if path first segment points far away from robot heading,
@@ -72,7 +84,9 @@ class CmdVelControlNode(Node):
 
     def _on_paused(self, msg: Bool):
         self._paused = msg.data
-        if not self._paused:
+        if self._paused:
+            self._reset_feedback()
+        else:
             # Reset prev_cmd so resume starts from zero cleanly
             self.prev_cmd = Twist()
 
@@ -80,6 +94,7 @@ class CmdVelControlNode(Node):
         was_active = self._nav_active
         self._nav_active = bool(msg.data)
         if was_active and not self._nav_active:
+            self._reset_feedback()
             self.latest_cmd = Twist()
             self.prev_cmd = Twist()
             self.last_path_update_time = None
@@ -89,6 +104,30 @@ class CmdVelControlNode(Node):
 
     def pose_callback(self, msg):
         self.pose = msg
+        if self.use_velocity_pid:
+            stamp = msg.header.stamp
+            stamp_ns = stamp.sec * 1_000_000_000 + stamp.nanosec
+            if stamp_ns != self.odom_stamp:
+                self.odom_stamp = stamp_ns
+                self.odom_received = time.monotonic()
+
+    def _reset_feedback(self):
+        self.speed_pid.reset()
+        self.yaw_pid.reset()
+
+    def _apply_feedback(self, cmd, now, dt):
+        if self.odom_stamp is None or now - self.odom_received > MAX_SAMPLE_GAP:
+            self._reset_feedback()
+            return
+        rates = body_rates(self.pose, self.robot.cam_offset_3d)
+        if rates is None:
+            self._reset_feedback()
+            return
+        speed, yaw = rates
+        cmd.linear.x = self.speed_pid.update(
+            cmd.linear.x, speed, self.odom_stamp, self.prev_cmd.linear.x, self.max_linear_acc * dt
+        )
+        cmd.angular.z = self.yaw_pid.update(cmd.angular.z, yaw, self.odom_stamp)
 
     def _clamp_step(self, target: float, current: float, max_delta: float) -> float:
         return float(np.clip(target - current, -max_delta, max_delta) + current)
@@ -113,6 +152,11 @@ class CmdVelControlNode(Node):
         target_cmd = Twist()
         target_cmd.linear.x = self.latest_cmd.linear.x
         target_cmd.angular.z = self.latest_cmd.angular.z
+        if self.use_velocity_pid:
+            if age <= stale_slow_s and target_cmd.linear.x >= 0.0:
+                self._apply_feedback(target_cmd, now, dt)
+            else:
+                self._reset_feedback()
         if age > stale_stop_s:
             target_cmd.linear.x = 0.0
             target_cmd.angular.z = 0.0
