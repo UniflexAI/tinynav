@@ -92,8 +92,10 @@ def main(args=None):
         rclpy.spin(node)
     except KeyboardInterrupt:
         pass
-    node.destroy_node()
-    rclpy.shutdown()
+    finally:
+        node.destroy_node()
+        # On Jazzy the SIGINT handler may have already closed the context.
+        rclpy.try_shutdown()
 
 if __name__ == '__main__':
     main()
