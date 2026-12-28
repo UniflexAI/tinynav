@@ -46,8 +46,8 @@ class RobotConfig:
 
     @property
     def cam_offset_3d(self):
-        """Offset [left, up, forward] from control center to camera in body frame."""
-        return np.array([self.camera_y - self.control_y, 0.0, self.camera_x - self.control_x], dtype=np.float32)
+        """Control center to camera, in optical axes [right, down, forward]."""
+        return np.array([self.control_y - self.camera_y, 0.0, self.camera_x - self.control_x], dtype=np.float32)
 
     @property
     def half_size(self):
@@ -105,6 +105,16 @@ G1_CONFIG = RobotConfig(
     safety_radius=0.15,
     min_linear_vel=0.2, min_angular_vel=0.3,
     obstacle=ObstacleConfig(robot_z_bottom=-0.8, robot_z_top=0.6),
+)
+
+# tool/simulator/robot_scene.sdf: left imager and wheel axle in chassis
+# coordinates. The wheels extend past the sides of the 2 x 1 m chassis.
+VEHICLE_BLUE_CONFIG = RobotConfig(
+    name='vehicle_blue', shape='square',
+    length=2.0, width=1.4,
+    camera_x=1.0, camera_y=0.0255,
+    control_x=-0.5, control_y=0.0,
+    safety_radius=0.2,
 )
 
 ROBOT_TYPE = os.environ.get("ROBOT_TYPE", "go2").strip().lower()
