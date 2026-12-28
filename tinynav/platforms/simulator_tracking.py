@@ -160,19 +160,21 @@ class SimulatorTracker:
         error = target - observed
         integral = self.integral
         if self.previous is not None:
-            stamp, point = self.previous
+            stamp, point, plan_stamp = self.previous
             dt = (self.odom_stamp - stamp) * 1e-9
-            if dt == 0:
+            # A plan can arrive after the timer has consumed its odometry.
+            # Recompute the command, but advance feedback only on a new sample.
+            if dt == 0 and plan_stamp == self.plan_stamp:
                 return self.last_command
             if dt > TIMEOUT:
                 self._reset_feedback()
                 integral = self.integral
-            else:
+            elif dt > 0:
                 # Differentiate the measurement to avoid kicks on replans.
                 # A 100 ms filter limits amplification of odometry jitter.
                 self.derivative += ((velocity - self.derivative) * dt - (observed - point)) / (0.1 + dt)
                 integral = np.clip(self.integral + error * dt, -0.15, 0.15)
-        self.previous = self.odom_stamp, observed
+        self.previous = self.odom_stamp, observed, self.plan_stamp
 
         # Invert the preview point's velocity: p_dot = v*fwd + L*omega*left.
         requested = velocity + 2.4 * error + 0.6 * integral + 0.12 * self.derivative

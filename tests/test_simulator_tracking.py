@@ -73,6 +73,33 @@ class TestSimulatorTracking(unittest.TestCase):
             tracker.set_odometry(odom(123.16, advance(self.start, 0.65, w, 0.16)), 10.1)
             np.testing.assert_allclose(tracker.command(10.1), (0.65, w), atol=1e-8)
 
+    def test_delayed_replan_uses_the_latest_odometry_without_a_second_pid_step(self):
+        # The 20 Hz timer sees odometry before the path from that same frame.
+        self.start_motion()
+        state = advance(self.start, 0.5, 0.2, 0.05)
+        self.tracker.set_odometry(odom(40.05, state), 0.05)
+        np.testing.assert_allclose(self.tracker.command(0.05), (0.5, 0.2), atol=0.001)
+        integral = self.tracker.integral.copy()
+        derivative = self.tracker.derivative.copy()
+
+        self.assertTrue(self.tracker.set_path(path(40.05, state, 1 / 6, -0.4), 0.08))
+        for now in (0.10, 0.15, 0.20):
+            v, w = self.tracker.command(now)
+            self.assertAlmostEqual(v, 1 / 6, delta=0.002)
+            self.assertAlmostEqual(w, -0.4, delta=0.002)
+            np.testing.assert_array_equal(self.tracker.integral, integral)
+            np.testing.assert_array_equal(self.tracker.derivative, derivative)
+        self.assertEqual(self.tracker.command(0.41), STOP)
+
+    def test_repeated_timer_ticks_hold_both_outputs_during_saturation(self):
+        self.tracker.set_path(path(40, (0, 0, 0), 0.5, 0), 0)
+        self.tracker.set_odometry(odom(40, (0, 0, 0)), 0)
+        self.tracker.command(0)
+        self.tracker.set_odometry(odom(40.1, (0.02, 0.1, 0)), 0.1)
+        saturated = self.tracker.command(0.1)
+        self.assertEqual(saturated[1], -ROBOT.max_angular_vel)
+        self.assertEqual(self.tracker.command(0.15), saturated)
+
     def test_stopped_pivot_and_reverse_do_not_inherit_forward_correction(self):
         self.start_motion()
         for i, (v, w) in enumerate([(0, 0), (0, -0.4), (-0.3, 0)], 1):
