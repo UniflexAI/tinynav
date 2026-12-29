@@ -91,6 +91,42 @@ class TestDistancePID(unittest.TestCase):
             self.assertAlmostEqual(self.send(path(pos, stamp)).linear.x, 0.5)
             self.assertIsNone(self.node.distance_pid.previous)
 
+    def test_recheck_suspect_step_across_speed_change(self):
+        # 0.5 m/s for 100 ms and 1/3 m/s for 120 ms should cover 90 mm.
+        for end in (0.08, 0.09, 0.10):
+            self.node.distance_pid.reset()
+            self.send(path(0.0, 0.0))
+            self.assertAlmostEqual(self.send(path(0.01, 0.1, 1 / 3)).linear.x, 1 / 3)
+            trim = self.send(path(end, 0.22)).linear.x - 0.5
+            if end == 0.09:
+                self.assertAlmostEqual(trim, 0.0)
+            else:
+                self.assertGreater(trim * (0.09 - end), 0.0)
+
+    def test_two_short_steps_do_not_build_up_trim(self):
+        self.send(path(0.0, 0.0))
+        for i in (1, 2, 3):
+            self.assertAlmostEqual(self.send(path(0.01 * i, i / 10)).linear.x, 0.5)
+        self.assertGreater(self.send(path(0.07, 0.4)).linear.x, 0.5)
+
+    def test_pending_sample_cannot_bridge_a_discontinuity(self):
+        for msg in (path(0.01, 0.2), path(0.1, 0.2, 0.5, 0.75),
+                    path(0.1, 0.1), path(0.1, 0.55), path(5.0, 0.2)):
+            self.node.distance_pid.reset()
+            self.send(path(0.0, 0.0))
+            self.send(path(0.01, 0.1))
+            self.send(msg)
+            self.assertIsNone(self.node.distance_pid.previous)
+            self.assertAlmostEqual(self.send(path(0.2, 0.6)).linear.x, 0.5)
+            self.assertAlmostEqual(self.send(path(0.25, 0.7)).linear.x, 0.5)
+
+    def test_hold_trim_on_single_position_spike(self):
+        self.send(path(0.0, 0.0))
+        self.assertGreater(self.send(path(0.04, 0.1)).linear.x, 0.5)
+        # A 130 mm reading exceeds the 125 mm one-step upper limit.
+        self.assertAlmostEqual(self.send(path(0.17, 0.2)).linear.x, 0.5)
+        self.assertGreater(self.send(path(0.14, 0.3)).linear.x, 0.5)
+
     def test_leave_straight_segment(self):
         for msg in (path(0.08, 0.2, 0.0), path(0.08, 0.2, -0.3), path(0.08, 0.2, 0.5, 0.75)):
             self.node.distance_pid.reset()

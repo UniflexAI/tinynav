@@ -16,6 +16,7 @@ class DistancePID:
 
     def reset(self):
         self.previous = None
+        self.pending = None
         self.error = self.integral = self.rate = 0.0
 
     def update(self, stamp_ns, origin, forward, speed, limit):
@@ -29,14 +30,30 @@ class DistancePID:
         delta = origin - start
         travel = float(delta @ axis)
         expected = requested * dt
-        # Reject gaps, pose resets, turns and stalls rather than catching up.
+        # Never carry a correction through a gap, turn, stall or large jump.
+        margin = 0.05  # metres of along-track slack for one observation
         if (not 0.02 <= dt <= 0.5 or axis @ forward < 0.9998
                 or np.linalg.norm(delta - travel * axis) > 0.03
-                or not 0.25 * expected <= travel <= 1.25 * limit * dt):
+                or abs(travel) < 1e-5
+                or not -margin <= travel <= 1.25 * limit * dt + margin):
             self.reset()
             return speed
 
-        # Integrate distance against the command active during the *last* interval.
+        # One noisy origin can shorten one step and lengthen the next.
+        # Withhold trim for that tick and check the combined displacement once.
+        if self.pending is not None:
+            old_dt, old_expected, old_travel = self.pending
+            dt += old_dt
+            expected += old_expected
+            travel += old_travel
+        if dt > 0.5 or not 0.25 * expected <= travel <= 1.25 * limit * dt:
+            if self.pending is None:
+                self.pending = dt, expected, travel
+            else:
+                self.reset()
+            return speed
+        self.pending = None
+
         miss = expected - travel
         self.error = float(np.clip(self.error + miss, -0.08, 0.08))
         self.rate += dt / (0.2 + dt) * (miss / dt - self.rate)
