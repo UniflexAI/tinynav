@@ -40,6 +40,7 @@ class CmdVelControlNode(Node):
         self.path_stale_stop_s = 0.8
         self.path_stale_slow_factor = 3.5
         self.path_stale_stop_factor = 5.0
+        self.stale_brake_mpc = self.declare_parameter("stale_brake_mpc", False).value
         self.max_linear_acc = 0.6   # m/s^2
         self.max_angular_acc = 0.8  # rad/s^2
         self.max_angular_speed = self.robot.max_angular_vel  # rad/s
@@ -119,6 +120,16 @@ class CmdVelControlNode(Node):
         elif age > stale_slow_s:
             target_cmd.linear.x *= 0.3
             target_cmd.angular.z *= 0.5
+            if (self.stale_brake_mpc and target_cmd.linear.x > 0.0
+                    and abs(target_cmd.angular.z) < self.min_effective_angular_speed):
+                # Straight motion only. Minimize squared deceleration to a zero
+                # command at expiry, replanning from the last published speed.
+                # The unconstrained solution is a linear ramp. Keep the stale
+                # cap here and project onto the reachable step below.
+                remaining = stale_stop_s - age
+                previous = max(0.0, self.prev_cmd.linear.x)
+                brake_speed = previous * remaining / (dt + remaining)
+                target_cmd.linear.x = min(target_cmd.linear.x, brake_speed)
 
         out = Twist()
         out.linear.y = 0.0
