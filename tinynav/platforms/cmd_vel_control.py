@@ -4,12 +4,14 @@ from geometry_msgs.msg import Twist
 from nav_msgs.msg import Path
 from nav_msgs.msg import Odometry
 from std_msgs.msg import Bool
+from rcl_interfaces.msg import ParameterDescriptor
 from rclpy.qos import DurabilityPolicy, QoSProfile
 from scipy.spatial.transform import Rotation as R
 import numpy as np
 import logging
 import time
 from tinynav.core.robot_specs import ROBOT_CONFIG
+from tinynav.platforms.low_yaw_mpc import LowYawMPC
 
 # Module-level logger for cases where self.get_logger() is not available
 logger = logging.getLogger(__name__)
@@ -53,6 +55,11 @@ class CmdVelControlNode(Node):
         # Static-friction compensation: very small vx often cannot move the robot.
         self.min_effective_linear_speed = self.robot.min_linear_vel
         self.min_effective_angular_speed = self.robot.min_angular_vel
+        use_low_yaw_mpc = self.declare_parameter(
+            'use_low_yaw_mpc', False,
+            ParameterDescriptor(read_only=True, description='Experimental low-rate forward turns'),
+        ).value
+        self.low_yaw = LowYawMPC(self.min_effective_angular_speed, self.cmd_rate_hz) if use_low_yaw_mpc else None
         self.linear_engage_threshold = 0.04
         self.fixed_reverse_speed = 0.3
         # Hack: if path first segment points far away from robot heading,
@@ -72,6 +79,8 @@ class CmdVelControlNode(Node):
 
     def _on_paused(self, msg: Bool):
         self._paused = msg.data
+        if self._paused and self.low_yaw is not None:
+            self.low_yaw.reset()
         if not self._paused:
             # Reset prev_cmd so resume starts from zero cleanly
             self.prev_cmd = Twist()
@@ -80,6 +89,8 @@ class CmdVelControlNode(Node):
         was_active = self._nav_active
         self._nav_active = bool(msg.data)
         if was_active and not self._nav_active:
+            if self.low_yaw is not None:
+                self.low_yaw.reset()
             self.latest_cmd = Twist()
             self.prev_cmd = Twist()
             self.last_path_update_time = None
@@ -126,6 +137,8 @@ class CmdVelControlNode(Node):
         # Reverse is a predefined planner vocabulary: straight back at fixed speed.
         # Do not smooth or re-lock it here; just pass it through while stale/paused guards still work.
         if target_cmd.linear.x < 0.0:
+            if self.low_yaw is not None:
+                self.low_yaw.reset()
             out.linear.x = target_cmd.linear.x
             out.angular.z = 0.0
             self.cmd_pub.publish(out)
@@ -155,9 +168,18 @@ class CmdVelControlNode(Node):
             else:
                 out.angular.z = 0.0
 
+        if self.low_yaw is not None:
+            if (0.0 <= age <= stale_slow_s and out.angular.z == 0.0
+                    and self.min_effective_angular_speed <= self.max_angular_speed
+                    and self.min_effective_linear_speed <= target_cmd.linear.x <= self.max_forward_speed
+                    and self.min_effective_linear_speed <= out.linear.x <= self.max_forward_speed):
+                out.angular.z = self.low_yaw.step(target_cmd.angular.z, now, self.last_path_update_time)
+            else:
+                self.low_yaw.reset()
+
         self.cmd_pub.publish(out)
         self.prev_cmd = out
-        
+
     def path_callback(self, msg):
         if not self._nav_active:
             return
