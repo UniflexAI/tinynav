@@ -1,3 +1,8 @@
+"""Follow simulator plans with optional small-turn smoothing.
+
+Append --ros-args -p sim_yaw_mpc:=true to the simulator control command
+at startup. This affects forward motion on planar TinyNav paths only.
+"""
 
 import rclpy
 from rclpy.node import Node
@@ -6,6 +11,7 @@ from nav_msgs.msg import Path
 import numpy as np
 from scipy.spatial.transform import Rotation as R
 from tinynav.core.robot_specs import ROBOT_CONFIG
+from tinynav.platforms.simulator_yaw_mpc import SimulatorYawMPC
 
 
 class SimulatorControlNode(Node):
@@ -26,13 +32,16 @@ class SimulatorControlNode(Node):
         self.lookahead_steps = 1
         self.max_forward_speed = ROBOT_CONFIG.max_linear_vel
         self.max_angular_speed = ROBOT_CONFIG.max_angular_vel
+        enable_mpc = self.declare_parameter('sim_yaw_mpc', False).value
+        self.yaw_mpc = SimulatorYawMPC(self.max_angular_speed) if enable_mpc else None
 
     def path_callback(self, msg):
         self.last_path = msg
-        if self.last_path is None:
-            return
-        if len(self.last_path.poses) < 2:
-            self.get_logger().warn("Index out of bounds for path poses, cannot publish planned velocity.")
+        if msg is None or len(msg.poses) < 2:
+            if self.yaw_mpc is not None:
+                self.yaw_mpc.reset()
+            if msg is not None:
+                self.get_logger().warn("Index out of bounds for path poses, cannot publish planned velocity.")
             return
 
         def msg2np(pose_stamped):
@@ -55,6 +64,17 @@ class SimulatorControlNode(Node):
         cmd = Twist()
         cmd.linear.x = float(np.clip(linear_velocity_vec[0], -self.max_forward_speed, self.max_forward_speed))
         cmd.angular.z = float(np.clip(angular_velocity_vec[2], -self.max_angular_speed, self.max_angular_speed))
+
+        if self.yaw_mpc is not None:
+            if msg.header.frame_id == "world" and T1[2, 2] > 0.99 and T2[2, 2] > 0.99:
+                # The planner integrates once before saving pose 0. Undo that
+                # step to compare headings at the start of successive plans.
+                heading = np.arctan2(T1[1, 0], T1[0, 0]) - self.planner_dt * cmd.angular.z
+                stamp = msg.header.stamp
+                stamp_ns = stamp.sec * 1_000_000_000 + stamp.nanosec
+                cmd.angular.z = self.yaw_mpc.update(stamp_ns, heading, cmd.linear.x, cmd.angular.z)
+            else:
+                self.yaw_mpc.reset()
 
         print(f"cmd: {cmd}")
         self.cmd_pub.publish(cmd)
