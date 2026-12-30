@@ -6,6 +6,7 @@ from nav_msgs.msg import Path
 import numpy as np
 from scipy.spatial.transform import Rotation as R
 from tinynav.core.robot_specs import ROBOT_CONFIG
+from tinynav.platforms.simulator_mpc import predict_speed
 
 
 class SimulatorControlNode(Node):
@@ -26,6 +27,7 @@ class SimulatorControlNode(Node):
         self.lookahead_steps = 1
         self.max_forward_speed = ROBOT_CONFIG.max_linear_vel
         self.max_angular_speed = ROBOT_CONFIG.max_angular_vel
+        self.use_speed_mpc = self.declare_parameter('use_speed_mpc', False).value
 
     def path_callback(self, msg):
         self.last_path = msg
@@ -55,6 +57,14 @@ class SimulatorControlNode(Node):
         cmd = Twist()
         cmd.linear.x = float(np.clip(linear_velocity_vec[0], -self.max_forward_speed, self.max_forward_speed))
         cmd.angular.z = float(np.clip(angular_velocity_vec[2], -self.max_angular_speed, self.max_angular_speed))
+        if self.use_speed_mpc and step_idx == 1:
+            # The planner publishes samples 0, 10, 20, 30 of a single trajectory.
+            points = [tuple(p[:2])]
+            for pose in self.last_path.poses[2:4]:
+                pos = pose.pose.position
+                delta = np.array([pos.x, pos.y, pos.z]) - T1[:3, 3]
+                points.append(tuple((T1[:3, :3].T @ delta)[:2]))
+            cmd.linear.x = float(predict_speed(points, cmd.angular.z, dt, self.max_forward_speed))
 
         print(f"cmd: {cmd}")
         self.cmd_pub.publish(cmd)
