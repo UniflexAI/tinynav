@@ -6,6 +6,7 @@ from nav_msgs.msg import Path
 import numpy as np
 from scipy.spatial.transform import Rotation as R
 from tinynav.core.robot_specs import ROBOT_CONFIG
+from tinynav.platforms.planar_mpc import planar_mpc
 
 
 class SimulatorControlNode(Node):
@@ -14,6 +15,7 @@ class SimulatorControlNode(Node):
         self.cmd_pub = self.create_publisher(Twist, '/cmd_vel', 10)
         self.create_subscription(Path, '/planning/trajectory_path', self.path_callback, 10)
 
+        self.use_planar_mpc = self.declare_parameter('use_planar_mpc', False).value
         self.last_path = None
         self.T_robot_to_camera = np.array([
             [0, -1, 0, 0],
@@ -32,6 +34,9 @@ class SimulatorControlNode(Node):
         if self.last_path is None:
             return
         if len(self.last_path.poses) < 2:
+            if self.use_planar_mpc:
+                self.cmd_pub.publish(Twist())
+                return
             self.get_logger().warn("Index out of bounds for path poses, cannot publish planned velocity.")
             return
 
@@ -42,6 +47,20 @@ class SimulatorControlNode(Node):
             T[:3, :3] = R.from_quat([quat.x, quat.y, quat.z, quat.w]).as_matrix()
             T[:3, 3] = np.array([position.x, position.y, position.z]).ravel()
             return T
+
+        if self.use_planar_mpc:
+            cmd = Twist()
+            try:
+                poses = np.array([msg2np(p) @ self.T_robot_to_camera for p in msg.poses[:4]])
+            except ValueError:  # Invalid quaternion.
+                self.cmd_pub.publish(cmd)
+                return
+            dt = self.planner_dt * self.path_pose_stride
+            cmd.linear.x, cmd.angular.z = planar_mpc(
+                poses, dt, self.max_forward_speed, self.max_angular_speed
+            )
+            self.cmd_pub.publish(cmd)
+            return
 
         step_idx = int(min(self.lookahead_steps, len(self.last_path.poses) - 1))
         T1 = msg2np(self.last_path.poses[0]) @ self.T_robot_to_camera
