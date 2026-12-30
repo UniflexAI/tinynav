@@ -14,6 +14,57 @@ from tinynav.core.robot_specs import ROBOT_CONFIG
 # Module-level logger for cases where self.get_logger() is not available
 logger = logging.getLogger(__name__)
 
+# Minimum valid gap between consecutive waypoint timestamps (1 ms).
+MIN_WAYPOINT_DT_NS = 1_000_000
+
+
+def stamp_to_ns(stamp) -> int:
+    return int(stamp.sec) * 1_000_000_000 + int(stamp.nanosec)
+
+
+def relative_pose_timestamps_ns(stamps, min_gap_ns: int = MIN_WAYPOINT_DT_NS) -> list[int] | None:
+    """Return integer nanosecond offsets from stamps[0], or None if invalid.
+
+    Subtracts in integer nanoseconds so shifting all stamps across Unix epochs
+    cannot move a 1 ms gap across min_gap_ns.
+    """
+    if len(stamps) < 2:
+        return None
+    raw_ns = [stamp_to_ns(s) for s in stamps]
+    if any((raw_ns[i] - raw_ns[i - 1]) < min_gap_ns for i in range(1, len(raw_ns))):
+        return None
+    t0 = raw_ns[0]
+    return [t - t0 for t in raw_ns]
+
+
+def segment_dt_s(poses, step_idx: int, fallback_dt_s: float, min_gap_ns: int = MIN_WAYPOINT_DT_NS) -> float:
+    rel_ns = relative_pose_timestamps_ns([pose.header.stamp for pose in poses], min_gap_ns=min_gap_ns)
+    if rel_ns is None or step_idx <= 0 or step_idx >= len(rel_ns):
+        return float(fallback_dt_s)
+    return rel_ns[step_idx] * 1e-9
+
+
+def relative_robot_pose(
+    T1: np.ndarray,
+    T2: np.ndarray,
+    T_robot_to_camera: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return (p, R) of pose 2 in pose 1's robot frame.
+
+    Subtracts world translations before rotating so zero-translation turns stay
+    invariant to world-origin shifts.
+    """
+    R_rc = T_robot_to_camera[:3, :3]
+    t_rc = T_robot_to_camera[:3, 3]
+    R_robot_1 = T1[:3, :3] @ R_rc
+    R_robot_2 = T2[:3, :3] @ R_rc
+    R_2_to_1 = R_robot_1.T @ R_robot_2
+    dp_world = T2[:3, 3] - T1[:3, 3]
+    if np.any(t_rc):
+        dp_world = dp_world + (T2[:3, :3] - T1[:3, :3]) @ t_rc
+    p = R_robot_1.T @ dp_world
+    return p, R_2_to_1
+
 class CmdVelControlNode(Node):
     def __init__(self):
         super().__init__('cmd_vel_control_node')
@@ -187,15 +238,13 @@ class CmdVelControlNode(Node):
         T1 = msg2np(self.path.poses[0])
         step_idx = int(min(self.lookahead_steps, len(self.path.poses) - 1))
         T2 = msg2np(self.path.poses[step_idx])
-        T_robot_1 = T1 @ self.T_robot_to_camera
-        T_robot_2 = T2 @ self.T_robot_to_camera
-        T_robot_2_to_1 = np.linalg.inv(T_robot_1) @ T_robot_2
-        p = T_robot_2_to_1[:3, 3]
+        p, R_robot_2_to_1 = relative_robot_pose(T1, T2, self.T_robot_to_camera)
         heading_err = float(np.arctan2(p[1], p[0]))
-        # dt must match actual spacing between published Path poses, not raw trajectory dt.
-        dt = self.planner_dt * self.path_pose_stride * max(1, step_idx)
+        # Use exact integer-ns waypoint spacing when present; otherwise match planning_node stride.
+        fallback_dt = self.planner_dt * self.path_pose_stride * max(1, step_idx)
+        dt = segment_dt_s(self.path.poses, step_idx, fallback_dt)
         linear_velocity_vec = p / dt
-        r = R.from_matrix(T_robot_2_to_1[:3, :3])
+        r = R.from_matrix(R_robot_2_to_1)
         angular_velocity_vec = r.as_rotvec() / dt
 
         raw_vx = float(linear_velocity_vec[0])
