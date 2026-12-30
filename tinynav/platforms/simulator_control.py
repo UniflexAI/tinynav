@@ -6,6 +6,7 @@ from nav_msgs.msg import Path
 import numpy as np
 from scipy.spatial.transform import Rotation as R
 from tinynav.core.robot_specs import ROBOT_CONFIG
+from tinynav.platforms.direction_mpc import DirectionMPC
 
 
 class SimulatorControlNode(Node):
@@ -14,6 +15,8 @@ class SimulatorControlNode(Node):
         self.cmd_pub = self.create_publisher(Twist, '/cmd_vel', 10)
         self.create_subscription(Path, '/planning/trajectory_path', self.path_callback, 10)
 
+        enabled = self.declare_parameter('sim_direction_mpc', False).value
+        self.direction_mpc = DirectionMPC() if enabled else None
         self.last_path = None
         self.T_robot_to_camera = np.array([
             [0, -1, 0, 0],
@@ -55,6 +58,9 @@ class SimulatorControlNode(Node):
         cmd = Twist()
         cmd.linear.x = float(np.clip(linear_velocity_vec[0], -self.max_forward_speed, self.max_forward_speed))
         cmd.angular.z = float(np.clip(angular_velocity_vec[2], -self.max_angular_speed, self.max_angular_speed))
+
+        if self.direction_mpc is not None:
+            cmd.linear.x, cmd.angular.z = self.direction_mpc.step(cmd.linear.x, cmd.angular.z)
 
         print(f"cmd: {cmd}")
         self.cmd_pub.publish(cmd)
