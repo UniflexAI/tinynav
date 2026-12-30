@@ -313,6 +313,7 @@ class MapNode(Node):
         self.map_K = np.load(f"{tinynav_map_path}/intrinsics.npy")
         self.db = TinyNavDB(tinynav_map_path, is_scratch=False)
         self.vlad_timestamps = list(self.map_poses.keys())
+        self.db.depths[self.vlad_timestamps[0]]  # an older map is refused here, not while driving
         try:
             self.vlad_centres = self.db.metadata["vlad_centres"]
             self.map_vlad_descriptors = np.stack([
