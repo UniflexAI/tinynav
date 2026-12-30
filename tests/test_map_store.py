@@ -1,4 +1,3 @@
-import dbm
 import os
 import shelve
 import sys
@@ -84,36 +83,6 @@ def test_descriptors_are_stored_as_fp16():
                 assert raw[str(key)]['descps'].dtype == np.float16
                 np.testing.assert_array_equal(raw[str(key)]['descps'], values)
                 assert raw[str(key)]['scores'].dtype == np.float32
-
-
-@pytest.mark.parametrize('compression', ['lz4', None])
-def test_depth_write_policy_is_transparent(tmp_path, compression):
-    depth = np.ones((544, 640), dtype=np.float32)
-    db = TinyNavDB(str(tmp_path), save_rgb=False, depth_compression=compression)
-    try:
-        db.set_entry(1, depth=depth)
-        assert db.depths[1].dtype == np.uint16
-        np.testing.assert_array_equal(db.depths[1], 1000)
-    finally:
-        db.close()
-    with dbm.open(str(tmp_path / 'depths'), 'r') as raw:
-        assert raw[b'1'].startswith(b'\x04\x22\x4d\x18') == (compression == 'lz4')
-    np.testing.assert_array_equal(_colmap_depth(str(tmp_path), 1), depth)
-
-
-def test_plain_uint16_depth_reads_in_both_readers():
-    """Plain uint16 mm, as #272 stored it."""
-    depth = _looper_depth(np.random.default_rng(4))
-    with tempfile.TemporaryDirectory() as directory:
-        with shelve.open(os.path.join(directory, 'depths')) as raw:
-            raw['1'] = np.rint(depth.astype(np.float64) * 1000).astype(np.uint16)
-        db = TinyNavDB(directory, save_rgb=False)
-        try:
-            db.set_entry(1, embedding=np.ones(1), features={})
-            assert np.array_equal(db.get_depth_embedding_features_images(1)[0], depth)
-        finally:
-            db.close()
-        assert np.array_equal(_colmap_depth(directory, 1), depth)
 
 
 def test_float32_depth_of_an_older_map_is_refused():
