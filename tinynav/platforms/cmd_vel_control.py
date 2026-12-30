@@ -10,11 +10,19 @@ import numpy as np
 import logging
 import time
 from tinynav.core.robot_specs import ROBOT_CONFIG
+from tinynav.platforms.straight_heading import StraightHeadingPID
 
 # Module-level logger for cases where self.get_logger() is not available
 logger = logging.getLogger(__name__)
 
+
+def _stamp(msg):
+    return msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+
+
 class CmdVelControlNode(Node):
+    """Use --ros-args -p straight_heading_pid:=true for opt-in straight-line yaw feedback."""
+
     def __init__(self):
         super().__init__('cmd_vel_control_node')
         self.robot = ROBOT_CONFIG
@@ -53,6 +61,9 @@ class CmdVelControlNode(Node):
         # Static-friction compensation: very small vx often cannot move the robot.
         self.min_effective_linear_speed = self.robot.min_linear_vel
         self.min_effective_angular_speed = self.robot.min_angular_vel
+        self.heading_pid = None
+        if self.declare_parameter('straight_heading_pid', False).value:
+            self.heading_pid = StraightHeadingPID(self.min_effective_angular_speed, self.max_angular_speed)
         self.linear_engage_threshold = 0.04
         self.fixed_reverse_speed = 0.3
         # Hack: if path first segment points far away from robot heading,
@@ -72,6 +83,8 @@ class CmdVelControlNode(Node):
 
     def _on_paused(self, msg: Bool):
         self._paused = msg.data
+        if self.heading_pid and self._paused:
+            self.heading_pid.reset()
         if not self._paused:
             # Reset prev_cmd so resume starts from zero cleanly
             self.prev_cmd = Twist()
@@ -80,6 +93,8 @@ class CmdVelControlNode(Node):
         was_active = self._nav_active
         self._nav_active = bool(msg.data)
         if was_active and not self._nav_active:
+            if self.heading_pid:
+                self.heading_pid.reset()
             self.latest_cmd = Twist()
             self.prev_cmd = Twist()
             self.last_path_update_time = None
@@ -88,7 +103,29 @@ class CmdVelControlNode(Node):
             self.cmd_pub.publish(Twist())
 
     def pose_callback(self, msg):
+        if self.heading_pid and (self.pose is None or _stamp(msg) != _stamp(self.pose)):
+            self.pose_time = time.monotonic()
         self.pose = msg
+
+    def _heading_trim(self, now):
+        pid = self.heading_pid
+        if pid.reference is None:
+            return 0.0
+        if (now - self.pose_time > pid.max_age or self.pose.header.frame_id != self.path.header.frame_id
+                or self.pose.child_frame_id != 'camera'):
+            pid.reset()
+            return 0.0
+        q = self.pose.pose.pose.orientation
+        quat = [q.x, q.y, q.z, q.w]
+        if not 0.99 <= np.linalg.norm(quat) <= 1.01:
+            pid.reset()
+            return 0.0
+        # Camera +Z is robot +X. Project onto the world ground plane.
+        x, y, _ = R.from_quat(quat).as_matrix()[:, 2]
+        if np.hypot(x, y) < 0.5:
+            pid.reset()
+            return 0.0
+        return pid.update(float(np.arctan2(y, x)), _stamp(self.pose), now)
 
     def _clamp_step(self, target: float, current: float, max_delta: float) -> float:
         return float(np.clip(target - current, -max_delta, max_delta) + current)
@@ -155,15 +192,21 @@ class CmdVelControlNode(Node):
             else:
                 out.angular.z = 0.0
 
+        if self.heading_pid:
+            if age > stale_slow_s or out.linear.x <= 0.0 or out.angular.z != 0.0:
+                self.heading_pid.reset()
+            else:
+                out.angular.z = self._heading_trim(now)
+
         self.cmd_pub.publish(out)
         self.prev_cmd = out
         
     def path_callback(self, msg):
         if not self._nav_active:
             return
-        if msg is None or self.pose is None:
-            return
-        if len(msg.poses) < 2:
+        if msg is None or self.pose is None or len(msg.poses) < 2:
+            if self.heading_pid:
+                self.heading_pid.reset()
             return
         self.path = msg
 
@@ -228,6 +271,17 @@ class CmdVelControlNode(Node):
         self.latest_cmd.linear.x = float(vx)
         self.latest_cmd.linear.y = float(vy)
         self.latest_cmd.angular.z = float(vyaw)
+        if self.heading_pid:
+            # Repeated straight plans start at the current pose. Only a course
+            # change or a gap should move the heading reference.
+            if (not self._paused and vx >= self.min_effective_linear_speed
+                    and abs(vyaw) < 1e-6 and abs(heading_err) < 0.01
+                    and msg.header.frame_id == 'world' and _stamp(msg) > 0
+                    and np.hypot(T_robot_1[0, 0], T_robot_1[1, 0]) >= 0.5):
+                self.heading_pid.plan(float(np.arctan2(T_robot_1[1, 0], T_robot_1[0, 0])),
+                                      _stamp(msg), now_mono)
+            else:
+                self.heading_pid.reset()
         age = 0.0 if self.last_path_update_time is None else (time.monotonic() - self.last_path_update_time)
         self.logger.debug(
             f"cmd vx={self.latest_cmd.linear.x:.3f} vyaw={self.latest_cmd.angular.z:.3f} "
