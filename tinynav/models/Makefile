@@ -24,6 +24,8 @@ SIGLIP_TEXT_ONNX  := siglip_vit_b_16_webli_text_fp16.onnx
 
 
 DINO_ENGINE       := $(basename $(DINO_ONNX))_$(ARCH).plan
+DINO_INT8_ONNX    := dinov2_base_224x224_int8.onnx
+DINO_INT8_ENGINE  := $(basename $(DINO_INT8_ONNX))_$(ARCH).plan
 LIGHTGLUE_ENGINE  := $(basename $(LIGHTGLUE_ONNX))_$(ARCH).plan
 
 # One plan each per model:
@@ -40,7 +42,7 @@ FLEX_MATCH := flexglue_matcher_prescale_cuda_$(ARCH).plan
 
 ENGINES := $(DINO_ENGINE) $(LIGHTGLUE_ENGINE) $(SUPERPOINT_ENGINE) $(RETINIFY_ENGINE) $(SIGLIP_IMAGE_ENGINE) $(SIGLIP_TEXT_ENGINE)
 
-.PHONY: flexglue help all dinov2 superpoint lightglue retinify foundation_stereo siglip clean
+.PHONY: flexglue help all dinov2 dinov2-int8 superpoint lightglue retinify foundation_stereo siglip clean
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z0-9_-]+:.*?## .*$$' $(MAKEFILE_LIST) | \
@@ -78,6 +80,13 @@ $(DINO_ENGINE): $(DINO_ONNX)
 	$(TRTEXEC) --onnx=$< --saveEngine=$@ \
         --shapes='pixel_values':1x3x224x224 --fp16
 
+
+# Requires onnxruntime (tested with 1.23.2). Recalibrate whenever the frame selection changes.
+# make dinov2-int8 DINO_CALIBRATION='/path/to/frames/*.png'
+dinov2-int8: $(DINO_ONNX) quantize_dinov2.py ## Calibrate DINOv2 on DINO_CALIBRATION frames and build a separate INT8 engine
+	$(PYTHON) quantize_dinov2.py $< $(DINO_INT8_ONNX) $(DINO_CALIBRATION)
+	$(TRTEXEC) --onnx=$(DINO_INT8_ONNX) --saveEngine=$(DINO_INT8_ENGINE) \
+	    --shapes='pixel_values':1x3x224x224 --stronglyTyped
 
 $(LIGHTGLUE_ENGINE): $(LIGHTGLUE_ONNX) Makefile
 	$(TRTEXEC) --onnx=$< --saveEngine=$@ \
