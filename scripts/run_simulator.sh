@@ -3,6 +3,11 @@
 msg_bridge_args="/camera/camera/infra1/image_rect_raw@sensor_msgs/msg/Image@gz.msgs.Image /camera/camera/infra2/image_rect_raw@sensor_msgs/msg/Image@gz.msgs.Image /camera/camera/accel/sample@sensor_msgs/msg/Imu@gz.msgs.IMU /cmd_vel@geometry_msgs/msg/Twist@gz.msgs.Twist"
 
 set -e
+control_args=""
+if [ "${TINYNAV_SIM_PREVIEW_PID:-0}" = "1" ]; then
+  control_args=" --ros-args -p use_preview_pid:=true"
+fi
+
 # Create tmux session with multiple panes
 tmux new-session \; \
   split-window -h \; \
@@ -15,6 +20,6 @@ tmux new-session \; \
   select-pane -t 2 \; send-keys "uv run python tool/simulator/camera_info_publisher.py" C-m \; \
   select-pane -t 3 \; send-keys "uv run python tinynav/core/perception_node.py" C-m \; \
   select-pane -t 4 \; send-keys "uv run python tinynav/core/planning_node.py" C-m \; \
-  select-pane -t 5 \; send-keys "uv run python tinynav/platforms/simulator_control.py" C-m \; \
+  select-pane -t 5 \; send-keys "uv run python tinynav/platforms/simulator_control.py$control_args" C-m \; \
   select-pane -t 6 \; send-keys "rviz2 -d /tinynav/docs/vis.rviz" C-m
 

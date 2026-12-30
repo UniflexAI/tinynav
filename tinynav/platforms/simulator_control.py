@@ -1,11 +1,13 @@
+from time import monotonic
 
 import rclpy
 from rclpy.node import Node
 from geometry_msgs.msg import Twist
-from nav_msgs.msg import Path
+from nav_msgs.msg import Odometry, Path
 import numpy as np
 from scipy.spatial.transform import Rotation as R
 from tinynav.core.robot_specs import ROBOT_CONFIG
+from tinynav.platforms.simulator_tracking import SimulatorTracker, STOP
 
 
 class SimulatorControlNode(Node):
@@ -26,8 +28,29 @@ class SimulatorControlNode(Node):
         self.lookahead_steps = 1
         self.max_forward_speed = ROBOT_CONFIG.max_linear_vel
         self.max_angular_speed = ROBOT_CONFIG.max_angular_vel
+        self.tracker = None
+        if self.declare_parameter('use_preview_pid', False).value:
+            self.tracker = SimulatorTracker()
+            self.create_subscription(Odometry, '/slam/odometry_visual', self.odom_callback, 1)
+            self.create_timer(0.05, self.tracking_tick)
+
+    def publish_tracking_command(self, velocity):
+        cmd = Twist()
+        cmd.linear.x, cmd.angular.z = velocity
+        self.cmd_pub.publish(cmd)
+
+    def odom_callback(self, msg):
+        if not self.tracker.set_odometry(msg, monotonic()):
+            self.publish_tracking_command(STOP)
+
+    def tracking_tick(self):
+        self.publish_tracking_command(self.tracker.command(monotonic()))
 
     def path_callback(self, msg):
+        if self.tracker is not None:
+            if not self.tracker.set_path(msg, monotonic()):
+                self.publish_tracking_command(STOP)
+            return
         self.last_path = msg
         if self.last_path is None:
             return
@@ -69,8 +92,10 @@ def main(args=None):
         rclpy.spin(node)
     except KeyboardInterrupt:
         pass
-    node.destroy_node()
-    rclpy.shutdown()
+    finally:
+        node.destroy_node()
+        # On Jazzy the SIGINT handler may have already closed the context.
+        rclpy.try_shutdown()
 
 if __name__ == '__main__':
     main()

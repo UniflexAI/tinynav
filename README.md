@@ -225,6 +225,27 @@ docker run --rm --gpus all tinynav:jazzy python -c "from tinynav.core import per
 
 The navigation target includes the native extensions and rosbag tools. Build without `--target` for the development environment with RViz, Gazebo, RealSense, Unitree and the web app. Generate TensorRT plans on the target GPU with `make -C tinynav/models all` inside the container. Plans are excluded from the Docker build context.
 
+### Optional Gazebo tracking feedback
+
+Run `TINYNAV_SIM_PREVIEW_PID=1 bash scripts/run_simulator.sh` to enable
+`use_preview_pid:=true` on the simulator control node. The default launch
+keeps the original open-loop controller. Hardware drivers are unchanged.
+
+The 20 Hz controller tracks a point 0.35 m ahead of the simulated base.
+It reconstructs the planner's first arc from the decimated path and uses
+`/slam/odometry_visual` to correct forward speed and yaw together. The path
+already refers to the control centre, so only the camera odometry needs
+the configured offset. Reverse and pivot plans bypass forward tracking.
+An invalid or stationary plan stops motion. Loss of either input for
+more than 0.35 s triggers a stop on the next control tick.
+
+Run the CPU replay and controller checks without ROS or Gazebo from the
+repository root using Python with NumPy and SciPy installed.
+
+```bash
+python -m unittest discover -s tests -p test_simulator_tracking.py -v
+```
+
 ## 🚀 Quick Start
 
 1. **Check the environment**
