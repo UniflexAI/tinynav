@@ -2,6 +2,7 @@ import tensorrt as trt
 import numpy as np
 import cv2
 from codetiming import Timer
+import os
 import platform
 import asyncio
 import tyro
@@ -146,7 +147,15 @@ class TRTBase:
 
 
 class SuperPointTRT(TRTBase):
-    def __init__(self, engine_path=f"/tinynav/tinynav/models/superpoint_fp16_dynamic_{platform.machine()}.plan"):
+    def __init__(self, engine_path=None):
+        if engine_path is None:
+            precision = os.environ.get("TINYNAV_SUPERPOINT_PRECISION", "fp16").strip().lower()
+            if precision not in ("fp16", "int8"):
+                raise ValueError("TINYNAV_SUPERPOINT_PRECISION must be fp16 or int8")
+            model = "superpoint_int8" if precision == "int8" else "superpoint_fp16_dynamic"
+            engine_path = f"/tinynav/tinynav/models/{model}_{platform.machine()}.plan"
+            if precision == "int8" and not Path(engine_path).is_file():
+                raise FileNotFoundError(f"{engine_path} is missing. Run make -C tinynav/models superpoint-int8")
         super().__init__(engine_path)
         # model input [1,1,H,W]
         self.input_shape = self.inputs[0]["shape"][2:4] # [H,W]

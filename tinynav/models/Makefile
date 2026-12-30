@@ -16,6 +16,10 @@ SIGLIP_TEXT_SHAPES ?=
 
 DINO_ONNX        := dinov2_base_224x224_fp16.onnx
 SUPERPOINT_ONNX  := superpoint_fp16_dynamic.onnx
+SUPERPOINT_INT8_ONNX := superpoint_int8.onnx
+SUPERPOINT_INT8_ENGINE := superpoint_int8_$(ARCH).plan
+SUPERPOINT_CALIB_DIR ?=
+SUPERPOINT_STEPS ?= 650
 LIGHTGLUE_ONNX   := lightglue_fp16.onnx
 RETINIFY_ONNX    := retinify_0_1_5_dynamic.onnx
 FOUNDATION_STEREO_ONNX := foundation_stereo_11-33-40_256x320_4.onnx
@@ -40,7 +44,7 @@ FLEX_MATCH := flexglue_matcher_prescale_cuda_$(ARCH).plan
 
 ENGINES := $(DINO_ENGINE) $(LIGHTGLUE_ENGINE) $(SUPERPOINT_ENGINE) $(RETINIFY_ENGINE) $(SIGLIP_IMAGE_ENGINE) $(SIGLIP_TEXT_ENGINE)
 
-.PHONY: flexglue help all dinov2 superpoint lightglue retinify foundation_stereo siglip clean
+.PHONY: superpoint-int8-onnx superpoint-int8 flexglue help all dinov2 superpoint lightglue retinify foundation_stereo siglip clean
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z0-9_-]+:.*?## .*$$' $(MAKEFILE_LIST) | \
@@ -94,6 +98,16 @@ $(SUPERPOINT_ENGINE): $(SUPERPOINT_ONNX) Makefile
         --optShapes=image:1x1x320x424 \
         --maxShapes=image:1x1x320x424 \
         --fp16
+
+# Optional export on a workstation, then build only the plan on the target GPU.
+superpoint-int8-onnx: $(SUPERPOINT_ONNX) quantize_superpoint.py ## Calibrate with SUPERPOINT_CALIB_DIR
+	@test -d "$(SUPERPOINT_CALIB_DIR)" || { echo "Set SUPERPOINT_CALIB_DIR to a directory of camera frames"; exit 1; }
+	$(PYTHON) quantize_superpoint.py "$<" "$(SUPERPOINT_CALIB_DIR)" "$(SUPERPOINT_INT8_ONNX)" --steps "$(SUPERPOINT_STEPS)"
+
+superpoint-int8: $(SUPERPOINT_INT8_ENGINE) ## Build an opt-in INT8 SuperPoint engine from a calibrated ONNX
+
+$(SUPERPOINT_INT8_ENGINE): $(SUPERPOINT_INT8_ONNX) build_superpoint.py
+	$(PYTHON) build_superpoint.py "$<" "$@" --int8
 
 # Retinify: one plan, one profile; min/max shapes cover RealSense (480x848) and Looper (640x544).
 $(RETINIFY_ENGINE): $(RETINIFY_ONNX)
