@@ -11,20 +11,13 @@ else
     echo "✅ Docker is installed."
 fi
 
-# === Check if user is in docker group ===
-if groups | grep -q docker; then
-    echo "✅ User is in the 'docker' group."
-else
-    echo "❌ User is NOT in the 'docker' group."
-    echo "👉 You can add yourself to the docker group with:"
-    echo "   sudo usermod -aG docker \$USER && newgrp docker"
-    exit 1
-fi
-
 # === Check if Docker daemon is running and accessible ===
 if ! docker info &> /dev/null; then
     echo "❌ Docker is not running or you don't have permission to access it."
-    echo "👉 Try running: sudo systemctl start docker"
+    echo "👉 Check the active Docker context and daemon status."
+    if ! groups | grep -qw docker; then
+        echo "👉 If using a local system Docker daemon, check socket permissions with your administrator."
+    fi
     exit 1
 else
     echo "✅ Docker daemon is running and accessible."
