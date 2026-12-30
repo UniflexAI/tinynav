@@ -1,5 +1,6 @@
 import rclpy
 from rclpy.node import Node
+from rclpy.executors import ExternalShutdownException
 from geometry_msgs.msg import Twist
 from nav_msgs.msg import Path
 from nav_msgs.msg import Odometry
@@ -10,6 +11,7 @@ import numpy as np
 import logging
 import time
 from tinynav.core.robot_specs import ROBOT_CONFIG
+from tinynav.platforms.tracking_mpc import Tracker, center
 
 # Module-level logger for cases where self.get_logger() is not available
 logger = logging.getLogger(__name__)
@@ -65,6 +67,12 @@ class CmdVelControlNode(Node):
         self.last_path_update_time = None
         self._paused = False
         self._nav_active = False
+        self.tracker = None
+        self.arc = None
+        self.pose_received = -float("inf")
+        if self.declare_parameter("use_tracking_mpc", False).value:
+            self.tracker = Tracker(self.robot, self.cmd_rate_hz, self.max_linear_acc,
+                                   self.planner_dt, self.path_pose_stride)
         _latched_qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
         self.create_subscription(Bool, '/nav/paused', self._on_paused, _latched_qos)
         self.create_subscription(Bool, '/nav/active', self._on_nav_active, _latched_qos)
@@ -72,6 +80,8 @@ class CmdVelControlNode(Node):
 
     def _on_paused(self, msg: Bool):
         self._paused = msg.data
+        if self.tracker and self._paused:
+            self.arc = None
         if not self._paused:
             # Reset prev_cmd so resume starts from zero cleanly
             self.prev_cmd = Twist()
@@ -80,6 +90,7 @@ class CmdVelControlNode(Node):
         was_active = self._nav_active
         self._nav_active = bool(msg.data)
         if was_active and not self._nav_active:
+            self.arc = None
             self.latest_cmd = Twist()
             self.prev_cmd = Twist()
             self.last_path_update_time = None
@@ -88,7 +99,30 @@ class CmdVelControlNode(Node):
             self.cmd_pub.publish(Twist())
 
     def pose_callback(self, msg):
+        if self.tracker and (self.pose is None or msg.header.stamp != self.pose.header.stamp):
+            self.pose_received = time.monotonic()
         self.pose = msg
+
+    def _track(self, target, now, dt, age_limit):
+        if self.arc is None or now - self.pose_received > 0.25 or self.pose is None:
+            return False
+        odom, path = self.pose.header, self.path.header
+        if odom.frame_id != path.frame_id or self.pose.child_frame_id != "camera":
+            return False
+        elapsed = (odom.stamp.sec - path.stamp.sec) + (odom.stamp.nanosec - path.stamp.nanosec) * 1e-9
+        if not -0.05 <= elapsed <= age_limit:
+            return False
+        try:
+            here = center(self.pose.pose.pose, self.robot.cam_offset_3d)
+        except ValueError:
+            return False
+
+        # The planner owns explicit reverse, rotate-in-place and stop segments.
+        if target.linear.x >= self.min_effective_linear_speed:
+            target.linear.x, target.angular.z = self.tracker.choose(
+                here, *self.arc, elapsed, dt, self.prev_cmd.linear.x,
+                target.linear.x, target.angular.z)
+        return True
 
     def _clamp_step(self, target: float, current: float, max_delta: float) -> float:
         return float(np.clip(target - current, -max_delta, max_delta) + current)
@@ -113,6 +147,11 @@ class CmdVelControlNode(Node):
         target_cmd = Twist()
         target_cmd.linear.x = self.latest_cmd.linear.x
         target_cmd.angular.z = self.latest_cmd.angular.z
+        if self.tracker and (age > stale_stop_s or not self._track(target_cmd, now, dt, stale_stop_s)):
+            self.arc = None
+            self.prev_cmd = Twist()
+            self.cmd_pub.publish(Twist())
+            return
         if age > stale_stop_s:
             target_cmd.linear.x = 0.0
             target_cmd.angular.z = 0.0
@@ -159,6 +198,10 @@ class CmdVelControlNode(Node):
         self.prev_cmd = out
         
     def path_callback(self, msg):
+        if self.tracker:
+            self.arc = None
+            if self._paused:
+                return
         if not self._nav_active:
             return
         if msg is None or self.pose is None:
@@ -166,6 +209,13 @@ class CmdVelControlNode(Node):
         if len(msg.poses) < 2:
             return
         self.path = msg
+        if self.tracker:
+            if msg.header.frame_id != "world":
+                return
+            try:
+                self.arc = (center(msg.poses[0].pose), center(msg.poses[1].pose))
+            except ValueError:
+                return
 
         ros_now = self.get_clock().now().to_msg()
         self.last_path_time = ros_now.sec + ros_now.nanosec * 1e-9
@@ -189,13 +239,15 @@ class CmdVelControlNode(Node):
         T2 = msg2np(self.path.poses[step_idx])
         T_robot_1 = T1 @ self.T_robot_to_camera
         T_robot_2 = T2 @ self.T_robot_to_camera
-        T_robot_2_to_1 = np.linalg.inv(T_robot_1) @ T_robot_2
-        p = T_robot_2_to_1[:3, 3]
-        heading_err = float(np.arctan2(p[1], p[0]))
+        # Subtract first so a stop or pivot has exactly zero displacement.
+        # Even a tiny negative roundoff here would request full reverse.
+        world_to_first = T_robot_1[:3, :3].T
+        p = world_to_first @ (T_robot_2[:3, 3] - T_robot_1[:3, 3])
+        heading_err = float(np.arctan2(p[1], p[0])) if p[0] or p[1] else 0.0
         # dt must match actual spacing between published Path poses, not raw trajectory dt.
         dt = self.planner_dt * self.path_pose_stride * max(1, step_idx)
         linear_velocity_vec = p / dt
-        r = R.from_matrix(T_robot_2_to_1[:3, :3])
+        r = R.from_matrix(world_to_first @ T_robot_2[:3, :3])
         angular_velocity_vec = r.as_rotvec() / dt
 
         raw_vx = float(linear_velocity_vec[0])
@@ -235,7 +287,8 @@ class CmdVelControlNode(Node):
         )
 
     def destroy_node(self):
-        self.logger.info("Destroying cmd_vel_control connection.")
+        if rclpy.ok():
+            self.logger.info("Destroying cmd_vel_control connection.")
         super().destroy_node()
         
 def main(args=None):
@@ -250,12 +303,15 @@ def main(args=None):
     node = CmdVelControlNode()
     try:
         rclpy.spin(node)
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, ExternalShutdownException):
         pass
+    except RuntimeError as exc:
+        # SIGTERM can invalidate the context while Jazzy builds a wait set.
+        if rclpy.ok() or "context is not valid" not in str(exc):
+            raise
     finally:
         node.destroy_node()
-        if rclpy.ok():
-            rclpy.shutdown()
+        rclpy.try_shutdown()
         
 if __name__ == '__main__':
     main()
