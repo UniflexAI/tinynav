@@ -275,6 +275,21 @@ The script automates the entire demo workflow:
 ---
 
 ✨ With these steps, you’ll have the full TinyNav system up and running in minutes.
+## Optional Gazebo axle controller
+
+In a development container with the simulator dependencies, run
+`TINYNAV_SIM_AXLE_MPC=1 bash scripts/run_simulator.sh` in an isolated ROS
+domain with no other velocity publisher. Omit the flag for the usual launcher.
+
+This selects the `vehicle_blue` profile for planning and control. Goals refer to
+the drive axle. The left camera is 1.5 m ahead of it and 0.0255 m to its left.
+At each new path the controller fits a bounded speed and turn rate to both
+wheel tracks over up to three one-second intervals. It sends a zero twist
+after 0.5 s without a path. This mode is for the bundled SDF only.
+
+Run `python -m pytest -q -s tests/test_sim_axle_mpc.py` to check the geometry
+and compare wheel tracking under ideal differential-drive motion.
+
 # Developer Guide
 
 ## Using Dev Containers
