@@ -1,33 +1,51 @@
-import rclpy
-from rclpy.node import Node
-from geometry_msgs.msg import Twist
-from nav_msgs.msg import Path
-from nav_msgs.msg import Odometry
-from std_msgs.msg import Bool
-from rclpy.qos import DurabilityPolicy, QoSProfile
-from scipy.spatial.transform import Rotation as R
-import numpy as np
+import argparse
 import logging
+import os
 import time
+import numpy as np
+import rclpy
+from geometry_msgs.msg import Twist
+from nav_msgs.msg import Odometry, Path
+from rclpy.node import Node
+from rclpy.qos import DurabilityPolicy, QoSProfile
+from std_msgs.msg import Bool
+from tinynav.core.control import ControllerConfig, PathTrackerController, pose_to_matrix
 from tinynav.core.robot_specs import ROBOT_CONFIG
 
 # Module-level logger for cases where self.get_logger() is not available
 logger = logging.getLogger(__name__)
 
+
+def _msg_pose_to_matrix(pose) -> np.ndarray:
+    position = pose.position
+    rot = pose.orientation
+    return pose_to_matrix(
+        position.x,
+        position.y,
+        position.z,
+        rot.x,
+        rot.y,
+        rot.z,
+        rot.w,
+    )
+
+
+def _header_stamp_to_seconds(header) -> float:
+    return float(header.stamp.sec) + float(header.stamp.nanosec) * 1e-9
+
+
 class CmdVelControlNode(Node):
-    def __init__(self):
+    def __init__(self, controller_mode: str | None = None):
         super().__init__('cmd_vel_control_node')
         self.robot = ROBOT_CONFIG
         self.logger = self.get_logger()  # Use ROS2 logger
+        default_mode = controller_mode or os.environ.get('TINYNAV_CONTROLLER', 'pid').strip().lower()
+        self.declare_parameter('controller_mode', default_mode)
+        resolved_mode = str(self.get_parameter('controller_mode').value).strip().lower()
+
         self.cmd_pub = self.create_publisher(Twist, '/cmd_vel', 10)
         self.pose_sub = self.create_subscription(Odometry, '/slam/odometry', self.pose_callback, 10)
         self.create_subscription(Path, '/planning/trajectory_path', self.path_callback, 10)
-        self.T_robot_to_camera = np.array([
-            [0, -1, 0, 0],
-            [0, 0, -1, 0],
-            [1, 0, 0, 0],
-            [0, 0, 0, 1]]
-        )
         self.last_path_time = 0.0
         self.pose = None
         self.path = None
@@ -59,6 +77,24 @@ class CmdVelControlNode(Node):
         # rotate in place instead of publishing near-zero cmd_vel.
         self.force_turn_heading_threshold = np.deg2rad(80.0)
 
+        self.controller = PathTrackerController(
+            ControllerConfig(
+                mode=resolved_mode,
+                max_forward_speed=self.max_forward_speed,
+                max_angular_speed=self.max_angular_speed,
+                max_linear_acc=self.max_linear_acc,
+                max_angular_acc=self.max_angular_acc,
+                min_effective_linear_speed=self.min_effective_linear_speed,
+                min_effective_angular_speed=self.min_effective_angular_speed,
+                fixed_reverse_speed=self.fixed_reverse_speed,
+                force_turn_heading_threshold=float(self.force_turn_heading_threshold),
+                planner_dt=self.planner_dt,
+                path_pose_stride=self.path_pose_stride,
+                lookahead_steps=self.lookahead_steps,
+            )
+        )
+        self.logger.info(f"CmdVelControlNode initialized with controller_mode={resolved_mode!r}")
+
         self.latest_cmd = Twist()
         self.prev_cmd = Twist()
         self.last_cmd_pub_time = time.monotonic()
@@ -73,8 +109,9 @@ class CmdVelControlNode(Node):
     def _on_paused(self, msg: Bool):
         self._paused = msg.data
         if not self._paused:
-            # Reset prev_cmd so resume starts from zero cleanly
+            # Reset prev_cmd and controller integrators so resume starts cleanly from zero
             self.prev_cmd = Twist()
+            self.controller.reset()
 
     def _on_nav_active(self, msg: Bool):
         was_active = self._nav_active
@@ -83,12 +120,16 @@ class CmdVelControlNode(Node):
             self.latest_cmd = Twist()
             self.prev_cmd = Twist()
             self.last_path_update_time = None
+            self.controller.reset()
             # Send one stop when navigation is deactivated, then stay silent so
             # manual teleop can own /cmd_vel without being overwritten by zeros.
             self.cmd_pub.publish(Twist())
 
     def pose_callback(self, msg):
         self.pose = msg
+        T_cam = _msg_pose_to_matrix(msg.pose.pose)
+        stamp_s = _header_stamp_to_seconds(msg.header)
+        self.controller.update_odometry(T_cam, stamp_s=stamp_s)
 
     def _clamp_step(self, target: float, current: float, max_delta: float) -> float:
         return float(np.clip(target - current, -max_delta, max_delta) + current)
@@ -104,18 +145,27 @@ class CmdVelControlNode(Node):
         if self._paused:
             self.cmd_pub.publish(Twist())
             self.prev_cmd = Twist()
+            self.controller.reset()
             return
 
         # Stale-path protection: slow down, then stop if planner has not refreshed.
         age = float('inf') if self.last_path_update_time is None else (now - self.last_path_update_time)
         stale_slow_s = max(self.path_stale_slow_s, self.path_period_ema * self.path_stale_slow_factor)
         stale_stop_s = max(self.path_stale_stop_s, self.path_period_ema * self.path_stale_stop_factor)
+
+        if self.controller.config.mode != 'open_loop' and age <= stale_stop_s:
+            vx, vyaw = self.controller.compute_command(now_s=now)
+            self.latest_cmd.linear.x = float(vx)
+            self.latest_cmd.linear.y = 0.0
+            self.latest_cmd.angular.z = float(vyaw)
+
         target_cmd = Twist()
         target_cmd.linear.x = self.latest_cmd.linear.x
         target_cmd.angular.z = self.latest_cmd.angular.z
         if age > stale_stop_s:
             target_cmd.linear.x = 0.0
             target_cmd.angular.z = 0.0
+            self.controller.reset()
         elif age > stale_slow_s:
             target_cmd.linear.x *= 0.3
             target_cmd.angular.z *= 0.5
@@ -157,7 +207,7 @@ class CmdVelControlNode(Node):
 
         self.cmd_pub.publish(out)
         self.prev_cmd = out
-        
+
     def path_callback(self, msg):
         if not self._nav_active:
             return
@@ -175,79 +225,38 @@ class CmdVelControlNode(Node):
             self.path_period_ema = 0.85 * self.path_period_ema + 0.15 * float(period)
         self.last_path_update_time = now_mono
 
-        def msg2np(msg):
-            T = np.eye(4)
-            position = msg.pose.position
-            rot = msg.pose.orientation
-            quat = [rot.x, rot.y, rot.z, rot.w]
-            T[:3, :3] = R.from_quat(quat).as_matrix()
-            T[:3, 3] = np.array([position.x, position.y, position.z]).ravel()
-            return T
-        
-        T1 = msg2np(self.path.poses[0])
-        step_idx = int(min(self.lookahead_steps, len(self.path.poses) - 1))
-        T2 = msg2np(self.path.poses[step_idx])
-        T_robot_1 = T1 @ self.T_robot_to_camera
-        T_robot_2 = T2 @ self.T_robot_to_camera
-        T_robot_2_to_1 = np.linalg.inv(T_robot_1) @ T_robot_2
-        p = T_robot_2_to_1[:3, 3]
-        heading_err = float(np.arctan2(p[1], p[0]))
-        # dt must match actual spacing between published Path poses, not raw trajectory dt.
-        dt = self.planner_dt * self.path_pose_stride * max(1, step_idx)
-        linear_velocity_vec = p / dt
-        r = R.from_matrix(T_robot_2_to_1[:3, :3])
-        angular_velocity_vec = r.as_rotvec() / dt
+        cam_poses = [_msg_pose_to_matrix(ps.pose) for ps in self.path.poses]
+        self.controller.update_path(cam_poses)
+        vx, vyaw = self.controller.compute_command(now_s=now_mono)
 
-        raw_vx = float(linear_velocity_vec[0])
-        if raw_vx < 0.0:
-            vx = -self.fixed_reverse_speed
-        else:
-            vx = float(np.clip(raw_vx, 0.0, self.max_forward_speed))
-        vy = 0.0
-        vyaw = np.clip(angular_velocity_vec[2], -self.max_angular_speed, self.max_angular_speed)
-        is_backward_segment = raw_vx < 0.0
-        if is_backward_segment:
-            vyaw = 0.0
-
-        # Hack: if path first segment points >80 deg away from robot heading,
-        # force an in-place turn. Skip explicit backward segments because reverse
-        # naturally has heading_err close to +/-pi.
-        if (not is_backward_segment) and abs(heading_err) > self.force_turn_heading_threshold:
-            vx = 0.0
-            vyaw = float(np.clip(heading_err, -self.max_angular_speed, self.max_angular_speed))
-        # Minimal rotate-first gate: apply only for forward motion.
-        elif vx > 0.0 and abs(heading_err) > 0.45:
-            vx = 0.0
-            vyaw = float(np.clip(1.6 * heading_err, -0.6, 0.6))
-
-        vyaw = float(np.clip(vyaw, -self.max_angular_speed, self.max_angular_speed))
-
-        # Store the latest target command directly. Smoothing is intentionally kept
-        # only in cmd_timer_callback via acceleration limiting, so planner/control
-        # behavior stays easy to reason about during tuning.
         self.latest_cmd.linear.x = float(vx)
-        self.latest_cmd.linear.y = float(vy)
+        self.latest_cmd.linear.y = 0.0
         self.latest_cmd.angular.z = float(vyaw)
         age = 0.0 if self.last_path_update_time is None else (time.monotonic() - self.last_path_update_time)
         self.logger.debug(
-            f"cmd vx={self.latest_cmd.linear.x:.3f} vyaw={self.latest_cmd.angular.z:.3f} "
-            f"path_age={age:.2f}s path_dt_ema={self.path_period_ema:.2f}s lookahead={step_idx}"
+            f"cmd mode={self.controller.config.mode} vx={self.latest_cmd.linear.x:.3f} "
+            f"vyaw={self.latest_cmd.angular.z:.3f} path_age={age:.2f}s path_dt_ema={self.path_period_ema:.2f}s"
         )
 
     def destroy_node(self):
         self.logger.info("Destroying cmd_vel_control connection.")
         super().destroy_node()
-        
+
+
 def main(args=None):
-    rclpy.init(args=args)
-    
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument('--controller', choices=['open_loop', 'pid', 'mpc'], default=None)
+    known_args, ros_args = parser.parse_known_args(args)
+
+    rclpy.init(args=ros_args)
+
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s - %(filename)s:%(lineno)s - %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S"
     )
-    
-    node = CmdVelControlNode()
+
+    node = CmdVelControlNode(controller_mode=known_args.controller)
     try:
         rclpy.spin(node)
     except KeyboardInterrupt:
@@ -256,6 +265,7 @@ def main(args=None):
         node.destroy_node()
         if rclpy.ok():
             rclpy.shutdown()
-        
+
+
 if __name__ == '__main__':
     main()
