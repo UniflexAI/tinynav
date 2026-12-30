@@ -10,6 +10,7 @@ import numpy as np
 import logging
 import time
 from tinynav.core.robot_specs import ROBOT_CONFIG
+from tinynav.platforms.arc_rate_pid import ArcRatePID
 
 # Module-level logger for cases where self.get_logger() is not available
 logger = logging.getLogger(__name__)
@@ -29,6 +30,7 @@ class CmdVelControlNode(Node):
             [0, 0, 0, 1]]
         )
         self.last_path_time = 0.0
+        self.arc_pid = ArcRatePID() if self.declare_parameter('use_arc_rate_pid', False).value else None
         self.pose = None
         self.path = None
 
@@ -72,6 +74,8 @@ class CmdVelControlNode(Node):
 
     def _on_paused(self, msg: Bool):
         self._paused = msg.data
+        if self.arc_pid is not None:
+            self.arc_pid.reset_feedback()
         if not self._paused:
             # Reset prev_cmd so resume starts from zero cleanly
             self.prev_cmd = Twist()
@@ -80,6 +84,8 @@ class CmdVelControlNode(Node):
         was_active = self._nav_active
         self._nav_active = bool(msg.data)
         if was_active and not self._nav_active:
+            if self.arc_pid is not None:
+                self.arc_pid.reset()
             self.latest_cmd = Twist()
             self.prev_cmd = Twist()
             self.last_path_update_time = None
@@ -119,6 +125,11 @@ class CmdVelControlNode(Node):
         elif age > stale_slow_s:
             target_cmd.linear.x *= 0.3
             target_cmd.angular.z *= 0.5
+        if age > stale_slow_s and self.arc_pid is not None and self.arc_pid.curvature:
+            # Falling back to half the nominal turn could speed up a ramping arc.
+            self.arc_pid.reset_feedback()
+            cap = abs(self.prev_cmd.angular.z)
+            target_cmd.angular.z = float(np.clip(target_cmd.angular.z, -cap, cap))
 
         out = Twist()
         out.linear.y = 0.0
@@ -147,6 +158,12 @@ class CmdVelControlNode(Node):
             out.linear.x = self.min_effective_linear_speed if target_cmd.linear.x >= self.min_effective_linear_speed else 0.0
         elif abs(out.linear.x) < self.min_effective_linear_speed:
             out.linear.x = 0.0
+
+        if self.arc_pid is not None and age <= stale_slow_s and out.linear.x > 0.0:
+            out.angular.z = self.arc_pid.command(
+                out.linear.x, out.angular.z, self.min_effective_angular_speed,
+                self.pose, self.get_clock().now().nanoseconds,
+            )
 
         # Angular z: same idea; tiny requested turns snap to executable min, decays snap to 0.
         if 0.0 < abs(out.angular.z) < self.min_effective_angular_speed:
@@ -221,6 +238,12 @@ class CmdVelControlNode(Node):
             vyaw = float(np.clip(1.6 * heading_err, -0.6, 0.6))
 
         vyaw = float(np.clip(vyaw, -self.max_angular_speed, self.max_angular_speed))
+
+        if self.arc_pid is not None:
+            if vx >= self.min_effective_linear_speed and abs(vyaw) >= self.min_effective_angular_speed:
+                self.arc_pid.set_segment(np.hypot(p[0], p[1]), angular_velocity_vec[2] * dt)
+            else:
+                self.arc_pid.reset()
 
         # Store the latest target command directly. Smoothing is intentionally kept
         # only in cmd_timer_callback via acceleration limiting, so planner/control
