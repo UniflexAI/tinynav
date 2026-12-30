@@ -10,6 +10,7 @@ import numpy as np
 import logging
 import time
 from tinynav.core.robot_specs import ROBOT_CONFIG
+from tinynav.platforms.arc_allocator import ArcAllocator
 
 # Module-level logger for cases where self.get_logger() is not available
 logger = logging.getLogger(__name__)
@@ -18,6 +19,8 @@ class CmdVelControlNode(Node):
     def __init__(self):
         super().__init__('cmd_vel_control_node')
         self.robot = ROBOT_CONFIG
+        self.use_arc_mpc = self.declare_parameter('use_arc_mpc', False).value
+        self.arc_mpc = ArcAllocator()
         self.logger = self.get_logger()  # Use ROS2 logger
         self.cmd_pub = self.create_publisher(Twist, '/cmd_vel', 10)
         self.pose_sub = self.create_subscription(Odometry, '/slam/odometry', self.pose_callback, 10)
@@ -71,6 +74,8 @@ class CmdVelControlNode(Node):
         self.cmd_timer = self.create_timer(1.0 / self.cmd_rate_hz, self.cmd_timer_callback)
 
     def _on_paused(self, msg: Bool):
+        if msg.data:
+            self.arc_mpc.reset()
         self._paused = msg.data
         if not self._paused:
             # Reset prev_cmd so resume starts from zero cleanly
@@ -80,6 +85,7 @@ class CmdVelControlNode(Node):
         was_active = self._nav_active
         self._nav_active = bool(msg.data)
         if was_active and not self._nav_active:
+            self.arc_mpc.reset()
             self.latest_cmd = Twist()
             self.prev_cmd = Twist()
             self.last_path_update_time = None
@@ -126,6 +132,7 @@ class CmdVelControlNode(Node):
         # Reverse is a predefined planner vocabulary: straight back at fixed speed.
         # Do not smooth or re-lock it here; just pass it through while stale/paused guards still work.
         if target_cmd.linear.x < 0.0:
+            self.arc_mpc.reset()
             out.linear.x = target_cmd.linear.x
             out.angular.z = 0.0
             self.cmd_pub.publish(out)
@@ -148,13 +155,25 @@ class CmdVelControlNode(Node):
         elif abs(out.linear.x) < self.min_effective_linear_speed:
             out.linear.x = 0.0
 
-        # Angular z: same idea; tiny requested turns snap to executable min, decays snap to 0.
-        if 0.0 < abs(out.angular.z) < self.min_effective_angular_speed:
+        # Opt-in only for fresh forward arcs at or below the requested speed.
+        small_turn = 0.0 < abs(out.angular.z) < self.min_effective_angular_speed
+        use_mpc = (
+            self.use_arc_mpc and 0 < abs(out.angular.z) and age <= stale_slow_s
+            and 0 < out.linear.x <= target_cmd.linear.x
+            and 0 < self.min_effective_angular_speed <= self.max_angular_speed
+        )
+        if use_mpc:
+            out.angular.z = self.arc_mpc.step(
+                out.angular.z, out.linear.x, target_cmd.linear.x,
+                self.min_effective_angular_speed, self.max_linear_acc, dt)
+        elif small_turn:
             if abs(target_cmd.angular.z) >= self.min_effective_angular_speed:
                 out.angular.z = float(np.sign(target_cmd.angular.z) * self.min_effective_angular_speed)
             else:
                 out.angular.z = 0.0
 
+        if not use_mpc:
+            self.arc_mpc.reset()
         self.cmd_pub.publish(out)
         self.prev_cmd = out
         
