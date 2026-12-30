@@ -10,9 +10,59 @@ import numpy as np
 import logging
 import time
 from tinynav.core.robot_specs import ROBOT_CONFIG
+from tinynav.platforms.pid_tracker import PathReference, PidTracker, TrackerConfig
 
 # Module-level logger for cases where self.get_logger() is not available
 logger = logging.getLogger(__name__)
+
+
+def pose_to_matrix(pose):
+    T = np.eye(4)
+    position = pose.position
+    rot = pose.orientation
+    quat = [rot.x, rot.y, rot.z, rot.w]
+    T[:3, :3] = R.from_quat(quat).as_matrix()
+    T[:3, 3] = np.array([position.x, position.y, position.z]).ravel()
+    return T
+
+
+def stamp_to_ns(stamp):
+    return int(stamp.sec) * 1_000_000_000 + int(stamp.nanosec)
+
+
+def relative_transform(a, b):
+    """Pose of frame b expressed in frame a, without inverting a world pose.
+
+    Subtracting the two translations before rotating keeps the result invariant
+    to the world origin; inverting a pose far from the origin left a ~1e-16 m
+    residual that flipped zero-translation turns into reverse commands.
+    """
+    T = np.eye(4)
+    T[:3, :3] = a[:3, :3].T @ b[:3, :3]
+    T[:3, 3] = a[:3, :3].T @ (b[:3, 3] - a[:3, 3])
+    return T
+
+
+def odom_to_control_center(msg, cam_offset):
+    """Control-centre (x, y, yaw) from a camera odometry message.
+
+    Mirrors ``PlanningNode.camera_to_robot_center``: the camera offset is given
+    in camera axes (left, up, forward).  Forward is camera +Z, which is also
+    the robot heading used by the path poses.
+    """
+    T_cam = pose_to_matrix(msg.pose.pose)
+    R_cam = T_cam[:3, :3]
+    centre = T_cam[:3, 3] - R_cam @ cam_offset
+    yaw = float(np.arctan2(R_cam[1, 2], R_cam[0, 2]))
+    return float(centre[0]), float(centre[1]), yaw
+
+
+def path_pose_to_robot_pose(pose_stamped, T_robot_to_camera):
+    """Robot-frame pose matrix and (x, y, yaw) of one planner path pose."""
+    T = pose_to_matrix(pose_stamped.pose) @ T_robot_to_camera
+    yaw = float(np.arctan2(T[1, 0], T[0, 0]))
+    return T, (float(T[0, 3]), float(T[1, 3]), yaw)
+
 
 class CmdVelControlNode(Node):
     def __init__(self):
@@ -28,6 +78,7 @@ class CmdVelControlNode(Node):
             [1, 0, 0, 0],
             [0, 0, 0, 1]]
         )
+        self.cam_offset = np.asarray(ROBOT_CONFIG.cam_offset_3d, dtype=float)
         self.last_path_time = 0.0
         self.pose = None
         self.path = None
@@ -59,6 +110,43 @@ class CmdVelControlNode(Node):
         # rotate in place instead of publishing near-zero cmd_vel.
         self.force_turn_heading_threshold = np.deg2rad(80.0)
 
+        # Closed-loop PID tracking.  tracking_mode='legacy' restores the
+        # open-loop first-segment behaviour; all other values use the PID
+        # tracker whenever a usable path and fresh odometry are available.
+        self.declare_parameter('tracking_mode', 'pid')
+        self.declare_parameter('lookahead_min', 0.45)
+        self.declare_parameter('lookahead_time', 0.9)
+        self.declare_parameter('lookahead_max', 1.4)
+        self.declare_parameter('angular_ki', 0.55)
+        self.declare_parameter('angular_kd', 0.10)
+        self.declare_parameter('speed_kp', 0.55)
+        self.declare_parameter('speed_ki', 1.20)
+        self.declare_parameter('odom_timeout', 0.5)
+        self.tracking_mode = str(self.get_parameter('tracking_mode').value).strip().lower()
+        self.odom_timeout_s = float(self.get_parameter('odom_timeout').value)
+        tracker_cfg = TrackerConfig(
+            lookahead_min=float(self.get_parameter('lookahead_min').value),
+            lookahead_time=float(self.get_parameter('lookahead_time').value),
+            lookahead_max=float(self.get_parameter('lookahead_max').value),
+            angular_ki=float(self.get_parameter('angular_ki').value),
+            angular_kd=float(self.get_parameter('angular_kd').value),
+            speed_kp=float(self.get_parameter('speed_kp').value),
+            speed_ki=float(self.get_parameter('speed_ki').value),
+        )
+        self.tracker = PidTracker(
+            tracker_cfg,
+            min_speed=self.min_effective_linear_speed,
+            max_speed=self.max_forward_speed,
+            max_turn_rate=self.max_angular_speed,
+            min_turn_rate=self.min_effective_angular_speed,
+        )
+        self.path_ref = None
+        self.pose_time = None
+        self._odom_xy = None
+        self._odom_yaw = 0.0
+        self._odom_speed = 0.0
+        self._odom_prev = None
+
         self.latest_cmd = Twist()
         self.prev_cmd = Twist()
         self.last_cmd_pub_time = time.monotonic()
@@ -72,6 +160,8 @@ class CmdVelControlNode(Node):
 
     def _on_paused(self, msg: Bool):
         self._paused = msg.data
+        if self._paused:
+            self.tracker.reset()
         if not self._paused:
             # Reset prev_cmd so resume starts from zero cleanly
             self.prev_cmd = Twist()
@@ -83,15 +173,79 @@ class CmdVelControlNode(Node):
             self.latest_cmd = Twist()
             self.prev_cmd = Twist()
             self.last_path_update_time = None
+            self.path_ref = None
+            self.tracker.reset()
             # Send one stop when navigation is deactivated, then stay silent so
             # manual teleop can own /cmd_vel without being overwritten by zeros.
             self.cmd_pub.publish(Twist())
 
-    def pose_callback(self, msg):
-        self.pose = msg
-
     def _clamp_step(self, target: float, current: float, max_delta: float) -> float:
         return float(np.clip(target - current, -max_delta, max_delta) + current)
+
+    def pose_callback(self, msg):
+        self.pose = msg
+        now = time.monotonic()
+        try:
+            x, y, yaw = odom_to_control_center(msg, self.cam_offset)
+        except (ValueError, FloatingPointError):
+            return
+        if not np.isfinite([x, y, yaw]).all():
+            return
+        prev = self._odom_prev
+        if prev is not None:
+            dto = now - prev[2]
+            if 0.002 <= dto <= 0.5:
+                # Measured forward speed of the control centre, low-pass filtered.
+                raw = ((x - prev[0]) * np.cos(prev[3]) + (y - prev[1]) * np.sin(prev[3])) / dto
+                alpha = 1.0 - float(np.exp(-dto / 0.15))
+                self._odom_speed += alpha * (float(raw) - self._odom_speed)
+            else:
+                self._odom_speed = 0.0
+        self._odom_prev = (x, y, now, yaw)
+        self._odom_xy = (x, y)
+        self._odom_yaw = yaw
+        self.pose_time = now
+
+    def _tracked_target(self, now):
+        """Closed-loop (vx, wz) for this tick, or None to use latest_cmd."""
+        ref = self.path_ref
+        if ref is None:
+            return None
+        if ref.reverse:
+            return -self.fixed_reverse_speed, 0.0
+        if ref.is_rotation_only:
+            # Pure in-place rotation carries no geometric reference; the
+            # legacy first-segment command still handles it.
+            return None
+        if self.pose_time is None or self._odom_xy is None:
+            return 0.0, 0.0
+        if now - self.pose_time > self.odom_timeout_s:
+            # Never drive on stale odometry.
+            self.tracker.reset()
+            return 0.0, 0.0
+        out = self.tracker.step(
+            (self._odom_xy[0], self._odom_xy[1], self._odom_yaw),
+            self._odom_speed,
+            now,
+            ref,
+        )
+        if not out.valid:
+            return None
+        return out.vx, out.wz
+
+    def _pose_pair_dt(self, first, second, step_idx):
+        """Time between two path poses, invariant to the timestamp epoch."""
+        nominal = self.planner_dt * self.path_pose_stride * max(1, step_idx)
+        try:
+            dt_stamp = (stamp_to_ns(second.header.stamp) - stamp_to_ns(first.header.stamp)) * 1e-9
+        except (AttributeError, TypeError, ValueError):
+            return float(nominal)
+        # Identical stamps (what planning_node publishes today) or sub-milli-
+        # second gaps fall back to the nominal spacing; a one millisecond shift
+        # of the whole epoch no longer changes the chosen spacing.
+        if 0.001 <= dt_stamp <= 5.0:
+            return float(dt_stamp)
+        return float(nominal)
 
     def cmd_timer_callback(self):
         now = time.monotonic()
@@ -113,9 +267,15 @@ class CmdVelControlNode(Node):
         target_cmd = Twist()
         target_cmd.linear.x = self.latest_cmd.linear.x
         target_cmd.angular.z = self.latest_cmd.angular.z
+        if self.tracking_mode != 'legacy' and age <= stale_stop_s:
+            tracked = self._tracked_target(now)
+            if tracked is not None:
+                target_cmd.linear.x = float(tracked[0])
+                target_cmd.angular.z = float(tracked[1])
         if age > stale_stop_s:
             target_cmd.linear.x = 0.0
             target_cmd.angular.z = 0.0
+            self.tracker.reset()
         elif age > stale_slow_s:
             target_cmd.linear.x *= 0.3
             target_cmd.angular.z *= 0.5
@@ -157,7 +317,7 @@ class CmdVelControlNode(Node):
 
         self.cmd_pub.publish(out)
         self.prev_cmd = out
-        
+
     def path_callback(self, msg):
         if not self._nav_active:
             return
@@ -175,25 +335,26 @@ class CmdVelControlNode(Node):
             self.path_period_ema = 0.85 * self.path_period_ema + 0.15 * float(period)
         self.last_path_update_time = now_mono
 
-        def msg2np(msg):
-            T = np.eye(4)
-            position = msg.pose.position
-            rot = msg.pose.orientation
-            quat = [rot.x, rot.y, rot.z, rot.w]
-            T[:3, :3] = R.from_quat(quat).as_matrix()
-            T[:3, 3] = np.array([position.x, position.y, position.z]).ravel()
-            return T
-        
-        T1 = msg2np(self.path.poses[0])
-        step_idx = int(min(self.lookahead_steps, len(self.path.poses) - 1))
-        T2 = msg2np(self.path.poses[step_idx])
-        T_robot_1 = T1 @ self.T_robot_to_camera
-        T_robot_2 = T2 @ self.T_robot_to_camera
-        T_robot_2_to_1 = np.linalg.inv(T_robot_1) @ T_robot_2
+        # Robot-frame path samples (control centre + heading) for the tracker.
+        try:
+            samples = [path_pose_to_robot_pose(ps, self.T_robot_to_camera)[1] for ps in msg.poses]
+            self.path_ref = PathReference(
+                samples,
+                self.planner_dt * self.path_pose_stride,
+                self.max_angular_speed,
+                planner_dt=self.planner_dt,
+            )
+        except (ValueError, IndexError, TypeError):
+            self.path_ref = None
+
+        T1, _ = path_pose_to_robot_pose(msg.poses[0], self.T_robot_to_camera)
+        step_idx = int(min(self.lookahead_steps, len(msg.poses) - 1))
+        T2, _ = path_pose_to_robot_pose(msg.poses[step_idx], self.T_robot_to_camera)
+        T_robot_2_to_1 = relative_transform(T1, T2)
         p = T_robot_2_to_1[:3, 3]
         heading_err = float(np.arctan2(p[1], p[0]))
         # dt must match actual spacing between published Path poses, not raw trajectory dt.
-        dt = self.planner_dt * self.path_pose_stride * max(1, step_idx)
+        dt = self._pose_pair_dt(msg.poses[0], msg.poses[step_idx], step_idx)
         linear_velocity_vec = p / dt
         r = R.from_matrix(T_robot_2_to_1[:3, :3])
         angular_velocity_vec = r.as_rotvec() / dt
@@ -237,16 +398,17 @@ class CmdVelControlNode(Node):
     def destroy_node(self):
         self.logger.info("Destroying cmd_vel_control connection.")
         super().destroy_node()
-        
+
+
 def main(args=None):
     rclpy.init(args=args)
-    
+
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s - %(filename)s:%(lineno)s - %(message)s",
         datefmt="%Y-%m-%d %H:%M:%S"
     )
-    
+
     node = CmdVelControlNode()
     try:
         rclpy.spin(node)
@@ -256,6 +418,7 @@ def main(args=None):
         node.destroy_node()
         if rclpy.ok():
             rclpy.shutdown()
-        
+
+
 if __name__ == '__main__':
     main()
