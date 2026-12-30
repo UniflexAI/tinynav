@@ -43,6 +43,7 @@ class RobotConfig:
     min_angular_vel: float = 0.1
     max_angular_vel: float = 0.75
     obstacle: ObstacleConfig = field(default_factory=ObstacleConfig)
+    supports_reverse: bool = True
 
     @property
     def cam_offset_3d(self):
@@ -105,6 +106,15 @@ G1_CONFIG = RobotConfig(
     safety_radius=0.15,
     min_linear_vel=0.2, min_angular_vel=0.3,
     obstacle=ObstacleConfig(robot_z_bottom=-0.8, robot_z_top=0.6),
+)
+
+# Conservative planning envelope for the Isaac Sim H1 example only.
+H1_CONFIG = RobotConfig(
+    name='h1', shape='square',
+    length=0.5, width=0.7, camera_x=0.15,
+    safety_radius=0.1, max_linear_vel=0.5, max_angular_vel=0.7,
+    supports_reverse=False,  # H1 physx_env.yaml trains lin_vel_x in [0, 1].
+    obstacle=ObstacleConfig(robot_z_bottom=-0.8, robot_z_top=0.8),
 )
 
 ROBOT_TYPE = os.environ.get("ROBOT_TYPE", "go2").strip().lower()
