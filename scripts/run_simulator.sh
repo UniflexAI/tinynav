@@ -2,6 +2,9 @@
 
 msg_bridge_args="/camera/camera/infra1/image_rect_raw@sensor_msgs/msg/Image@gz.msgs.Image /camera/camera/infra2/image_rect_raw@sensor_msgs/msg/Image@gz.msgs.Image /camera/camera/accel/sample@sensor_msgs/msg/Imu@gz.msgs.IMU /cmd_vel@geometry_msgs/msg/Twist@gz.msgs.Twist"
 
+# Gazebo publishes a full IMU sample on the legacy accelerometer topic.
+msg_bridge_args+=" --ros-args -r /camera/camera/accel/sample:=/camera/camera/imu"
+
 set -e
 # Create tmux session with multiple panes
 tmux new-session \; \
