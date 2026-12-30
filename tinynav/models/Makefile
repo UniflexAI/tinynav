@@ -13,6 +13,7 @@ TRTEXEC   ?= trtexec
 PYTHON    ?= $(or $(wildcard ../../.venv/bin/python),$(wildcard /opt/venv/bin/python),python3)
 PRECISION ?= int8
 SUPERPOINT_PRECISION ?= $(PRECISION)
+LIGHTGLUE_PRECISION  ?= $(PRECISION)
 RETINIFY_PRECISION   ?= $(PRECISION)
 SIGLIP_IMAGE_SHAPES ?=
 SIGLIP_TEXT_SHAPES ?=
@@ -45,7 +46,7 @@ FLEX_MATCH := flexglue_matcher_prescale_cuda_$(ARCH).plan
 
 ENGINES := $(DINO_ENGINE) $(LIGHTGLUE_ENGINE) $(SUPERPOINT_ENGINE) $(RETINIFY_ENGINE) $(SIGLIP_IMAGE_ENGINE) $(SIGLIP_TEXT_ENGINE)
 
-.PHONY: flexglue help all dinov2 superpoint lightglue retinify foundation_stereo siglip calibrate clean
+.PHONY: flexglue help all dinov2 superpoint lightglue retinify foundation_stereo siglip calibrate benchmark-int8 clean
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z0-9_-]+:.*?## .*$$' $(MAKEFILE_LIST) | \
@@ -84,12 +85,26 @@ $(DINO_ENGINE): $(DINO_ONNX)
         --shapes='pixel_values':1x3x224x224 --fp16
 
 
+LIGHTGLUE_QDQ_ONNX := lightglue_int8_qdq_$(ARCH).onnx
+.INTERMEDIATE: $(LIGHTGLUE_QDQ_ONNX)
+$(LIGHTGLUE_QDQ_ONNX): $(LIGHTGLUE_ONNX) $(SUPERPOINT_ONNX) calibrate_int8.py
+	$(PYTHON) calibrate_int8.py lightglue $< $@
+
+ifeq ($(LIGHTGLUE_PRECISION),int8)
+$(LIGHTGLUE_ENGINE): $(LIGHTGLUE_QDQ_ONNX) Makefile
+	$(TRTEXEC) --onnx=$< --saveEngine=$@ \
+        --inputIOFormats=fp32:chw,fp32:chw,fp16:chw,fp16:chw,bool:chw,bool:chw,int32:chw,int32:chw,fp32:chw \
+        --precisionConstraints=prefer \
+        --layerPrecisions="/backbone/self_attn.0/inner_attn/Einsum:fp16","/backbone/self_attn.0/inner_attn_1/Einsum:fp16" \
+        --fp16 --int8
+else
 $(LIGHTGLUE_ENGINE): $(LIGHTGLUE_ONNX) Makefile
 	$(TRTEXEC) --onnx=$< --saveEngine=$@ \
         --inputIOFormats=fp32:chw,fp32:chw,fp16:chw,fp16:chw,bool:chw,bool:chw,int32:chw,int32:chw,fp32:chw \
         --precisionConstraints=obey \
         --layerPrecisions="/backbone/self_attn.0/inner_attn/Einsum:fp16","/backbone/self_attn.0/inner_attn_1/Einsum:fp16" \
         --fp16
+endif
 
 calibrate: $(SUPERPOINT_CALIB) $(RETINIFY_CALIB) ## Generate INT8 calibration caches
 
@@ -159,5 +174,8 @@ $(SIGLIP_TEXT_ENGINE): $(SIGLIP_TEXT_ONNX)
         $(if $(SIGLIP_TEXT_SHAPES),--shapes=$(SIGLIP_TEXT_SHAPES),) --fp16
 
 
+benchmark-int8: $(SUPERPOINT_ENGINE) $(LIGHTGLUE_ENGINE) $(RETINIFY_ENGINE) ## Compare INT8 vs FP16 latency and stereo VO accuracy
+	$(PYTHON) ../../tests/test_int8_quantization.py --benchmark
+
 clean: ## Remove generated TensorRT plans and calibration caches for this architecture
-	rm -f *_$(ARCH).plan *_$(ARCH).calib
+	rm -f *_$(ARCH).plan *_$(ARCH).calib $(LIGHTGLUE_QDQ_ONNX)
