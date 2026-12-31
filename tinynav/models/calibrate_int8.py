@@ -1,7 +1,12 @@
 """Build TensorRT INT8 calibration caches (SuperPoint, Retinify) or QDQ ONNX (LightGlue).
 
+SuperPoint and LightGlue calibrate strictly on held-out monocular sequence frames
+(000000/000001), leaving stereo evaluation cameras (RealSense, Looper) 100% unseen.
+Retinify calibrates strictly on epipolar-rectified stereo pairs across wide exposures.
+
 Usage: python3 calibrate_int8.py <superpoint|retinify|lightglue> <in.onnx> <out> [data_dir]
 """
+import gc
 import sys
 from pathlib import Path
 
@@ -13,12 +18,11 @@ from onnx import helper, numpy_helper
 import tensorrt as trt
 
 DATA_DIR = Path(__file__).resolve().parents[2] / 'tests' / 'data'
-IMAGE_FILES = (
-    'looper/left.png', 'looper/right.png',
-    'realsense/left.png', 'realsense/right.png',
+MONO_CALIB_FILES = (
     '000000.png', '000001.png',
     '000000_crop_gray.png', '000001_crop_gray.png',
 )
+STEREO_CALIB_CAMS = ('looper', 'realsense')
 LIGHTGLUE_FP16_HEADS = frozenset({'MatMul_2448', 'MatMul_2450'})
 TRT_LOGGER = trt.Logger(trt.Logger.WARNING)
 
@@ -119,12 +123,47 @@ def _run_trt_batches(serialized_engine, feeds, out_names):
         checked(cu.cudaStreamDestroy(stream))
 
 
+def _optimize_act_scale_mse(X, weight_list, rng):
+    """Find activation INT8 scale minimizing block output reconstruction MSE (OSTQuant L2 objective)."""
+    if len(X) > 512:
+        norms = np.linalg.norm(X, axis=1)
+        top_idx = np.argpartition(norms, -256)[-256:]
+        rnd_idx = rng.choice(len(X), size=256, replace=False)
+        X = X[np.unique(np.concatenate([top_idx, rnd_idx]))]
+    w_cat = np.concatenate(weight_list, axis=1)
+    ws_cat = np.maximum(np.max(np.abs(w_cat), axis=0), 1e-6) / 127.0
+    w_dq = np.clip(np.round(w_cat / ws_cat[None, :]), -127, 127) * ws_cat[None, :]
+    y_fp = X @ w_cat
+    amax = max(float(np.percentile(np.abs(X), 99.999)), 1e-5)
+    best_s, best_err = amax / 127.0, float('inf')
+    for gamma in np.linspace(0.76, 1.00, 16):
+        s = (amax * float(gamma)) / 127.0
+        x_dq = np.clip(np.round(X / s), -127, 127) * s
+        err = float(np.mean((y_fp - x_dq @ w_dq) ** 2))
+        if err < best_err:
+            best_err, best_s = err, s
+    return np.float32(best_s)
+
+
 def build_lightglue_qdq(onnx_path, out_onnx_path, data_dir=DATA_DIR):
-    """Insert explicit QDQ around LightGlue's 90 backbone linear MatMuls, keeping -inf masks and final heads in FP16."""
-    onnx_path, out_onnx_path = Path(onnx_path), Path(out_onnx_path)
-    imgs = [cv2.imread(str(Path(data_dir) / rel), cv2.IMREAD_GRAYSCALE) for rel in IMAGE_FILES]
-    if any(im is None for im in imgs):
-        raise FileNotFoundError(f'Missing calibration images under {data_dir}')
+    """Insert explicit QDQ around LightGlue's 90 backbone linear MatMuls via valid-token-masked output-MSE scales."""
+    onnx_path, out_onnx_path, data_dir = Path(onnx_path), Path(out_onnx_path), Path(data_dir)
+    mono = [cv2.imread(str(data_dir / rel), cv2.IMREAD_GRAYSCALE) for rel in MONO_CALIB_FILES]
+    if any(im is None for im in mono):
+        raise FileNotFoundError(f'Missing monocular calibration images under {data_dir}')
+    i0, i1, c0, c1 = mono
+    base_pairs = [
+        (i0, i1), (i0[:, :640], i1[:, :640]), (i0[:, 300:940], i1[:, 300:940]),
+        (i0[:, 600:], i1[:, 600:]), (c0, c1),
+    ]
+    pair_imgs = []
+    for a, b in base_pairs:
+        for gain in (0.3, 0.65, 1.0, 1.3):
+            pair_imgs.append((
+                np.clip(a.astype(np.float32) * gain, 0, 255).astype(np.uint8),
+                np.clip(b.astype(np.float32) * gain, 0, 255).astype(np.uint8),
+            ))
+        pair_imgs.append((cv2.flip(a, 1), cv2.flip(b, 1)))
 
     sp_onnx = onnx_path.with_name('superpoint_fp16_dynamic.onnx')
     builder = trt.Builder(TRT_LOGGER)
@@ -134,7 +173,7 @@ def build_lightglue_qdq(onnx_path, out_onnx_path, data_dir=DATA_DIR):
         raise RuntimeError([str(sp_parser.get_error(i)) for i in range(sp_parser.num_errors)])
     sp_cfg = builder.create_builder_config()
     sp_cfg.builder_optimization_level = 0
-    sp_cfg.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 1 << 29)
+    sp_cfg.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 1 << 28)
     sp_cfg.set_flag(trt.BuilderFlag.FP16)
     prof = builder.create_optimization_profile()
     prof.set_shape('image', (1, 1, 320, 424), (1, 1, 320, 424), (1, 1, 320, 424))
@@ -143,11 +182,14 @@ def build_lightglue_qdq(onnx_path, out_onnx_path, data_dir=DATA_DIR):
     sp_bytes = builder.build_serialized_network(sp_net, sp_cfg)
 
     thr = np.array([[0.0005]], dtype=np.float32)
-    aug_imgs = [v for im in imgs for v in (im, cv2.flip(im, 1))]
-    sp_feeds = [{'image': cv2.resize(im, (424, 320))[None, None], 'keypoint_threshold': thr} for im in aug_imgs]
+    flat_imgs = [im for pr in pair_imgs for im in pr]
+    sp_feeds = [{'image': cv2.resize(im, (424, 320))[None, None], 'keypoint_threshold': thr} for im in flat_imgs]
     sp_outs = _run_trt_batches(sp_bytes, sp_feeds, ('kpts', 'descps', 'mask'))
+    del sp_bytes, sp_net, sp_parser, sp_cfg, prof
+    gc.collect()
+
     feats = []
-    for im, o in zip(aug_imgs, sp_outs):
+    for im, o in zip(flat_imgs, sp_outs):
         k = o['kpts'].astype(np.float32).copy()
         k[0, :, 0] = (k[0, :, 0] + 0.5) * (im.shape[1] / 424.0) - 0.5
         k[0, :, 1] = (k[0, :, 1] + 0.5) * (im.shape[0] / 320.0) - 0.5
@@ -156,12 +198,13 @@ def build_lightglue_qdq(onnx_path, out_onnx_path, data_dir=DATA_DIR):
 
     model = onnx.load(str(onnx_path))
     inits = {i.name: numpy_helper.to_array(i) for i in model.graph.initializer}
-    act_names = sorted({
-        n.input[0] for n in model.graph.node
-        if n.op_type == 'MatMul' and n.name not in LIGHTGLUE_FP16_HEADS
-        and n.input[1] in inits and n.input[0] not in inits
-        and inits[n.input[1]].ndim == 2 and min(inits[n.input[1]].shape) >= 256
-    })
+    an_to_ws = {}
+    for n in model.graph.node:
+        if (n.op_type == 'MatMul' and n.name not in LIGHTGLUE_FP16_HEADS
+                and n.input[1] in inits and n.input[0] not in inits
+                and inits[n.input[1]].ndim == 2 and min(inits[n.input[1]].shape) >= 256):
+            an_to_ws.setdefault(n.input[0], []).append(inits[n.input[1]].astype(np.float32))
+    act_names = sorted(an_to_ws.keys())
 
     lg_net = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.EXPLICIT_BATCH))
     lg_parser = trt.OnnxParser(lg_net, TRT_LOGGER)
@@ -177,24 +220,50 @@ def build_lightglue_qdq(onnx_path, out_onnx_path, data_dir=DATA_DIR):
                 marked.add(t.name)
     lg_cfg = builder.create_builder_config()
     lg_cfg.builder_optimization_level = 0
-    lg_cfg.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 1 << 30)
+    lg_cfg.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 1 << 29)
     lg_cfg.set_flag(trt.BuilderFlag.FP16)
     lg_bytes = builder.build_serialized_network(lg_net, lg_cfg)
 
     m_thr = np.array([[0.1]], dtype=np.float32)
-    pair_idxs = [(i, i + 1) for i in range(0, len(feats), 2)] + [(i, i + 2) for i in range(0, len(feats) - 2, 2)]
     lg_feeds = [{
-        'kpts0': feats[a][0], 'kpts1': feats[b][0], 'desc0': feats[a][1], 'desc1': feats[b][1],
-        'mask0': feats[a][2], 'mask1': feats[b][2], 'img_shape0': feats[a][3], 'img_shape1': feats[b][3],
-        'threshold': m_thr,
-    } for a, b in pair_idxs]
-    act_p = {an: [] for an in act_names}
-    for snap in _run_trt_batches(lg_bytes, lg_feeds, act_names):
-        for an in act_names:
-            finite = np.abs(snap[an].astype(np.float32))
-            finite = finite[np.isfinite(finite)]
-            if finite.size:
-                act_p[an].append(float(np.percentile(finite, 99.995)))
+        'kpts0': feats[2 * i][0], 'kpts1': feats[2 * i + 1][0],
+        'desc0': feats[2 * i][1], 'desc1': feats[2 * i + 1][1],
+        'mask0': feats[2 * i][2], 'mask1': feats[2 * i + 1][2],
+        'img_shape0': feats[2 * i][3], 'img_shape1': feats[2 * i + 1][3], 'threshold': m_thr,
+    } for i in range(len(pair_imgs))]
+    snaps = _run_trt_batches(lg_bytes, lg_feeds, act_names)
+    del lg_bytes, lg_net, lg_parser, lg_cfg, builder
+    gc.collect()
+
+    anc = {'kpts0': {0}, 'desc0': {0}, 'mask0': {0}, 'kpts1': {1}, 'desc1': {1}, 'mask1': {1}}
+    for nd in model.graph.node:
+        tags = set().union(*(anc.get(x, set()) for x in nd.input))
+        for y in nd.output:
+            anc[y] = tags
+    rng = np.random.default_rng(42)
+    a_scales = {}
+    for an in act_names:
+        rows, branch = [], anc.get(an, set())
+        for idx, snap in enumerate(snaps):
+            arr = snap[an].astype(np.float32)
+            mk0, mk1 = feats[2 * idx][2].reshape(-1), feats[2 * idx + 1][2].reshape(-1)
+            if arr.ndim == 3 and arr.shape[1] == 512:
+                if arr.shape[0] == 2:
+                    arr = np.concatenate([arr[0][mk0], arr[1][mk1]], axis=0)
+                elif arr.shape[0] == 1 and branch == {0}:
+                    arr = arr[0][mk0]
+                elif arr.shape[0] == 1 and branch == {1}:
+                    arr = arr[0][mk1]
+                else:
+                    arr = arr[0][mk0 & mk1]
+            else:
+                arr = arr.reshape(-1, arr.shape[-1])
+            arr = arr[np.all(np.isfinite(arr), axis=1)]
+            if len(arr):
+                rows.append(arr)
+        a_scales[an] = _optimize_act_scale_mse(np.concatenate(rows, axis=0), an_to_ws[an], rng)
+    del snaps
+    gc.collect()
 
     new_nodes, inserted_act_dq, q_idx = [], {}, 0
     for n in model.graph.node:
@@ -205,10 +274,9 @@ def build_lightglue_qdq(onnx_path, out_onnx_path, data_dir=DATA_DIR):
             w = inits[wn].astype(np.float32)
             safe_an, safe_wn = an.replace(':', '_'), wn.replace(':', '_')
             if an not in inserted_act_dq:
-                a_scale = np.float32(max(max(act_p[an]), 1e-5) / 127.0)
                 asz, azp, qo, dqo = f'qdq_{safe_an}_s', f'qdq_{safe_an}_zp', f'qdq_{safe_an}_i8', f'qdq_{safe_an}_dq'
                 model.graph.initializer.extend([
-                    numpy_helper.from_array(np.array(a_scale, dtype=np.float32), asz),
+                    numpy_helper.from_array(np.array(a_scales[an], dtype=np.float32), asz),
                     numpy_helper.from_array(np.array(0, dtype=np.int8), azp),
                 ])
                 new_nodes.append(helper.make_node('QuantizeLinear', [an, asz, azp], [qo], name=f'Q_{safe_an}'))
@@ -240,25 +308,28 @@ def build_lightglue_qdq(onnx_path, out_onnx_path, data_dir=DATA_DIR):
     tmp.replace(out_onnx_path)
 
 
-def build_calibration_cache(kind, onnx_path, cache_path, data_dir=DATA_DIR):
+def build_calibration_cache(kind, onnx_path, cache_path, data_dir=DATA_DIR, stereo_cams=STEREO_CALIB_CAMS):
+    data_dir = Path(data_dir)
     if kind == 'lightglue':
         build_lightglue_qdq(onnx_path, cache_path, data_dir)
         return
-    imgs = [cv2.imread(str(Path(data_dir) / rel), cv2.IMREAD_GRAYSCALE) for rel in IMAGE_FILES]
-    if any(im is None for im in imgs):
-        raise FileNotFoundError(f'Missing calibration images under {data_dir}')
 
     if kind == 'superpoint':
+        imgs = [cv2.imread(str(data_dir / rel), cv2.IMREAD_GRAYSCALE) for rel in MONO_CALIB_FILES]
+        if any(im is None for im in imgs):
+            raise FileNotFoundError(f'Missing monocular calibration images under {data_dir}')
         thr = np.array([[0.0005]], dtype=np.float32)
         batches = [
             {
                 'image': cv2.resize(
-                    np.clip((im.astype(np.float32) / 255.0) ** g * 255.0, 0, 255).astype(np.uint8),
+                    np.clip(view.astype(np.float32) * gain, 0, 255).astype(np.uint8),
                     (424, 320),
                 )[None, None],
                 'keypoint_threshold': thr,
             }
-            for im in imgs for g in (0.8, 1.0, 1.2)
+            for im in imgs
+            for view in (im, cv2.flip(im, 1))
+            for gain in (0.25, 0.5, 0.85, 1.0, 1.35)
         ]
         shapes = {
             'image': ((1, 1, 240, 272), (1, 1, 320, 424), (1, 1, 320, 424)),
@@ -266,12 +337,17 @@ def build_calibration_cache(kind, onnx_path, cache_path, data_dir=DATA_DIR):
         }
     elif kind == 'retinify':
         batches = []
-        for left, right in zip(imgs[0::2], imgs[1::2]):
+        for cam in stereo_cams:
+            left = cv2.imread(str(data_dir / cam / 'left.png'), cv2.IMREAD_GRAYSCALE)
+            right = cv2.imread(str(data_dir / cam / 'right.png'), cv2.IMREAD_GRAYSCALE)
+            if left is None or right is None:
+                raise FileNotFoundError(f'Missing stereo calibration pair for {cam} under {data_dir}')
+            mx = max(0, left.shape[1] - 544)
             samples = [(cv2.resize(left, (544, 640)), cv2.resize(right, (544, 640)))]
-            for x0 in {0, max(0, left.shape[1] - 544)}:
+            for x0 in sorted({0, mx // 2, mx}):
                 samples.append(crop_1to1(left, right, 640, 544, x0))
             for l_patch, r_patch in samples:
-                for gain in (0.9, 1.1):
+                for gain in (0.25, 0.6, 0.9, 1.0, 1.1, 1.3):
                     batches.append({
                         'left': np.clip(l_patch.astype(np.float32) * gain, 0.0, 255.0)[None, :, :, None],
                         'right': np.clip(r_patch.astype(np.float32) * gain, 0.0, 255.0)[None, :, :, None],
@@ -293,7 +369,7 @@ def build_calibration_cache(kind, onnx_path, cache_path, data_dir=DATA_DIR):
 
     config = builder.create_builder_config()
     config.builder_optimization_level = 0
-    config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 1 << 30)
+    config.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 1 << 29)
     config.set_flag(trt.BuilderFlag.FP16)
     config.set_flag(trt.BuilderFlag.INT8)
     profile = builder.create_optimization_profile()
@@ -311,6 +387,8 @@ def build_calibration_cache(kind, onnx_path, cache_path, data_dir=DATA_DIR):
         tmp.replace(cache_path)
     finally:
         calibrator.close()
+        del config, parser, network, builder
+        gc.collect()
 
 
 if __name__ == '__main__':

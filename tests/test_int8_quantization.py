@@ -2,6 +2,7 @@ import argparse
 import asyncio
 import os
 import platform
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -72,24 +73,44 @@ def test_int8_stereo_pipeline():
     ret = RetinifyTRT(os.environ.get('TINYNAV_RETINIFY_PLAN', str(MODELS / f'retinify_0_1_5_dynamic_{ARCH}.plan')))
 
     for cam in ('looper', 'realsense'):
-        left = cv2.imread(str(DATA / cam / 'left.png'), cv2.IMREAD_GRAYSCALE)
-        right = cv2.imread(str(DATA / cam / 'right.png'), cv2.IMREAD_GRAYSCALE)
+        l_raw = cv2.imread(str(DATA / cam / 'left.png'), cv2.IMREAD_GRAYSCALE)
+        r_raw = cv2.imread(str(DATA / cam / 'right.png'), cv2.IMREAD_GRAYSCALE)
         K, baseline = _load_calib(DATA / cam / 'calib.txt')
+        shape = np.array([l_raw.shape[1], l_raw.shape[0]], dtype=np.int64)
+        bf, ff = np.array([[baseline]], np.float32), np.array([[K[0, 0]]], np.float32)
+
+        for gain, min_kpts, min_inliers in ((1.0, 100, 50), (0.25, 40, 25)):
+            left = np.clip(l_raw.astype(np.float32) * gain, 0, 255).astype(np.uint8)
+            right = np.clip(r_raw.astype(np.float32) * gain, 0, 255).astype(np.uint8)
+            sp.infer.cache_clear()
+            lg.infer.cache_clear()
+            f0, f1 = asyncio.run(sp.infer(left)), asyncio.run(sp.infer(right))
+            assert sp.infer.cache_info().hits == 0
+            assert int(np.sum(f0['mask'])) >= min_kpts and int(np.sum(f1['mask'])) >= min_kpts
+
+            m = asyncio.run(lg.infer(f0['kpts'], f1['kpts'], f0['descps'], f1['descps'], f0['mask'], f1['mask'], shape, shape))
+            assert lg.infer.cache_info().hits == 0 and int(np.sum(m['match_indices'][0] != -1)) >= min_inliers
+
+            disp, depth = asyncio.run(ret.infer(left, right, bf, ff))
+            assert disp.shape == left.shape and np.isfinite(disp).all() and np.isfinite(depth).all()
+            assert int(np.sum((depth > 0.1) & (depth < 20.0))) > left.size // 4
+            inliers, _, _ = _solve_stereo_pnp(f0, f1, m['match_indices'][0], depth, K)
+            assert inliers >= min_inliers
+
+    # Degenerate OOD stress: all-black and saturated all-white stereo inputs must produce finite outputs without NaN.
+    K, baseline = _load_calib(DATA / 'looper' / 'calib.txt')
+    shape = np.array([544, 640], dtype=np.int64)
+    bf, ff = np.array([[baseline]], np.float32), np.array([[K[0, 0]]], np.float32)
+    for fill in (0, 255):
+        blank = np.full((640, 544), fill, dtype=np.uint8)
         sp.infer.cache_clear()
         lg.infer.cache_clear()
-        f0, f1 = asyncio.run(sp.infer(left)), asyncio.run(sp.infer(right))
-        assert sp.infer.cache_info().hits == 0
-        assert int(np.sum(f0['mask'])) >= 100 and int(np.sum(f1['mask'])) >= 100
-
-        shape = np.array([left.shape[1], left.shape[0]], dtype=np.int64)
+        f0, f1 = asyncio.run(sp.infer(blank)), asyncio.run(sp.infer(blank))
+        assert np.isfinite(f0['kpts']).all() and np.isfinite(f0['descps'].astype(np.float32)).all()
         m = asyncio.run(lg.infer(f0['kpts'], f1['kpts'], f0['descps'], f1['descps'], f0['mask'], f1['mask'], shape, shape))
-        assert lg.infer.cache_info().hits == 0 and int(np.sum(m['match_indices'][0] != -1)) >= 50
-
-        disp, depth = asyncio.run(ret.infer(left, right, np.array([[baseline]], np.float32), np.array([[K[0, 0]]], np.float32)))
-        assert disp.shape == left.shape and np.isfinite(disp).all()
-        assert int(np.sum((depth > 0.1) & (depth < 20.0))) > left.size // 4
-        inliers, _, _ = _solve_stereo_pnp(f0, f1, m['match_indices'][0], depth, K)
-        assert inliers >= 50
+        assert m['match_indices'].shape[0] == 1
+        disp, depth = asyncio.run(ret.infer(blank, blank, bf, ff))
+        assert np.isfinite(disp).all() and np.isfinite(depth).all()
 
 
 def _ensure_fp16_refs(ref_dir: Path):
@@ -100,8 +121,10 @@ def _ensure_fp16_refs(ref_dir: Path):
         'ret': Path(os.environ.get('TINYNAV_RETINIFY_FP16_PLAN', str(ref_dir / f'ret_fp16_{ARCH}.plan'))),
     }
     if not all(p.is_file() for p in paths.values()):
+        trtexec_bin = os.environ.get('TRTEXEC') or shutil.which('trtexec') or '/usr/src/tensorrt/bin/trtexec'
         subprocess.run([
-            'make', '-C', str(MODELS), 'PRECISION=fp16', f'PYTHON={sys.executable}',
+            'make', '-C', str(MODELS), 'PRECISION=fp16',
+            f'TRTEXEC={trtexec_bin}', f'PYTHON={sys.executable}',
             f'SUPERPOINT_ENGINE={paths["sp"]}',
             f'LIGHTGLUE_ENGINE={paths["lg"]}',
             f'RETINIFY_ENGINE={paths["ret"]}',
@@ -141,6 +164,43 @@ def _time_cuda(model_trt, prep_fn, warmup=40, iters=200):
     return out, float(np.median(times)), float(np.percentile(times, 95))
 
 
+def _eval_scene_accuracy(sp0, sp1, lg0, lg1, ret0, ret1, left, right, K, baseline):
+    sh = np.array([left.shape[1], left.shape[0]], dtype=np.int64)
+    bf, ff = np.array([[baseline]], np.float32), np.array([[K[0, 0]]], np.float32)
+    for m in (sp0, sp1, lg0, lg1):
+        m.infer.cache_clear()
+    f0_ref, f1_ref = asyncio.run(sp0.infer(left)), asyncio.run(sp0.infer(right))
+    f0_i8, f1_i8 = asyncio.run(sp1.infer(left)), asyncio.run(sp1.infer(right))
+    m_ref = asyncio.run(lg0.infer(f0_ref['kpts'], f1_ref['kpts'], f0_ref['descps'], f1_ref['descps'], f0_ref['mask'], f1_ref['mask'], sh, sh))
+    m_same = asyncio.run(lg1.infer(f0_ref['kpts'], f1_ref['kpts'], f0_ref['descps'], f1_ref['descps'], f0_ref['mask'], f1_ref['mask'], sh, sh))
+    lg1.infer.cache_clear()
+    m_e2e = asyncio.run(lg1.infer(f0_i8['kpts'], f1_i8['kpts'], f0_i8['descps'], f1_i8['descps'], f0_i8['mask'], f1_i8['mask'], sh, sh))
+    d_ref, dep_ref = asyncio.run(ret0.infer(left, right, bf, ff))
+    d_i8, dep_i8 = asyncio.run(ret1.infer(left, right, bf, ff))
+
+    mk0, mk1 = f0_ref['mask'].reshape(-1).astype(bool), f0_i8['mask'].reshape(-1).astype(bool)
+    k0, d0 = f0_ref['kpts'][0][mk0], f0_ref['descps'][0][mk0].astype(np.float32)
+    k1, d1 = f0_i8['kpts'][0][mk1], f0_i8['descps'][0][mk1].astype(np.float32)
+    dists, nn = cKDTree(k1).query(k0, k=1)
+    near = dists <= 1.5
+    n0 = d0[near] / np.maximum(np.linalg.norm(d0[near], axis=1, keepdims=True), 1e-8)
+    n1 = d1[nn[near]] / np.maximum(np.linalg.norm(d1[nn[near]], axis=1, keepdims=True), 1e-8)
+    cos = float(np.mean(np.sum(n0 * n1, axis=1)))
+    rep = float(np.mean(dists <= 2.0)) * 100.0
+
+    i_ref, i_same = m_ref['match_indices'][0], m_same['match_indices'][0]
+    v_ref = i_ref != -1
+    agree = float(np.mean(i_ref[v_ref] == i_same[v_ref])) * 100.0
+
+    valid_d = (d_ref > 0.5) & np.isfinite(d_ref) & np.isfinite(d_i8)
+    diff_d = np.abs(d_ref[valid_d] - d_i8[valid_d])
+    inl0, R0, t0 = _solve_stereo_pnp(f0_ref, f1_ref, i_ref, dep_ref, K)
+    inl1, R1, t1 = _solve_stereo_pnp(f0_i8, f1_i8, m_e2e['match_indices'][0], dep_i8, K)
+    dt_mm = float(np.linalg.norm(t0 - t1) * 1000.0)
+    dr_deg = float(np.degrees(np.arccos(np.clip((np.trace(R0.T @ R1) - 1.0) / 2.0, -1.0, 1.0))))
+    return cos, rep, agree, float(np.mean(diff_d)), float(np.mean(diff_d > 3.0)) * 100.0, inl0, inl1, dt_mm, dr_deg
+
+
 def run_benchmark(iters=200):
     refs = _ensure_fp16_refs(Path(f'/tmp/tinynav_fp16_ref_{ARCH}'))
     sp_p = Path(os.environ.get('TINYNAV_SUPERPOINT_PLAN', str(MODELS / f'superpoint_fp16_dynamic_{ARCH}.plan')))
@@ -157,7 +217,7 @@ def run_benchmark(iters=200):
     print('| Model | Scene | FP16 p50 / p95 (ms) | INT8 p50 / p95 (ms) | Speedup | Plan (MB) |')
     print('|---|---|---:|---:|---:|---:|')
 
-    acc_lines = []
+    acc_lines, stress_lines = [], []
     for cam in ('realsense', 'looper'):
         left = cv2.imread(str(DATA / cam / 'left.png'), cv2.IMREAD_GRAYSCALE)
         right = cv2.imread(str(DATA / cam / 'right.png'), cv2.IMREAD_GRAYSCALE)
@@ -166,21 +226,16 @@ def run_benchmark(iters=200):
         bf, ff = np.array([[baseline]], np.float32), np.array([[K[0, 0]]], np.float32)
 
         f0_ref, sp0_50, sp0_95 = _time_cuda(sp0, lambda: asyncio.run(sp0.infer(left)), iters=iters)
-        f0_i8, sp1_50, sp1_95 = _time_cuda(sp1, lambda: asyncio.run(sp1.infer(left)), iters=iters)
+        _, sp1_50, sp1_95 = _time_cuda(sp1, lambda: asyncio.run(sp1.infer(left)), iters=iters)
         sp0.infer.cache_clear()
-        sp1.infer.cache_clear()
-        f1_ref, f1_i8 = asyncio.run(sp0.infer(right)), asyncio.run(sp1.infer(right))
-
-        m_ref, lg0_50, lg0_95 = _time_cuda(
+        f1_ref = asyncio.run(sp0.infer(right))
+        _, lg0_50, lg0_95 = _time_cuda(
             lg0, lambda: asyncio.run(lg0.infer(f0_ref['kpts'], f1_ref['kpts'], f0_ref['descps'], f1_ref['descps'], f0_ref['mask'], f1_ref['mask'], sh, sh)), iters=iters)
         lg1.infer.cache_clear()
         _, lg1_50, lg1_95 = _time_cuda(
             lg1, lambda: asyncio.run(lg1.infer(f0_ref['kpts'], f1_ref['kpts'], f0_ref['descps'], f1_ref['descps'], f0_ref['mask'], f1_ref['mask'], sh, sh)), iters=iters)
-        lg1.infer.cache_clear()
-        m_e2e = asyncio.run(lg1.infer(f0_i8['kpts'], f1_i8['kpts'], f0_i8['descps'], f1_i8['descps'], f0_i8['mask'], f1_i8['mask'], sh, sh))
-
-        (d_ref, dep_ref), r0_50, r0_95 = _time_cuda(ret0, lambda: asyncio.run(ret0.infer(left, right, bf, ff)), iters=iters)
-        (d_i8, dep_i8), r1_50, r1_95 = _time_cuda(ret1, lambda: asyncio.run(ret1.infer(left, right, bf, ff)), iters=iters)
+        _, r0_50, r0_95 = _time_cuda(ret0, lambda: asyncio.run(ret0.infer(left, right, bf, ff)), iters=iters)
+        _, r1_50, r1_95 = _time_cuda(ret1, lambda: asyncio.run(ret1.infer(left, right, bf, ff)), iters=iters)
 
         for label, a50, a95, b50, b95, p0, p1 in (
             ('SuperPoint', sp0_50, sp0_95, sp1_50, sp1_95, refs['sp'], sp_p),
@@ -189,35 +244,25 @@ def run_benchmark(iters=200):
         ):
             print(f'| {label} | `{cam}` ({left.shape[0]}x{left.shape[1]}) | {a50:.2f} / {a95:.2f} | {b50:.2f} / {b95:.2f} | {a50 / b50:.2f}x | {p0.stat().st_size / 1e6:.2f} -> {p1.stat().st_size / 1e6:.2f} |')
 
-        mk0, mk1 = f0_ref['mask'].reshape(-1).astype(bool), f0_i8['mask'].reshape(-1).astype(bool)
-        k0, d0 = f0_ref['kpts'][0][mk0], f0_ref['descps'][0][mk0].astype(np.float32)
-        k1, d1 = f0_i8['kpts'][0][mk1], f0_i8['descps'][0][mk1].astype(np.float32)
-        dists, nn = cKDTree(k1).query(k0, k=1)
-        near = dists <= 1.5
-        n0 = d0[near] / np.maximum(np.linalg.norm(d0[near], axis=1, keepdims=True), 1e-8)
-        n1 = d1[nn[near]] / np.maximum(np.linalg.norm(d1[nn[near]], axis=1, keepdims=True), 1e-8)
-        cos = float(np.mean(np.sum(n0 * n1, axis=1)))
-        rep = float(np.mean(dists <= 2.0)) * 100.0
-
-        lg1.infer.cache_clear()
-        m_same = asyncio.run(lg1.infer(f0_ref['kpts'], f1_ref['kpts'], f0_ref['descps'], f1_ref['descps'], f0_ref['mask'], f1_ref['mask'], sh, sh))
-        i_ref, i_same = m_ref['match_indices'][0], m_same['match_indices'][0]
-        v_ref = i_ref != -1
-        agree = float(np.mean(i_ref[v_ref] == i_same[v_ref])) * 100.0
-
-        valid_d = (d_ref > 0.5) & np.isfinite(d_ref) & np.isfinite(d_i8)
-        diff_d = np.abs(d_ref[valid_d] - d_i8[valid_d])
-        inl0, R0, t0 = _solve_stereo_pnp(f0_ref, f1_ref, i_ref, dep_ref, K)
-        inl1, R1, t1 = _solve_stereo_pnp(f0_i8, f1_i8, m_e2e['match_indices'][0], dep_i8, K)
-        dt_mm = float(np.linalg.norm(t0 - t1) * 1000.0)
-        dr_deg = float(np.degrees(np.arccos(np.clip((np.trace(R0.T @ R1) - 1.0) / 2.0, -1.0, 1.0))))
+        cos, rep, agree, mae, bad3, inl0, inl1, dt_mm, dr_deg = _eval_scene_accuracy(
+            sp0, sp1, lg0, lg1, ret0, ret1, left, right, K, baseline)
         acc_lines.append(
-            f'- **`{cam}` ({left.shape[0]}x{left.shape[1]})**: SuperPoint cosine `{cos:.4f}` (`<=2px` `{rep:.1f}%`) · '
-            f'LightGlue match agreement `{agree:.1f}%` · Retinify MAE `{float(np.mean(diff_d)):.2f} px` (`>3px` `{float(np.mean(diff_d > 3.0)) * 100:.2f}%`) · '
+            f'- **`{cam}` ({left.shape[0]}x{left.shape[1]}, held-out SP/LG)**: SuperPoint cosine `{cos:.4f}` (`<=2px` `{rep:.1f}%`) · '
+            f'LightGlue match agreement `{agree:.1f}%` · Retinify MAE `{mae:.2f} px` (`>3px` `{bad3:.2f}%`) · '
             f'End-to-end INT8 stereo PnP inliers `{inl0} -> {inl1}`, pose delta `{dt_mm:.1f} mm` / `{dr_deg:.3f}°`.'
         )
+        for tag, gn in (('0.25x dark', 0.25), ('1.60x glare', 1.60)):
+            l_s = np.clip(left.astype(np.float32) * gn, 0, 255).astype(np.uint8)
+            r_s = np.clip(right.astype(np.float32) * gn, 0, 255).astype(np.uint8)
+            scos, srep, sagree, smae, sbad3, sinl0, sinl1, sdt, sdr = _eval_scene_accuracy(
+                sp0, sp1, lg0, lg1, ret0, ret1, l_s, r_s, K, baseline)
+            stress_lines.append(
+                f'- **`{cam}` `{tag}`**: SP cos `{scos:.4f}` (`<=2px` `{srep:.1f}%`) · LG agree `{sagree:.1f}%` · '
+                f'Retinify MAE `{smae:.2f} px` (`>3px` `{sbad3:.2f}%`) · PnP `{sinl0} -> {sinl1}`, delta `{sdt:.1f} mm` / `{sdr:.3f}°`.'
+            )
 
-    print('\n' + '\n'.join(acc_lines))
+    print('\n#### Out-of-Sample & Nominal Stereo VO Accuracy\n' + '\n'.join(acc_lines))
+    print('\n#### Illumination Stress (`0.25x` Extreme Low-Light & `1.60x` Glare)\n' + '\n'.join(stress_lines))
 
 
 if __name__ == '__main__':

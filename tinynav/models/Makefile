@@ -96,6 +96,7 @@ $(LIGHTGLUE_ENGINE): $(LIGHTGLUE_QDQ_ONNX) Makefile
         --inputIOFormats=fp32:chw,fp32:chw,fp16:chw,fp16:chw,bool:chw,bool:chw,int32:chw,int32:chw,fp32:chw \
         --precisionConstraints=prefer \
         --layerPrecisions="/backbone/self_attn.0/inner_attn/Einsum:fp16","/backbone/self_attn.0/inner_attn_1/Einsum:fp16" \
+        --memPoolSize=workspace:1024 --skipInference \
         --fp16 --int8
 else
 $(LIGHTGLUE_ENGINE): $(LIGHTGLUE_ONNX) Makefile
@@ -115,7 +116,7 @@ $(RETINIFY_CALIB): $(RETINIFY_ONNX) calibrate_int8.py
 	$(PYTHON) calibrate_int8.py retinify $< $@
 
 # SuperPoint: one plan, dynamic (RealSense 240x424 + Looper 320x272).
-# Keep final detector/descriptor heads (Conv_30, Conv_435) in FP16 under INT8 quantization.
+# Keep input stem (Conv_9) and final detector/descriptor heads (Conv_30, Conv_435) in FP16 under INT8 quantization.
 ifeq ($(SUPERPOINT_PRECISION),int8)
 $(SUPERPOINT_ENGINE): $(SUPERPOINT_ONNX) $(SUPERPOINT_CALIB) Makefile
 	$(TRTEXEC) --onnx=$< --saveEngine=$@ --calib=$(SUPERPOINT_CALIB) \
@@ -124,7 +125,8 @@ $(SUPERPOINT_ENGINE): $(SUPERPOINT_ONNX) $(SUPERPOINT_CALIB) Makefile
         --optShapes=image:1x1x320x424,keypoint_threshold:1x1 \
         --maxShapes=image:1x1x320x424,keypoint_threshold:1x1 \
         --precisionConstraints=prefer \
-        --layerPrecisions=Conv_30:fp16,Conv_435:fp16 \
+        --layerPrecisions=Conv_9:fp16,Conv_30:fp16,Conv_435:fp16 \
+        --memPoolSize=workspace:512 --skipInference \
         --fp16 --int8
 else
 $(SUPERPOINT_ENGINE): $(SUPERPOINT_ONNX) Makefile
@@ -147,6 +149,7 @@ $(RETINIFY_ENGINE): $(RETINIFY_ONNX) $(RETINIFY_CALIB) Makefile
         --maxShapes=left:1x640x848x1,right:1x640x848x1 \
         --precisionConstraints=prefer \
         --layerPrecisions='$(RETINIFY_OUT_FP16)' \
+        --memPoolSize=workspace:1024 --skipInference \
         --fp16 --int8
 else
 $(RETINIFY_ENGINE): $(RETINIFY_ONNX) Makefile
