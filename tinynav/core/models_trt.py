@@ -102,17 +102,18 @@ class TRTBase:
 
 
     def capture_graph(self):
-        # Ensure dynamic input shapes are specified before first execution.
+        # Ensure dynamic input shapes and bindings are finalized before stream capture.
         for i in range(self.engine.num_io_tensors):
             name = self.engine.get_tensor_name(i)
             if self.engine.get_tensor_mode(name) == trt.TensorIOMode.INPUT:
                 shape = self._get_static_shape(name)
                 self.context.set_input_shape(name, shape)
+            self.context.set_tensor_address(name, self.bindings[i])
+
+        self.context.execute_async_v3(stream_handle=self.stream)
+        cudart.cudaStreamSynchronize(self.stream)
 
         cudart.cudaStreamBeginCapture(self.stream, cudart.cudaStreamCaptureMode.cudaStreamCaptureModeGlobal)
-
-        for i in range(self.engine.num_io_tensors):
-            self.context.set_tensor_address(self.engine.get_tensor_name(i), self.bindings[i])
         self.context.execute_async_v3(stream_handle=self.stream)
 
         _, graph = cudart.cudaStreamEndCapture(self.stream)

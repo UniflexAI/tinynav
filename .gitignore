@@ -8,6 +8,8 @@ __pycache__/
 
 # tensorrt engine
 *.plan
+*.calib
+lightglue_int8_qdq_*.onnx
 
 # Distribution / packaging
 .Python
