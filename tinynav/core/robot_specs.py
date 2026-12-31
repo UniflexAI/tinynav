@@ -162,7 +162,7 @@ class RobotConfig:
 
     @property
     def arrival_radius(self):
-        """Radius of the two arrival circles (arrival_distance): two half-widths."""
+        """Radius of the nav node's arrival circles: two half-widths."""
         return 2.0 * self.half_width
 
     @property
@@ -178,13 +178,11 @@ class RobotConfig:
         return 1.5 * self.half_width
 
     def arrival_distance(self, T_camera, target_xy):
-        """XY distance from `target_xy` to the nearer of the two arrival circle
-        centres, the camera and the control centre, for a camera pose."""
-        camera = T_camera[:3, 3]
-        control = camera - T_camera[:3, :3] @ self.cam_offset_3d
-        target = np.asarray(target_xy, dtype=float)[:2]
-        return min(float(np.linalg.norm(camera[:2] - target)),
-                   float(np.linalg.norm(control[:2] - target)))
+        """XY distance from `target_xy` to the control centre, for a camera pose: the
+        planner's arrival. Not the camera's: it is ahead of the body, and would stop the
+        body that far short of a target."""
+        control = T_camera[:3, 3] - T_camera[:3, :3] @ self.cam_offset_3d
+        return float(np.linalg.norm(control[:2] - np.asarray(target_xy, dtype=float)[:2]))
 
 
 # Where the numbers below come from (checked 2026-11-12; all distances from the root

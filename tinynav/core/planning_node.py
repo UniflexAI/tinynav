@@ -1118,7 +1118,8 @@ def score_trajectories_by_ESDF(trajectories, ESDF_map, path_dist_map, remaining_
     which share ESDF_map's shape, origin and resolution. The route and the target are
     where the camera went at the capture, so it is the camera (`cam_*`, the body offset of
     camera_to_robot_center) that is measured against them, and the way the body travels
-    (`travel` off the way it points) that is compared with theirs.
+    (`travel` off the way it points) that is compared with theirs. Arrival is the
+    control centre's (RobotConfig.arrival_distance).
     :return: per trajectory, the obstacle score (inf on collision), the step index of the
              minimum clearance, the worst (max) distance from the route over the whole
              trajectory, the route arc length still ahead of its end, and how far its end
@@ -1126,8 +1127,8 @@ def score_trajectories_by_ESDF(trajectories, ESDF_map, path_dist_map, remaining_
              then for the time cost: when map_node's arrival would fire (inf if it does
              not), and at the end the distance from the route, the way it travels off the
              bearing to the target, and the xy distance to it. Arrival is the target inside
-             `arrive_m` of the camera or of the control centre, where the route has run
-             out, for `arrive_ticks` samples `tick_steps` apart. Last, the clearance at
+             `arrive_m` of the control centre, where the route has run out, for
+             `arrive_ticks` samples `tick_steps` apart. Last, the clearance at
              each pose, (n_rows, n_poses), inf at one that is held and at those after the
              row's first collision, which are not looked at.
     """
@@ -1189,8 +1190,7 @@ def score_trajectories_by_ESDF(trajectories, ESDF_map, path_dist_map, remaining_
                 if start_remaining < 1e3:
                     rem = max(rem, start_remaining - traveled_arc)
                 r2 = arrive_m * arrive_m
-                if (((cam_wx - target_x) ** 2 + (cam_wy - target_y) ** 2 < r2
-                     or (x_world - target_x) ** 2 + (y_world - target_y) ** 2 < r2)
+                if ((x_world - target_x) ** 2 + (y_world - target_y) ** 2 < r2
                         and (not has_route or rem <= band)):
                     inside_n += 1
                     if inside_n >= arrive_ticks:
@@ -2566,7 +2566,7 @@ class PlanningNode(Node):
                 row = self.last_param if self._turn_heading is None else (self._vx_min, 0.0)
                 carry = carried_row(params, is_turn | along, row[0], row[1])
 
-        # map_node's arrival circles, from the camera pose. No progress is decided before
+        # The arrival circle round the control centre. No progress is decided before
         # scoring: a back-off the way the robot came, or a push, is one more row,
         # checked like the rest.
         here_arrived = (ROBOT_CONFIG.arrival_distance(T, target) < ARRIVE_M

@@ -1231,9 +1231,8 @@ def test_footprint_cells_cover_the_body_along_its_heading():
 
 def test_the_time_cost_arrives_on_the_tick_map_node_does():
     """Closing on a target, the scorer's arrival lands on the first sample whose
-    camera pose is inside map_node's circles (RobotConfig.arrival_distance) at ARRIVE_M: nose
-    first, where the camera's circle leads, and tail first, where the control
-    centre's does."""
+    camera pose is inside the arrival circle (RobotConfig.arrival_distance) at ARRIVE_M,
+    nose first and tail first."""
     origin, resolution, dt = np.array([0.0, 0.0]), 0.1, 0.1
     zeros = np.zeros((50, 50))
     target = np.array([3.0, 2.5])
