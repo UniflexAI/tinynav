@@ -1,5 +1,5 @@
 import numpy as np
-from numba import njit
+from numba import njit, prange
 from scipy.spatial.transform import Rotation as R
 from geometry_msgs.msg import PoseStamped, TransformStamped
 from nav_msgs.msg import Odometry
@@ -310,3 +310,60 @@ def uf_all_sets_list(uf, min_component_size=1):
         if part.size >= int(min_component_size):
             out.append(np.sort(part).tolist())
     return out
+
+
+_EDT_FAR = np.float32(1e20)
+
+
+@njit(cache=True)
+def _edt_line(f, n, d, v, z):
+    """Squared distance transform of one line (Felzenszwalb & Huttenlocher): f is 0 at seeds, _EDT_FAR elsewhere
+    on the first pass, the previous pass's squared distances after it."""
+    k = 0
+    v[0] = 0
+    z[0] = -1e30
+    z[1] = 1e30
+    for q in range(1, n):
+        while True:
+            s = ((f[q] + q * q) - (f[v[k]] + v[k] * v[k])) / (2.0 * q - 2.0 * v[k])
+            if s > z[k]:
+                break
+            k -= 1
+        k += 1
+        v[k] = q
+        z[k] = s
+        z[k + 1] = 1e30
+    k = 0
+    for q in range(n):
+        while z[k + 1] < q:
+            k += 1
+        d[q] = (q - v[k]) * (q - v[k]) + f[v[k]]
+
+
+@njit(parallel=True, cache=True)
+def _edt_pass(g):
+    """The 1-D EDT of every line along axis 0, in place; other axes go through a transposed view."""
+    n, m0, m1 = g.shape
+    for i in prange(m0):
+        f = np.empty(n, np.float64)
+        d = np.empty(n, np.float64)
+        v = np.empty(n, np.int64)
+        z = np.empty(n + 1, np.float64)
+        for j in range(m1):
+            for q in range(n):
+                f[q] = g[q, i, j]
+            _edt_line(f, n, d, v, z)
+            for q in range(n):
+                g[q, i, j] = d[q]
+
+
+def seed_distance_grid(seed_indices: np.ndarray, shape, resolution: float) -> np.ndarray:
+    """float32 metres from each voxel centre to the nearest seed voxel centre: a separable EDT
+    (Felzenszwalb & Huttenlocher), linear in the voxels, in place in the result's 4 bytes per voxel."""
+    g = np.full(shape, _EDT_FAR, dtype=np.float32)
+    g[seed_indices[:, 0], seed_indices[:, 1], seed_indices[:, 2]] = 0.0
+    for view in (g.transpose(2, 0, 1), g.transpose(1, 0, 2), g):
+        _edt_pass(view)
+    np.sqrt(g, out=g)
+    g *= np.float32(resolution)
+    return g
