@@ -132,15 +132,18 @@ else
 $(SUPERPOINT_ENGINE): $(SUPERPOINT_ONNX) Makefile
 	$(TRTEXEC) --onnx=$< --saveEngine=$@ \
         --outputIOFormats=fp32:chw,fp32:chw,fp16:chw,bool:chw \
-        --minShapes=image:1x1x240x272 \
-        --optShapes=image:1x1x320x424 \
-        --maxShapes=image:1x1x320x424 \
+        --minShapes=image:1x1x240x272,keypoint_threshold:1x1 \
+        --optShapes=image:1x1x320x424,keypoint_threshold:1x1 \
+        --maxShapes=image:1x1x320x424,keypoint_threshold:1x1 \
         --fp16
 endif
 
 # Retinify: one plan, one profile; min/max shapes cover RealSense (480x848) and Looper (640x544).
-# Keep final continuous disparity output convolutions in FP16 under INT8 quantization.
-RETINIFY_OUT_FP16 := RETINIFY/model/disparity_refinement/conv_out/Conv:fp16,RETINIFYfilter_/Conv:fp16,RETINIFYfilter_/Conv_1:fp16,RETINIFYfilter_/Conv_2:fp16
+# Keep pre-softmax cost-volume aggregation (13 Convs) and final disparity output convolutions in FP16:
+# INT8 noise in pre-softmax cost logits skews soft-argmin expectation (-0.97 px bias / +14.7% near-field VO scale drift);
+# pinning the full cost-volume module eliminates both bias and mid-block INT8<->FP16 reformat overhead.
+RETINIFY_COSTVOL_FP16 := RETINIFY/model/process_cost_volume/block3d/conv1/Conv:fp16,RETINIFY/model/process_cost_volume/block3d/conv2/Conv:fp16,RETINIFY/model/process_cost_volume/block2d_1/conv1/Conv:fp16,RETINIFY/model/process_cost_volume/block2d_1/conv2/Conv:fp16,RETINIFY/model/process_cost_volume/block2d_2/conv_shortcut/Conv:fp16,RETINIFY/model/process_cost_volume/block2d_2/conv1/Conv:fp16,RETINIFY/model/process_cost_volume/block2d_2/conv2/Conv:fp16,RETINIFY/model/process_cost_volume/block2d_3/conv_shortcut/Conv:fp16,RETINIFY/model/process_cost_volume/block2d_3/conv1/Conv:fp16,RETINIFY/model/process_cost_volume/block2d_3/conv2/Conv:fp16,RETINIFY/model/process_cost_volume/block2d_4/conv1/Conv:fp16,RETINIFY/model/process_cost_volume/block2d_4/conv2/Conv:fp16,RETINIFY/model/process_cost_volume/conv_out/Conv:fp16
+RETINIFY_OUT_FP16 := $(RETINIFY_COSTVOL_FP16),RETINIFY/model/disparity_refinement/conv_out/Conv:fp16,RETINIFYfilter_/Conv:fp16,RETINIFYfilter_/Conv_1:fp16,RETINIFYfilter_/Conv_2:fp16
 ifeq ($(RETINIFY_PRECISION),int8)
 $(RETINIFY_ENGINE): $(RETINIFY_ONNX) $(RETINIFY_CALIB) Makefile
 	$(TRTEXEC) --onnx=$< --saveEngine=$@ --calib=$(RETINIFY_CALIB) \

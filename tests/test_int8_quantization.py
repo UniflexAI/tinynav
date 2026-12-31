@@ -45,10 +45,41 @@ def _backproject_matches(kpts_prev, kpts_curr, depth, K):
 def _solve_stereo_pnp(f0, f1, match_idx, depth, K):
     valid = np.where(match_idx != -1)[0].astype(np.int32)
     pts3d, pts2d = _backproject_matches(f1['kpts'][0][match_idx[valid]], f0['kpts'][0][valid], depth, K)
+    if len(pts3d) < 4:
+        return 0, np.eye(3), np.zeros(3)
     cv2.setRNGSeed(42)
     ok, rvec, tvec, inliers = cv2.solvePnPRansac(pts3d, pts2d, K, None)
-    assert ok and inliers is not None
+    if not ok or inliers is None:
+        return 0, np.eye(3), np.zeros(3)
     return len(inliers), cv2.Rodrigues(rvec)[0], tvec.reshape(3)
+
+
+def _eval_forward_vo_scale(kpts, depth_ref, depth_i8, K, step_m=0.50):
+    """Simulate a forward step_m camera motion and measure near-field (0.5-2m) PnP scale drift (%)."""
+    if len(kpts) == 0:
+        return float('nan')
+    u = np.clip(kpts[:, 0].astype(np.int32), 0, depth_ref.shape[1] - 1)
+    v = np.clip(kpts[:, 1].astype(np.int32), 0, depth_ref.shape[0] - 1)
+    zf, zi = depth_ref[v, u], depth_i8[v, u]
+    ok = (zf > 0.5) & (zf < 2.0) & (zi > 0.5) & (zi < 10.0)
+    if int(np.sum(ok)) < 4:
+        return float('nan')
+    kp, zf, zi = kpts[ok], zf[ok], zi[ok]
+    xf = np.stack([(kp[:, 0] - K[0, 2]) * zf / K[0, 0], (kp[:, 1] - K[1, 2]) * zf / K[1, 1], zf], axis=1)
+    xi = np.stack([(kp[:, 0] - K[0, 2]) * zi / K[0, 0], (kp[:, 1] - K[1, 2]) * zi / K[1, 1], zi], axis=1)
+    pc = xf - np.array([[0.0, 0.0, step_m]], dtype=np.float32)
+    uv = np.stack([K[0, 0] * pc[:, 0] / pc[:, 2] + K[0, 2], K[1, 1] * pc[:, 1] / pc[:, 2] + K[1, 2]], axis=1)
+    m = (pc[:, 2] > 0.2) & (uv[:, 0] >= 0) & (uv[:, 0] < depth_ref.shape[1]) & (uv[:, 1] >= 0) & (uv[:, 1] < depth_ref.shape[0])
+    if int(np.sum(m)) < 4:
+        return float('nan')
+    cv2.setRNGSeed(42)
+    ok_p, _, tvec, inl = cv2.solvePnPRansac(
+        xi[m].astype(np.float32), uv[m].astype(np.float32), K, None,
+        reprojectionError=2.0, confidence=0.999, flags=cv2.SOLVEPNP_EPNP,
+    )
+    if not ok_p or inl is None:
+        return float('nan')
+    return float(((-tvec.reshape(3)[2]) / step_m - 1.0) * 100.0)
 
 
 def test_superpoint_calibration_cache(tmp_path=None):
@@ -71,6 +102,8 @@ def test_int8_stereo_pipeline():
     sp = SuperPointTRT(os.environ.get('TINYNAV_SUPERPOINT_PLAN', str(MODELS / f'superpoint_fp16_dynamic_{ARCH}.plan')))
     lg = LightGlueTRT(os.environ.get('TINYNAV_LIGHTGLUE_PLAN', str(MODELS / f'lightglue_fp16_{ARCH}.plan')))
     ret = RetinifyTRT(os.environ.get('TINYNAV_RETINIFY_PLAN', str(MODELS / f'retinify_0_1_5_dynamic_{ARCH}.plan')))
+    ret_fp16_p = Path(os.environ.get('TINYNAV_RETINIFY_FP16_PLAN', str(Path(f'/tmp/tinynav_fp16_ref_{ARCH}') / f'ret_fp16_{ARCH}.plan')))
+    ret_fp16 = RetinifyTRT(str(ret_fp16_p)) if ret_fp16_p.is_file() else None
 
     for cam in ('looper', 'realsense'):
         l_raw = cv2.imread(str(DATA / cam / 'left.png'), cv2.IMREAD_GRAYSCALE)
@@ -94,6 +127,11 @@ def test_int8_stereo_pipeline():
             disp, depth = asyncio.run(ret.infer(left, right, bf, ff))
             assert disp.shape == left.shape and np.isfinite(disp).all() and np.isfinite(depth).all()
             assert int(np.sum((depth > 0.1) & (depth < 20.0))) > left.size // 4
+            if ret_fp16 is not None and gain == 1.0:
+                d_ref, _ = asyncio.run(ret_fp16.infer(left, right, bf, ff))
+                valid_d = (d_ref > 0.5) & np.isfinite(d_ref) & np.isfinite(disp)
+                med_dd = float(np.median(disp[valid_d] - d_ref[valid_d]))
+                assert abs(med_dd) < 0.25, f'{cam} signed disparity bias {med_dd:+.3f} px exceeds 0.25 px'
             inliers, _, _ = _solve_stereo_pnp(f0, f1, m['match_indices'][0], depth, K)
             assert inliers >= min_inliers
 
@@ -181,24 +219,37 @@ def _eval_scene_accuracy(sp0, sp1, lg0, lg1, ret0, ret1, left, right, K, baselin
     mk0, mk1 = f0_ref['mask'].reshape(-1).astype(bool), f0_i8['mask'].reshape(-1).astype(bool)
     k0, d0 = f0_ref['kpts'][0][mk0], f0_ref['descps'][0][mk0].astype(np.float32)
     k1, d1 = f0_i8['kpts'][0][mk1], f0_i8['descps'][0][mk1].astype(np.float32)
-    dists, nn = cKDTree(k1).query(k0, k=1)
-    near = dists <= 1.5
-    n0 = d0[near] / np.maximum(np.linalg.norm(d0[near], axis=1, keepdims=True), 1e-8)
-    n1 = d1[nn[near]] / np.maximum(np.linalg.norm(d1[nn[near]], axis=1, keepdims=True), 1e-8)
-    cos = float(np.mean(np.sum(n0 * n1, axis=1)))
-    rep = float(np.mean(dists <= 2.0)) * 100.0
+    if len(k0) and len(k1):
+        dists, nn = cKDTree(k1).query(k0, k=1)
+        near = dists <= 1.5
+        if np.any(near):
+            n0 = d0[near] / np.maximum(np.linalg.norm(d0[near], axis=1, keepdims=True), 1e-8)
+            n1 = d1[nn[near]] / np.maximum(np.linalg.norm(d1[nn[near]], axis=1, keepdims=True), 1e-8)
+            cos = float(np.mean(np.sum(n0 * n1, axis=1)))
+        else:
+            cos = 0.0
+        rep = float(np.mean(dists <= 2.0)) * 100.0
+    else:
+        cos, rep = 0.0, 0.0
 
     i_ref, i_same = m_ref['match_indices'][0], m_same['match_indices'][0]
     v_ref = i_ref != -1
-    agree = float(np.mean(i_ref[v_ref] == i_same[v_ref])) * 100.0
+    agree = float(np.mean(i_ref[v_ref] == i_same[v_ref])) * 100.0 if np.any(v_ref) else 100.0
 
     valid_d = (d_ref > 0.5) & np.isfinite(d_ref) & np.isfinite(d_i8)
-    diff_d = np.abs(d_ref[valid_d] - d_i8[valid_d])
+    if np.any(valid_d):
+        signed_d = d_i8[valid_d] - d_ref[valid_d]
+        med_dd = float(np.median(signed_d))
+        mae = float(np.mean(np.abs(signed_d)))
+        bad3 = float(np.mean(np.abs(signed_d) > 3.0)) * 100.0
+    else:
+        med_dd, mae, bad3 = 0.0, 0.0, 0.0
+    fwd_scale = _eval_forward_vo_scale(k0, dep_ref, dep_i8, K)
     inl0, R0, t0 = _solve_stereo_pnp(f0_ref, f1_ref, i_ref, dep_ref, K)
     inl1, R1, t1 = _solve_stereo_pnp(f0_i8, f1_i8, m_e2e['match_indices'][0], dep_i8, K)
     dt_mm = float(np.linalg.norm(t0 - t1) * 1000.0)
     dr_deg = float(np.degrees(np.arccos(np.clip((np.trace(R0.T @ R1) - 1.0) / 2.0, -1.0, 1.0))))
-    return cos, rep, agree, float(np.mean(diff_d)), float(np.mean(diff_d > 3.0)) * 100.0, inl0, inl1, dt_mm, dr_deg
+    return cos, rep, agree, mae, bad3, med_dd, fwd_scale, inl0, inl1, dt_mm, dr_deg
 
 
 def run_benchmark(iters=200):
@@ -244,21 +295,23 @@ def run_benchmark(iters=200):
         ):
             print(f'| {label} | `{cam}` ({left.shape[0]}x{left.shape[1]}) | {a50:.2f} / {a95:.2f} | {b50:.2f} / {b95:.2f} | {a50 / b50:.2f}x | {p0.stat().st_size / 1e6:.2f} -> {p1.stat().st_size / 1e6:.2f} |')
 
-        cos, rep, agree, mae, bad3, inl0, inl1, dt_mm, dr_deg = _eval_scene_accuracy(
+        cos, rep, agree, mae, bad3, med_dd, fwd_scale, inl0, inl1, dt_mm, dr_deg = _eval_scene_accuracy(
             sp0, sp1, lg0, lg1, ret0, ret1, left, right, K, baseline)
         acc_lines.append(
             f'- **`{cam}` ({left.shape[0]}x{left.shape[1]}, held-out SP/LG)**: SuperPoint cosine `{cos:.4f}` (`<=2px` `{rep:.1f}%`) · '
-            f'LightGlue match agreement `{agree:.1f}%` · Retinify MAE `{mae:.2f} px` (`>3px` `{bad3:.2f}%`) · '
+            f'LightGlue match agreement `{agree:.1f}%` · Retinify MAE `{mae:.2f} px` (`>3px` `{bad3:.2f}%`, '
+            f'med `Δd {med_dd:+.3f} px`, fwd 0.5m `Δscale {fwd_scale:+.2f}%`) · '
             f'End-to-end INT8 stereo PnP inliers `{inl0} -> {inl1}`, pose delta `{dt_mm:.1f} mm` / `{dr_deg:.3f}°`.'
         )
         for tag, gn in (('0.25x dark', 0.25), ('1.60x glare', 1.60)):
             l_s = np.clip(left.astype(np.float32) * gn, 0, 255).astype(np.uint8)
             r_s = np.clip(right.astype(np.float32) * gn, 0, 255).astype(np.uint8)
-            scos, srep, sagree, smae, sbad3, sinl0, sinl1, sdt, sdr = _eval_scene_accuracy(
+            scos, srep, sagree, smae, sbad3, smed, sfwd, sinl0, sinl1, sdt, sdr = _eval_scene_accuracy(
                 sp0, sp1, lg0, lg1, ret0, ret1, l_s, r_s, K, baseline)
             stress_lines.append(
                 f'- **`{cam}` `{tag}`**: SP cos `{scos:.4f}` (`<=2px` `{srep:.1f}%`) · LG agree `{sagree:.1f}%` · '
-                f'Retinify MAE `{smae:.2f} px` (`>3px` `{sbad3:.2f}%`) · PnP `{sinl0} -> {sinl1}`, delta `{sdt:.1f} mm` / `{sdr:.3f}°`.'
+                f'Retinify MAE `{smae:.2f} px` (`>3px` `{sbad3:.2f}%`, med `Δd {smed:+.3f} px`, fwd 0.5m `Δscale {sfwd:+.2f}%`) · '
+                f'PnP `{sinl0} -> {sinl1}`, delta `{sdt:.1f} mm` / `{sdr:.3f}°`.'
             )
 
     print('\n#### Out-of-Sample & Nominal Stereo VO Accuracy\n' + '\n'.join(acc_lines))

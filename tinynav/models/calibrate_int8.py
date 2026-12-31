@@ -23,7 +23,6 @@ MONO_CALIB_FILES = (
     '000000_crop_gray.png', '000001_crop_gray.png',
 )
 STEREO_CALIB_CAMS = ('looper', 'realsense')
-LIGHTGLUE_FP16_HEADS = frozenset({'MatMul_2448', 'MatMul_2450'})
 TRT_LOGGER = trt.Logger(trt.Logger.WARNING)
 
 
@@ -102,19 +101,24 @@ def _run_trt_batches(serialized_engine, feeds, out_names):
         for feed in feeds:
             for k, v in feed.items():
                 arr, ptr = bufs[k]
-                if arr.shape != v.shape:
-                    ctx.set_input_shape(k, v.shape)
-                    arr = np.ascontiguousarray(v.astype(arr.dtype))
-                else:
-                    np.copyto(arr, v.astype(arr.dtype))
-                checked(cu.cudaMemcpy(ptr, arr.ctypes.data, arr.nbytes, cu.cudaMemcpyKind.cudaMemcpyHostToDevice))
+                src = np.ascontiguousarray(v.astype(arr.dtype))
+                if src.nbytes > arr.nbytes:
+                    raise ValueError(f'Input {k} ({src.nbytes} B) exceeds allocated buffer ({arr.nbytes} B)')
+                if tuple(int(d) for d in ctx.get_tensor_shape(k)) != src.shape:
+                    ctx.set_input_shape(k, src.shape)
+                checked(cu.cudaMemcpy(ptr, src.ctypes.data, src.nbytes, cu.cudaMemcpyKind.cudaMemcpyHostToDevice))
             ctx.execute_async_v3(stream_handle=stream)
             checked(cu.cudaStreamSynchronize(stream))
             snap = {}
             for nm in out_names:
                 arr, ptr = bufs[nm]
-                checked(cu.cudaMemcpy(arr.ctypes.data, ptr, arr.nbytes, cu.cudaMemcpyKind.cudaMemcpyDeviceToHost))
-                snap[nm] = arr.copy()
+                out_sh = tuple(int(d) for d in ctx.get_tensor_shape(nm))
+                numel = int(np.prod(out_sh))
+                nbytes = numel * arr.dtype.itemsize
+                if nbytes > arr.nbytes:
+                    raise ValueError(f'Output {nm} ({nbytes} B) exceeds allocated buffer ({arr.nbytes} B)')
+                checked(cu.cudaMemcpy(arr.ctypes.data, ptr, nbytes, cu.cudaMemcpyKind.cudaMemcpyDeviceToHost))
+                snap[nm] = arr.reshape(-1)[:numel].reshape(out_sh).copy()
             outputs.append(snap)
         return outputs
     finally:
@@ -145,9 +149,45 @@ def _optimize_act_scale_mse(X, weight_list, rng):
     return np.float32(best_s)
 
 
-def build_lightglue_qdq(onnx_path, out_onnx_path, data_dir=DATA_DIR):
-    """Insert explicit QDQ around LightGlue's 90 backbone linear MatMuls via valid-token-masked output-MSE scales."""
-    onnx_path, out_onnx_path, data_dir = Path(onnx_path), Path(out_onnx_path), Path(data_dir)
+def _find_lightglue_fp16_heads(model, inits):
+    """Topologically locate LightGlue's 2 terminal similarity projection MatMuls (MatMul -> Add -> Div -> Einsum)."""
+    cons = {}
+    for nd in model.graph.node:
+        for inp in nd.input:
+            cons.setdefault(inp, []).append(nd)
+    heads = {
+        n.name for n in model.graph.node
+        if n.op_type == 'MatMul' and n.input[1] in inits and inits[n.input[1]].ndim == 2
+        and any(
+            a.op_type == 'Add' and any(
+                d.op_type == 'Div' and any(e.op_type == 'Einsum' for e in cons.get(d.output[0], []))
+                for d in cons.get(a.output[0], [])
+            )
+            for a in cons.get(n.output[0], [])
+        )
+    }
+    if len(heads) != 2:
+        raise RuntimeError(f'Expected 2 LightGlue terminal similarity MatMul heads, found {sorted(heads)}')
+    return frozenset(heads)
+
+
+def _verify_superpoint_fp16_layers(onnx_path):
+    """Fail fast if SuperPoint stem/detector/descriptor Conv topology no longer matches Makefile FP16 pins."""
+    model = onnx.load(str(onnx_path))
+    inits = {i.name: numpy_helper.to_array(i) for i in model.graph.initializer}
+    cons = {}
+    for nd in model.graph.node:
+        for inp in nd.input:
+            cons.setdefault(inp, []).append(nd)
+    stems = [n.name for n in model.graph.node if n.op_type == 'Conv' and n.input[1] in inits and inits[n.input[1]].shape[1] == 1]
+    dets = [n.name for n in model.graph.node if n.op_type == 'Conv' and any(c.op_type == 'Softmax' for c in cons.get(n.output[0], []))]
+    descs = [n.name for n in model.graph.node if n.op_type == 'Conv' and any(c.op_type in ('ReduceL2', 'Div') for c in cons.get(n.output[0], []))]
+    if stems != ['Conv_9'] or dets != ['Conv_30'] or descs != ['Conv_435']:
+        raise RuntimeError(f'SuperPoint FP16 pin mismatch: stem={stems}, det={dets}, desc={descs}')
+
+
+def _extract_heldout_features(sp_onnx, data_dir):
+    """Extract held-out monocular SuperPoint features for LightGlue activation calibration."""
     mono = [cv2.imread(str(data_dir / rel), cv2.IMREAD_GRAYSCALE) for rel in MONO_CALIB_FILES]
     if any(im is None for im in mono):
         raise FileNotFoundError(f'Missing monocular calibration images under {data_dir}')
@@ -165,7 +205,6 @@ def build_lightglue_qdq(onnx_path, out_onnx_path, data_dir=DATA_DIR):
             ))
         pair_imgs.append((cv2.flip(a, 1), cv2.flip(b, 1)))
 
-    sp_onnx = onnx_path.with_name('superpoint_fp16_dynamic.onnx')
     builder = trt.Builder(TRT_LOGGER)
     sp_net = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.EXPLICIT_BATCH))
     sp_parser = trt.OnnxParser(sp_net, TRT_LOGGER)
@@ -185,7 +224,7 @@ def build_lightglue_qdq(onnx_path, out_onnx_path, data_dir=DATA_DIR):
     flat_imgs = [im for pr in pair_imgs for im in pr]
     sp_feeds = [{'image': cv2.resize(im, (424, 320))[None, None], 'keypoint_threshold': thr} for im in flat_imgs]
     sp_outs = _run_trt_batches(sp_bytes, sp_feeds, ('kpts', 'descps', 'mask'))
-    del sp_bytes, sp_net, sp_parser, sp_cfg, prof
+    del sp_bytes, sp_net, sp_parser, sp_cfg, prof, builder
     gc.collect()
 
     feats = []
@@ -195,34 +234,102 @@ def build_lightglue_qdq(onnx_path, out_onnx_path, data_dir=DATA_DIR):
         k[0, :, 1] = (k[0, :, 1] + 0.5) * (im.shape[0] / 320.0) - 0.5
         feats.append((k, o['descps'].astype(np.float32), o['mask'][:, :, None].astype(bool),
                       np.array([[im.shape[1], im.shape[0]]], dtype=np.int32)))
+    return feats
 
-    model = onnx.load(str(onnx_path))
-    inits = {i.name: numpy_helper.to_array(i) for i in model.graph.initializer}
-    an_to_ws = {}
-    for n in model.graph.node:
-        if (n.op_type == 'MatMul' and n.name not in LIGHTGLUE_FP16_HEADS
-                and n.input[1] in inits and n.input[0] not in inits
-                and inits[n.input[1]].ndim == 2 and min(inits[n.input[1]].shape) >= 256):
-            an_to_ws.setdefault(n.input[0], []).append(inits[n.input[1]].astype(np.float32))
-    act_names = sorted(an_to_ws.keys())
 
-    lg_net = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.EXPLICIT_BATCH))
-    lg_parser = trt.OnnxParser(lg_net, TRT_LOGGER)
-    if not lg_parser.parse_from_file(str(onnx_path)):
-        raise RuntimeError([str(lg_parser.get_error(i)) for i in range(lg_parser.num_errors)])
-    marked = {lg_net.get_output(i).name for i in range(lg_net.num_outputs)}
-    for li in range(lg_net.num_layers):
-        lyr = lg_net.get_layer(li)
+def _collect_trt_activations(onnx_path, act_names, feeds):
+    """Build a temporary FP16 TRT engine exposing act_names and collect runtime tensors."""
+    builder = trt.Builder(TRT_LOGGER)
+    net = builder.create_network(1 << int(trt.NetworkDefinitionCreationFlag.EXPLICIT_BATCH))
+    parser = trt.OnnxParser(net, TRT_LOGGER)
+    if not parser.parse_from_file(str(onnx_path)):
+        raise RuntimeError([str(parser.get_error(i)) for i in range(parser.num_errors)])
+    marked = {net.get_output(i).name for i in range(net.num_outputs)}
+    for li in range(net.num_layers):
+        lyr = net.get_layer(li)
         for oi in range(lyr.num_outputs):
             t = lyr.get_output(oi)
             if t is not None and t.name in act_names and t.name not in marked:
-                lg_net.mark_output(t)
+                net.mark_output(t)
                 marked.add(t.name)
-    lg_cfg = builder.create_builder_config()
-    lg_cfg.builder_optimization_level = 0
-    lg_cfg.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 1 << 29)
-    lg_cfg.set_flag(trt.BuilderFlag.FP16)
-    lg_bytes = builder.build_serialized_network(lg_net, lg_cfg)
+    cfg = builder.create_builder_config()
+    cfg.builder_optimization_level = 0
+    cfg.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, 1 << 29)
+    cfg.set_flag(trt.BuilderFlag.FP16)
+    engine_bytes = builder.build_serialized_network(net, cfg)
+    snaps = _run_trt_batches(engine_bytes, feeds, act_names)
+    del engine_bytes, net, parser, cfg, builder
+    gc.collect()
+    return snaps
+
+
+def _trace_token_branch_masks(model):
+    """Propagate image-0 / image-1 input branch ancestry across ONNX graph tensors."""
+    anc = {'kpts0': {0}, 'desc0': {0}, 'mask0': {0}, 'kpts1': {1}, 'desc1': {1}, 'mask1': {1}}
+    for nd in model.graph.node:
+        tags = set().union(*(anc.get(x, set()) for x in nd.input))
+        for y in nd.output:
+            anc[y] = tags
+    return anc
+
+
+def inject_onnx_linear_qdq(model, target_matmuls, act_scales):
+    """Model-agnostic explicit INT8 QDQ injection for selected MatMul(act, const_weight) nodes."""
+    inits = {i.name: numpy_helper.to_array(i) for i in model.graph.initializer}
+    new_nodes, inserted_act_dq, q_idx = [], {}, 0
+    for n in model.graph.node:
+        if n.name in target_matmuls:
+            an, wn = n.input[0], n.input[1]
+            w = inits[wn].astype(np.float32)
+            safe_an, safe_wn = an.replace(':', '_'), wn.replace(':', '_')
+            if an not in inserted_act_dq:
+                asz, azp, qo, dqo = f'qdq_{safe_an}_s', f'qdq_{safe_an}_zp', f'qdq_{safe_an}_i8', f'qdq_{safe_an}_dq'
+                model.graph.initializer.extend([
+                    numpy_helper.from_array(np.array(act_scales[an], dtype=np.float32), asz),
+                    numpy_helper.from_array(np.array(0, dtype=np.int8), azp),
+                ])
+                new_nodes.append(helper.make_node('QuantizeLinear', [an, asz, azp], [qo], name=f'Q_{safe_an}'))
+                new_nodes.append(helper.make_node('DequantizeLinear', [qo, asz, azp], [dqo], name=f'DQ_{safe_an}'))
+                inserted_act_dq[an] = dqo
+            w_scale = (np.maximum(np.max(np.abs(w), axis=0), 1e-6) / 127.0).astype(np.float32)
+            w_int8 = np.clip(np.round(w / w_scale[None, :]), -127, 127).astype(np.int8)
+            wq, ws, wzp, wdq = f'qw_{safe_wn}_{q_idx}', f'qws_{safe_wn}_{q_idx}', f'qwz_{safe_wn}_{q_idx}', f'qwd_{q_idx}'
+            model.graph.initializer.extend([
+                numpy_helper.from_array(w_int8, wq),
+                numpy_helper.from_array(w_scale, ws),
+                numpy_helper.from_array(np.zeros(w.shape[1], dtype=np.int8), wzp),
+            ])
+            new_nodes.append(helper.make_node('DequantizeLinear', [wq, ws, wzp], [wdq], name=f'DQW_{q_idx}', axis=1))
+            new_nodes.append(helper.make_node('MatMul', [inserted_act_dq[an], wdq], list(n.output), name=n.name))
+            q_idx += 1
+            continue
+        new_nodes.append(n)
+    used = {inp for nd in new_nodes for inp in nd.input}
+    kept = [i for i in model.graph.initializer if i.name in used]
+    del model.graph.initializer[:]
+    model.graph.initializer.extend(kept)
+    del model.graph.node[:]
+    model.graph.node.extend(new_nodes)
+    onnx.checker.check_model(model)
+    return model
+
+
+def build_lightglue_qdq(onnx_path, out_onnx_path, data_dir=DATA_DIR):
+    """Insert explicit QDQ around LightGlue's 90 backbone linear MatMuls via valid-token-masked output-MSE scales."""
+    onnx_path, out_onnx_path, data_dir = Path(onnx_path), Path(out_onnx_path), Path(data_dir)
+    feats = _extract_heldout_features(onnx_path.with_name('superpoint_fp16_dynamic.onnx'), data_dir)
+
+    model = onnx.load(str(onnx_path))
+    inits = {i.name: numpy_helper.to_array(i) for i in model.graph.initializer}
+    fp16_heads = _find_lightglue_fp16_heads(model, inits)
+    target_matmuls, an_to_ws = set(), {}
+    for n in model.graph.node:
+        if (n.op_type == 'MatMul' and n.name not in fp16_heads
+                and n.input[1] in inits and n.input[0] not in inits
+                and inits[n.input[1]].ndim == 2 and min(inits[n.input[1]].shape) >= 256):
+            target_matmuls.add(n.name)
+            an_to_ws.setdefault(n.input[0], []).append(inits[n.input[1]].astype(np.float32))
+    act_names = sorted(an_to_ws.keys())
 
     m_thr = np.array([[0.1]], dtype=np.float32)
     lg_feeds = [{
@@ -230,18 +337,10 @@ def build_lightglue_qdq(onnx_path, out_onnx_path, data_dir=DATA_DIR):
         'desc0': feats[2 * i][1], 'desc1': feats[2 * i + 1][1],
         'mask0': feats[2 * i][2], 'mask1': feats[2 * i + 1][2],
         'img_shape0': feats[2 * i][3], 'img_shape1': feats[2 * i + 1][3], 'threshold': m_thr,
-    } for i in range(len(pair_imgs))]
-    snaps = _run_trt_batches(lg_bytes, lg_feeds, act_names)
-    del lg_bytes, lg_net, lg_parser, lg_cfg, builder
-    gc.collect()
+    } for i in range(len(feats) // 2)]
+    snaps = _collect_trt_activations(onnx_path, act_names, lg_feeds)
 
-    anc = {'kpts0': {0}, 'desc0': {0}, 'mask0': {0}, 'kpts1': {1}, 'desc1': {1}, 'mask1': {1}}
-    for nd in model.graph.node:
-        tags = set().union(*(anc.get(x, set()) for x in nd.input))
-        for y in nd.output:
-            anc[y] = tags
-    rng = np.random.default_rng(42)
-    a_scales = {}
+    anc, rng, a_scales = _trace_token_branch_masks(model), np.random.default_rng(42), {}
     for an in act_names:
         rows, branch = [], anc.get(an, set())
         for idx, snap in enumerate(snaps):
@@ -265,44 +364,7 @@ def build_lightglue_qdq(onnx_path, out_onnx_path, data_dir=DATA_DIR):
     del snaps
     gc.collect()
 
-    new_nodes, inserted_act_dq, q_idx = [], {}, 0
-    for n in model.graph.node:
-        if (n.op_type == 'MatMul' and n.name not in LIGHTGLUE_FP16_HEADS
-                and n.input[1] in inits and n.input[0] not in inits
-                and inits[n.input[1]].ndim == 2 and min(inits[n.input[1]].shape) >= 256):
-            an, wn = n.input[0], n.input[1]
-            w = inits[wn].astype(np.float32)
-            safe_an, safe_wn = an.replace(':', '_'), wn.replace(':', '_')
-            if an not in inserted_act_dq:
-                asz, azp, qo, dqo = f'qdq_{safe_an}_s', f'qdq_{safe_an}_zp', f'qdq_{safe_an}_i8', f'qdq_{safe_an}_dq'
-                model.graph.initializer.extend([
-                    numpy_helper.from_array(np.array(a_scales[an], dtype=np.float32), asz),
-                    numpy_helper.from_array(np.array(0, dtype=np.int8), azp),
-                ])
-                new_nodes.append(helper.make_node('QuantizeLinear', [an, asz, azp], [qo], name=f'Q_{safe_an}'))
-                new_nodes.append(helper.make_node('DequantizeLinear', [qo, asz, azp], [dqo], name=f'DQ_{safe_an}'))
-                inserted_act_dq[an] = dqo
-            w_scale = (np.maximum(np.max(np.abs(w), axis=0), 1e-6) / 127.0).astype(np.float32)
-            w_int8 = np.clip(np.round(w / w_scale[None, :]), -127, 127).astype(np.int8)
-            wq, ws, wzp, wdq = f'qw_{safe_wn}_{q_idx}', f'qws_{safe_wn}_{q_idx}', f'qwz_{safe_wn}_{q_idx}', f'qwd_{q_idx}'
-            model.graph.initializer.extend([
-                numpy_helper.from_array(w_int8, wq),
-                numpy_helper.from_array(w_scale, ws),
-                numpy_helper.from_array(np.zeros(w.shape[1], dtype=np.int8), wzp),
-            ])
-            new_nodes.append(helper.make_node('DequantizeLinear', [wq, ws, wzp], [wdq], name=f'DQW_{q_idx}', axis=1))
-            new_nodes.append(helper.make_node('MatMul', [inserted_act_dq[an], wdq], list(n.output), name=n.name))
-            q_idx += 1
-            continue
-        new_nodes.append(n)
-
-    used = {inp for nd in new_nodes for inp in nd.input}
-    kept = [i for i in model.graph.initializer if i.name in used]
-    del model.graph.initializer[:]
-    model.graph.initializer.extend(kept)
-    del model.graph.node[:]
-    model.graph.node.extend(new_nodes)
-    onnx.checker.check_model(model)
+    inject_onnx_linear_qdq(model, target_matmuls, a_scales)
     tmp = out_onnx_path.with_suffix('.onnx.tmp')
     onnx.save(model, str(tmp))
     tmp.replace(out_onnx_path)
@@ -315,6 +377,7 @@ def build_calibration_cache(kind, onnx_path, cache_path, data_dir=DATA_DIR, ster
         return
 
     if kind == 'superpoint':
+        _verify_superpoint_fp16_layers(onnx_path)
         imgs = [cv2.imread(str(data_dir / rel), cv2.IMREAD_GRAYSCALE) for rel in MONO_CALIB_FILES]
         if any(im is None for im in imgs):
             raise FileNotFoundError(f'Missing monocular calibration images under {data_dir}')
