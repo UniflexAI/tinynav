@@ -15,6 +15,7 @@ import os
 import subprocess
 import threading
 import time
+from contextlib import nullcontext
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
@@ -26,7 +27,7 @@ from cv_bridge import CvBridge
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
-from geometry_msgs.msg import Twist
+from geometry_msgs.msg import Twist, TwistStamped
 from nav_msgs.msg import OccupancyGrid, Odometry, Path as RosPath
 from pydantic import BaseModel
 from rclpy.executors import MultiThreadedExecutor
@@ -246,7 +247,14 @@ class RosPlanningSimNode(Node):
         self.nav_active_pub = self.create_publisher(Bool, "/nav/active", latched)
         self.nav_paused_pub = self.create_publisher(Bool, "/nav/paused", latched)
 
-        self.create_subscription(Twist, "/cmd_vel", self.cmd_callback, 10)
+        self.turn_mpc = os.environ.get("TINYNAV_WEB_TURN_MPC") == "1"
+        if self.turn_mpc:
+            self.last_source_ns = -1
+            self.step_stamp = None
+            self.pending_cmd = None
+            self.create_subscription(TwistStamped, "/tinynav_sim/step_cmd", self.step_callback, 10)
+        else:
+            self.create_subscription(Twist, "/cmd_vel", self.cmd_callback, 10)
         self.create_subscription(RosPath, "/planning/trajectory_path", self.path_callback, 10)
         self.create_subscription(PointCloud, "/planning/footprint", self.footprint_callback, 10)
         self.create_subscription(OccupancyGrid, "/planning/obstacle_mask", self.obstacle_callback, 10)
@@ -277,7 +285,11 @@ class RosPlanningSimNode(Node):
 
     def set_config(self, config: dict[str, Any], reset: bool = False) -> None:
         with self.lock:
-            prev_map = self.config.get("map_path")
+            if self.turn_mpc:
+                self.step_stamp = self.pending_cmd = None
+                self.last_cmd = Twist()
+            previous = self.config
+            prev_map = previous.get("map_path")
             self.config = copy.deepcopy(config)
             robot = self.config.get("robot")
             if not isinstance(robot, dict):
@@ -296,10 +308,22 @@ class RosPlanningSimNode(Node):
                 self.last_esdf_grid = None
                 self.collision = False
                 self.geom_footprint = []
+            if self.turn_mpc and (reset or any(previous.get(k) != self.config.get(k)
+                                               for k in ("robot", "objects", "map_path"))):
+                # Clear both planner occupancy and controller memory, even on rapid resets.
+                _restart_active_children()
 
     def cmd_callback(self, msg: Twist) -> None:
         with self.lock:
             self.last_cmd = msg
+
+    def step_callback(self, msg: TwistStamped) -> None:
+        with self.lock:
+            if (self.running and not self.collision and self.step_stamp == msg.header.stamp
+                    and self.pending_cmd is None):
+                cmd = msg.twist
+                if math.isfinite(cmd.linear.x) and math.isfinite(cmd.angular.z):
+                    self.pending_cmd = cmd
 
     def path_callback(self, msg: RosPath) -> None:
         with self.lock:
@@ -359,15 +383,21 @@ class RosPlanningSimNode(Node):
 
     def tick(self) -> None:
         with self.lock:
+            now = time.monotonic()
+            if self.turn_mpc:
+                self.last_cmd = Twist()
+                if self.running and self.pending_cmd is not None and now <= self.step_time + 0.2:
+                    self.last_cmd = self.pending_cmd
+                self.step_stamp = self.pending_cmd = None
             if not self.running:
                 return
-            now = time.monotonic()
             dt = max(1e-3, min(0.2, now - self.last_update))
             self.last_update = now
             prev_xy = [float(self.control_xy[0]), float(self.control_xy[1])]
             prev_yaw = float(self.yaw_deg)
             self.integrate_cmd(dt)
-            config = copy.deepcopy(self.config)
+            source_config = self.config
+            config = copy.deepcopy(source_config)
             robot = config.get("robot") or _robot_dict()
             objects = [SimObject(**obj) for obj in config.get("objects", [])]
             if robot_hits_objects(self.control_xy, self.yaw_deg, robot, objects):
@@ -384,14 +414,28 @@ class RosPlanningSimNode(Node):
 
         T_cam = make_camera_pose_from_config(config["start"]["xy"], yaw_deg, config["robot"], config["camera"])
         depth = render_depth(objects, T_cam, config["camera"], map_volume=map_volume)
-        with self.lock:
-            self.last_depth = depth
-
         stamp = self.get_clock().now().to_msg()
         depth_msg = self.bridge.cv2_to_imgmsg(depth, encoding="32FC1")
         depth_msg.header.stamp = stamp
         depth_msg.header.frame_id = "camera"
         odom_msg = odom_from_T(T_cam, stamp)
+        with self.lock:
+            if self.turn_mpc:
+                ns = stamp.sec * 10**9 + stamp.nanosec
+                if source_config is not self.config or ns <= self.last_source_ns:
+                    return
+                self.last_source_ns = ns
+                if self.running and not self.collision and robot == ROBOT_PRESETS.get(robot.get("name")):
+                    self.step_stamp = stamp
+                    self.step_time = time.monotonic()
+            self.last_depth = depth
+            if self.turn_mpc:
+                self._publish_observation(depth_msg, odom_msg, config)
+                return
+        self._publish_observation(depth_msg, odom_msg, config)
+
+    def _publish_observation(self, depth_msg, odom_msg, config):
+        stamp = depth_msg.header.stamp
         self.depth_pub.publish(depth_msg)
         self.odom_visual_pub.publish(odom_msg)
         self.odom_pub.publish(odom_msg)
@@ -502,7 +546,19 @@ def _spawn_if_needed(script: str) -> None:
     _prune_procs()
     if any(script in " ".join(p.args) for p in PROCS):
         return
-    PROCS.append(subprocess.Popen(["uv", "run", "python", script], cwd=str(REPO_ROOT), env=_child_env()))
+    args = ["uv", "run", "python", script]
+    if script == "tinynav/platforms/simulator_control.py" and SIM_NODE is not None and SIM_NODE.turn_mpc:
+        args.append("--web-turn-mpc")
+    PROCS.append(subprocess.Popen(args, cwd=str(REPO_ROOT), env=_child_env()))
+
+
+def _restart_active_children() -> None:
+    _prune_procs()
+    active = [script for script in CHILD_SCRIPTS if any(script in " ".join(p.args) for p in PROCS)]
+    for script in reversed(active):
+        _stop_script(script)
+    for script in active:
+        _spawn_if_needed(script)
 
 
 def ensure_ros_loop(reset_planning: bool = False, force: bool = False) -> int:
@@ -576,7 +632,13 @@ def load_map(request: LoadMapRequest) -> dict[str, Any]:
     except (FileNotFoundError, ValueError, OSError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if SIM_NODE is not None:
-        SIM_NODE.set_config(config, reset=True)
+        node = SIM_NODE
+        with node.lock if node.turn_mpc else nullcontext():
+            if node.turn_mpc:
+                # A preset change may have committed while the volume loaded.
+                config["robot"] = copy.deepcopy(node.config["robot"])
+                config["obstacle"] = copy.deepcopy(config["robot"].get("obstacle") or {})
+            node.set_config(config, reset=True)
     volume = load_map_volume(config["map_path"])
     return {
         "config": config,
@@ -610,19 +672,23 @@ def update_config(request: RunRequest) -> dict[str, Any]:
     if not isinstance(request.config, dict):
         raise HTTPException(status_code=400, detail="config must be an object")
     reset = bool(request.reset)
-    prev_robot = node.config.get("robot", {}).get("name")
-    node.set_config(copy.deepcopy(request.config), reset=reset)
-    robot_changed = prev_robot != node.config.get("robot", {}).get("name")
-    if robot_changed:
-        _stop_script("tinynav/platforms/simulator_control.py")
-    if reset or robot_changed:
-        ensure_ros_loop(reset_planning=True, force=robot_changed)
+    # Do not issue a new observation while children still use the old footprint.
+    with node.lock if node.turn_mpc else nullcontext():
+        prev_robot = node.config.get("robot", {}).get("name")
+        node.set_config(copy.deepcopy(request.config), reset=reset)
+        robot_changed = prev_robot != node.config.get("robot", {}).get("name")
+        if robot_changed and not node.turn_mpc:
+            _stop_script("tinynav/platforms/simulator_control.py")
+        if reset or robot_changed:
+            ensure_ros_loop(reset_planning=not node.turn_mpc, force=robot_changed)
     return {"ok": True, "robot_changed": robot_changed}
 
 
 @app.post("/api/start-ros-loop")
 def start_ros_loop() -> dict[str, Any]:
-    return {"ok": True, "process_count": ensure_ros_loop(reset_planning=True, force=True)}
+    node = _require_sim()
+    with node.lock if node.turn_mpc else nullcontext():
+        return {"ok": True, "process_count": ensure_ros_loop(reset_planning=True, force=True)}
 
 
 @app.get("/api/sim-state")
